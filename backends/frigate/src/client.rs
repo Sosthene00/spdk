@@ -6,8 +6,9 @@ use std::time::Duration;
 use bitcoin::absolute::Height;
 use bitcoin::constants::ChainHash;
 use bitcoin::{BlockHash, Network, Txid};
-use electrum_streaming_client::notification::HeaderNotification;
-use electrum_streaming_client::response::{FullTx, HeaderResp, HeadersSubscribeResp, SpSubscribeResp};
+use electrum_streaming_client::response::{
+    FullTx, HeaderResp, HeadersSubscribeResp, SpSubscribeResp,
+};
 use electrum_streaming_client::{
     AsyncClient, ElectrumScriptHash, ElectrumScriptStatus, Event, request,
 };
