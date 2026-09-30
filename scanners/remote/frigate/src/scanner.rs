@@ -582,10 +582,9 @@ async fn subscribe_outputs(
     let mut new_scripts: Vec<ElectrumScriptHash> = Vec::new();
     for (outpoint, output) in discovered_outputs {
         let script_hash = ElectrumScriptHash::from(output.txout.script_pubkey.as_script());
-        if !watch.tracked_scripts.contains_key(&script_hash) {
-            if !new_scripts.contains(&script_hash) {
-                new_scripts.push(script_hash);
-            }
+        if !watch.tracked_scripts.contains_key(&script_hash) && !new_scripts.contains(&script_hash)
+        {
+            new_scripts.push(script_hash);
         }
         watch
             .tracked_scripts
