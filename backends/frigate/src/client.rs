@@ -11,7 +11,6 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-#[expect(unused, reason = "worker is used to keep the connection alive")]
 pub struct FrigateClient {
     pub client: AsyncClient,
     pub events: UnboundedReceiver<Event>,
@@ -62,7 +61,6 @@ impl FrigateClient {
     }
 
     /// Sets a custom request timeout for this client.
-    #[expect(unused, reason = "tbd")]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -145,7 +143,6 @@ impl FrigateClient {
         Ok(res)
     }
 
-    #[expect(unused, reason = "tbd")]
     pub async fn unsubscribe(&mut self, unsub_req: request::SpUnsubscribe) -> Result<()> {
         self.version().await?;
 
