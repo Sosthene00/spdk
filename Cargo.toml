@@ -2,6 +2,7 @@
 members = [
   "spdk-core",
   "chain/blindbit-v1",
+  "backends/frigate",
   "spdk-wallet",
   "silentpayments",
   "scanners/local",
@@ -16,6 +17,7 @@ spdk-core = { path = "spdk-core" }
 spdk-wallet = { path = "spdk-wallet" }
 silentpayments = { path = "silentpayments" }
 backend-blindbit-v1 = { path = "chain/blindbit-v1" }
+backend-frigate = { path = "backends/frigate" }
 local-scanner = { path = "scanners/local" }
 bip392 = { path = "bip392" }
 
@@ -30,6 +32,8 @@ miniscript = "13.0.0"
 bitcoin_hashes = "0.14.101"
 rayon = "1.10.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio-rustls = "0.26"
+webpki-roots = "1.0"
 futures = "0.3"
 async-trait = "0.1"
 log = "0.4"
