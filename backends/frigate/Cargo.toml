@@ -11,6 +11,8 @@ bitcoin.workspace = true
 futures.workspace = true
 log.workspace = true
 tokio = { version = "1", features = ["macros", "net", "time"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 
 [lints]
 workspace = true
