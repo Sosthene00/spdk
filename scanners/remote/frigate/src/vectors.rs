@@ -1,4 +1,4 @@
-//! Regression test for the frigate scanning math ([`frigate::process_outputs`])
+//! Regression test for the frigate scanning math ([`super::process_outputs`])
 //! against the canonical BIP-352 test vectors (review finding F8: this
 //! money-touching scanner crate had zero tests).
 //!
@@ -33,8 +33,9 @@ use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::secp256k1::{PublicKey, Scalar, Secp256k1, SecretKey};
 use bitcoin::witness::Witness;
 use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
-use frigate::process_outputs;
 use spdk_wallet::client::{SpClient, SpendKey};
+
+use super::process_outputs;
 
 /// BIP-352 `send_and_receive_test_vectors.json`, entry 6 (receiving side):
 /// `given.key_material.scan_priv_key`.
