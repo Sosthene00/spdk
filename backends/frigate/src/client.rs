@@ -292,7 +292,7 @@ impl FrigateClient {
     /// sent to the client everytime an ouput is found.
     ///
     /// See: <https://github.com/sparrowwallet/frigate#blockchainsilentpaymentssubscribe>
-    pub async fn subscribe(&self, subscribe_req: request::SpSubscribe) -> Result<String> {
+    pub async fn subscribe(&self, subscribe_req: request::SpSubscribe) -> Result<()> {
         debug!("Sending subscribe event request...");
 
         let res = timeout(
@@ -303,8 +303,8 @@ impl FrigateClient {
         .map_err(|_| FrigateError::Timeout("Subscribe request timed out".to_owned()))?
         .map_err(|e| FrigateError::Request(format!("Subscribe request failed: {e}")))?;
 
-        info!("Subscribed to silent payment address: {res}");
-        Ok(res)
+        info!("Subscribed to silent payment address: {}", res.address);
+        Ok(())
     }
 
     pub async fn unsubscribe(&self, unsub_req: request::SpUnsubscribe) -> Result<()> {

@@ -9,6 +9,7 @@ use bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, TxOut, Txid, XOnlyPub
 use electrum_streaming_client::notification::{
     HeaderNotification, Notification, ScriptHashNotification, SpNotification,
 };
+use electrum_streaming_client::request::SpSubscribeStart;
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use futures::{SinkExt as _, Stream, StreamExt as _};
@@ -161,10 +162,12 @@ impl FrigateScanner {
             return Err(Stop::CallerGone);
         }
 
+        let start = SpSubscribeStart::Point(from.to_consensus_u32().into());
+
         let subscribe_params = request::SpSubscribe {
             scan_priv_key: self.b_scan,
             spend_pub_key: self.sp_receiver.receiving_code().m_pubkey(),
-            start_height: Some(from.to_consensus_u32()),
+            start: Some(start),
             labels: self.labels.take(),
         };
         if let Err(err) = self.client.subscribe(subscribe_params).await {
