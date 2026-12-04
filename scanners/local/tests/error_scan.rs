@@ -118,7 +118,7 @@ async fn scan_aborts_at_the_first_failing_block() {
     let updates: Vec<_> = scanner.scan_blocks(start..=end).collect().await;
 
     assert!(
-        updates.iter().all(|u| u.is_err()),
+        updates.iter().all(std::result::Result::is_err),
         "no results may be emitted when every block fails, got: {updates:?}"
     );
     assert_eq!(

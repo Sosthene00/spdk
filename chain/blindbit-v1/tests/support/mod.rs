@@ -50,25 +50,24 @@ pub fn spawn(routes: Vec<(&'static str, Route)>) -> (Recording, u16) {
             let Ok(stream) = stream else { break };
             let state = state.clone();
             let routes = routes.clone();
-            std::thread::spawn(move || handle(stream, state, routes));
+            std::thread::spawn(move || handle(stream, &state, &routes));
         }
     });
     (recording, port)
 }
 
-fn handle(mut stream: TcpStream, state: Recording, routes: Arc<Vec<(String, Route)>>) {
+fn handle(mut stream: TcpStream, state: &Recording, routes: &[(String, Route)]) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match stream.read(&mut chunk) {
-            Ok(n) if n == 0 => break,
+            Ok(0) | Err(_) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
                 }
             }
-            Err(_) => break,
         }
     }
     let text = String::from_utf8_lossy(&buf);
