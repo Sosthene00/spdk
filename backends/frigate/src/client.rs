@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::absolute::Height;
@@ -13,7 +14,6 @@ use futures::channel::mpsc::UnboundedReceiver;
 use log::{debug, info, warn};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{self};
@@ -57,8 +57,11 @@ macro_rules! retry_request {
 pub struct FrigateClient {
     pub client: AsyncClient,
     pub events: UnboundedReceiver<Event>,
-    pub worker: JoinHandle<Result<(), std::io::Error>>,
     pub request_timeout: Duration,
+    /// `Mutex` so the client stays `Sync`: request futures hold `&self` across
+    /// `.await`, and `&T: Send` requires `T: Sync`. The worker is taken out
+    /// before it is polled; the lock is never held across an await.
+    worker: Mutex<Option<FrigateWorker>>,
     protocol_version: String,
     /// Consecutive `get_transaction` calls whose request retries were all
     /// exhausted; every successful fetch resets it to zero. The scanner ends
@@ -77,6 +80,13 @@ pub enum FrigateError {
 }
 
 type Result<T, E = FrigateError> = std::result::Result<T, E>;
+
+/// Electrum socket future for a [`FrigateClient`].
+///
+/// The connection does not progress unless this is polled. [`FrigateClient::connect`]
+/// drives it through the version handshake and puts it back; after
+/// [`FrigateClient::take_worker`] the caller polls it.
+pub type FrigateWorker = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 impl std::fmt::Display for FrigateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,7 +115,7 @@ impl FrigateClient {
     ///
     /// `request_timeout` applies to that handshake and to every later request.
     /// The handshake is the first request on the connection. If it fails, the
-    /// reader task is aborted.
+    /// worker future is dropped and the socket closes.
     pub async fn connect(host_url: &str, request_timeout: Option<Duration>) -> Result<Self> {
         let request_timeout = request_timeout.unwrap_or(Self::DEFAULT_REQUEST_TIMEOUT);
         let (reader, writer) = match host_url.strip_prefix("ssl://") {
@@ -116,13 +126,23 @@ impl FrigateClient {
         let mut client = Self::new(reader, writer);
         client.request_timeout = request_timeout;
 
-        let protocol_version = match negotiate_version(&client.client, request_timeout).await {
-            Ok(protocol_version) => protocol_version,
-            Err(err) => {
-                client.worker.abort();
-                return Err(err);
-            }
-        };
+        // Nothing else polls the worker until the caller takes it. Drive it
+        // for the handshake, then put it back so `take_worker` still finds it.
+        let mut worker = client
+            .worker
+            .lock()
+            .unwrap()
+            .take()
+            .expect("fresh FrigateClient always holds its worker");
+        let protocol_version = Self::drive_worker(
+            &mut worker,
+            negotiate_version(&client.client, request_timeout),
+        )
+        .await
+        .map_err(|err| {
+            FrigateError::Connection(format!("connection ended during version handshake: {err}"))
+        })??;
+        *client.worker.lock().unwrap() = Some(worker);
         client.protocol_version = protocol_version;
 
         Ok(client)
@@ -199,7 +219,7 @@ impl FrigateClient {
         Self {
             client,
             events,
-            worker: tokio::spawn(worker),
+            worker: Mutex::new(Some(Box::pin(worker))),
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
             protocol_version: String::new(),
             consecutive_tx_fetch_failures: AtomicU32::new(0),
@@ -209,6 +229,35 @@ impl FrigateClient {
     /// Protocol version negotiated with the server during [`Self::connect`].
     pub fn version(&self) -> &str {
         &self.protocol_version
+    }
+
+    /// Extracts the worker future so a caller can poll it alongside its own
+    /// loop instead of spawning it. `None` after the first call.
+    pub fn take_worker(&mut self) -> Option<FrigateWorker> {
+        self.worker.lock().unwrap().take()
+    }
+
+    /// Polls `worker` until `fut` completes.
+    ///
+    /// The socket is idle unless `worker` is polled, so requests made before
+    /// [`Self::take_worker`] have to be driven this way. `Ok(())` from the
+    /// worker means the connection closed before `fut` finished.
+    pub async fn drive_worker<T>(
+        worker: &mut FrigateWorker,
+        fut: impl Future<Output = T>,
+    ) -> std::io::Result<T> {
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            value = &mut fut => Ok(value),
+            result = worker.as_mut() => match result {
+                Ok(()) => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "electrum connection closed before the request completed",
+                )),
+                Err(err) => Err(err),
+            },
+        }
     }
 
     /// Number of consecutive `get_transaction` calls whose request retries

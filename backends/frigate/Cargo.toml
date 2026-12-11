@@ -6,15 +6,11 @@ edition.workspace = true
 repository.workspace = true
 
 [dependencies]
-spdk-core.workspace = true
-
-async-trait.workspace = true
 electrum_streaming_client.workspace = true
 bitcoin.workspace = true
 futures.workspace = true
 log.workspace = true
-anyhow.workspace = true
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["macros", "net", "time"] }
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 

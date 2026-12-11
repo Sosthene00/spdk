@@ -1,3 +1,3 @@
 mod scanner;
 
-pub use scanner::{FrigateEvent, FrigateHandle, FrigateScanner, process_outputs};
+pub use scanner::{FrigateEvent, FrigateScanner, FrigateStream, process_outputs};

@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use backend_frigate::FrigateClient;
+use backend_frigate::{FrigateClient, FrigateWorker};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, TxOut, Txid, XOnlyPublicKey};
@@ -11,17 +12,19 @@ use electrum_streaming_client::notification::{
 };
 use electrum_streaming_client::request::SpSubscribeStart;
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
-use futures::channel::mpsc::{Receiver, Sender, channel};
-use futures::{SinkExt as _, Stream, StreamExt as _};
+use futures::{Stream, StreamExt as _};
 use log::{debug, error, info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
 use silentpayments::utils::receiving::{
     calculate_ecdh_shared_secret, generate_script_pubkey_from_output_key,
 };
 use spdk_core::scanner::{DiscoveredOutput, ScanResult};
-use tokio::task::JoinHandle;
 
-const EVENT_BUFFER: usize = 100_000;
+/// Events the run loop has produced, drained by the stream's `poll_next`.
+/// One poll of the run loop can enqueue a whole history sweep; `poll_next`
+/// yields one event at a time after that.
+type EventQueue = Arc<Mutex<VecDeque<FrigateEvent>>>;
+
 /// Consecutive transaction-fetch failures (counted after each call's request
 /// retries were exhausted) tolerated before the connection is treated as
 /// broken and the worker stops.
@@ -51,33 +54,70 @@ pub enum FrigateEvent {
     Disconnected(String),
 }
 
-/// Handle for a running Frigate worker.
-///
-/// Dropping the handle aborts the worker. The stream ends after [`FrigateEvent::Disconnected`]
-/// or when the worker stops.
-#[must_use = "dropping the handle aborts the frigate worker"]
-pub struct FrigateHandle {
-    events: Receiver<FrigateEvent>,
-    worker: JoinHandle<()>,
+/// The running subscription: the run loop and the electrum socket driver,
+/// polled together — no spawned task anywhere. Dropping the stream drops
+/// both futures and closes the connection.
+#[must_use = "dropping the stream closes the frigate connection"]
+pub struct FrigateStream {
+    driver: FrigateWorker,
+    /// Set once `driver` returns. A completed future must not be polled again.
+    driver_done: bool,
+    run: Pin<Box<dyn Future<Output = ()> + Send>>,
+    queue: EventQueue,
+    ended: bool,
 }
 
-impl Drop for FrigateHandle {
-    fn drop(&mut self) {
-        self.worker.abort();
-    }
-}
-
-impl Stream for FrigateHandle {
+impl Stream for FrigateStream {
     type Item = FrigateEvent;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.events.poll_next_unpin(cx)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FrigateEvent>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(event) = this.queue.lock().unwrap().pop_front() {
+                return Poll::Ready(Some(event));
+            }
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            // The driver must be polled for requests and notifications to
+            // make progress; the run loop awaits both. Idle poll is cheap
+            // (returns Pending off the socket). A finished driver is not
+            // polled again: the run loop observes the event-stream end.
+            if !this.driver_done
+                && let Poll::Ready(result) = this.driver.as_mut().poll(cx)
+            {
+                debug!("electrum driver finished: {result:?}");
+                this.driver_done = true;
+            }
+            match this.run.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    // The wrapper queues `Disconnected` before returning.
+                    debug!("frigate run loop ended");
+                    this.ended = true;
+                }
+                Poll::Pending => {
+                    // The run loop may have queued a request after the driver
+                    // poll above. Poll once more so that request is written
+                    // before we yield; if the socket closed on that poll, give
+                    // the run loop another turn to observe it.
+                    if !this.driver_done
+                        && let Poll::Ready(result) = this.driver.as_mut().poll(cx)
+                    {
+                        debug!("electrum driver finished: {result:?}");
+                        this.driver_done = true;
+                        continue;
+                    }
+                    // Events are queued before the run loop awaits the next
+                    // notification. Yield them on this poll; the socket will
+                    // not wake us just because the queue is non-empty.
+                    if !this.queue.lock().unwrap().is_empty() {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
     }
-}
-
-enum Stop {
-    CallerGone,
-    Disconnect(String),
 }
 
 struct Watch {
@@ -99,6 +139,9 @@ pub struct FrigateScanner {
     previous_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
     tip_height: Height,
     tip_hash: BlockHash,
+    /// Taken by [`FrigateScanner::start`]. Behind a `Mutex` so the scanner
+    /// stays `Sync`: the run loop holds `&self` across `.await`.
+    driver: Mutex<Option<FrigateWorker>>,
 }
 
 impl FrigateScanner {
@@ -109,10 +152,21 @@ impl FrigateScanner {
         labels: Option<Vec<u32>>,
         previous_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
     ) -> anyhow::Result<Self> {
-        let client = FrigateClient::connect(&host_url, None).await?;
-        let (tip_height, tip_hash) = client.block_height().await?;
+        let mut client = FrigateClient::connect(&host_url, None).await?;
+        let mut driver = client
+            .take_worker()
+            .expect("fresh FrigateClient always holds its worker");
+        // `block_height` subscribes and waits for the response; the socket is
+        // only serviced while `driver` is polled.
+        let (tip_height, tip_hash) =
+            FrigateClient::drive_worker(&mut driver, client.block_height())
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("electrum connection ended before the tip was fetched: {err}")
+                })??;
         Ok(Self {
             client,
+            driver: Mutex::new(Some(driver)),
             b_scan,
             sp_receiver,
             labels,
@@ -122,11 +176,13 @@ impl FrigateScanner {
         })
     }
 
-    /// Subscribe from `from` and run until this handle is dropped or the connection ends.
+    /// Subscribe from `from` and return the event stream.
     ///
-    /// The first events are the current tip and historical matches. [`FrigateEvent::CaughtUp`]
-    /// marks the end of history. The worker then keeps forwarding live block, mempool, tip, and
-    /// spend events.
+    /// Polling the stream drives the electrum socket; nothing runs in the
+    /// background. Dropping it closes the connection. The first events are the
+    /// current tip and historical matches. [`FrigateEvent::CaughtUp`] marks the
+    /// end of history. Later events are live blocks, mempool, tip changes, and
+    /// spends.
     ///
     /// The outputs of earlier runs (passed to [`FrigateScanner::new`]) are re-subscribed right
     /// after the silent payment subscribe, and their history is swept once: the Frigate protocol
@@ -138,29 +194,45 @@ impl FrigateScanner {
     /// persisted outputs as `previous_outputs`) and `start` again from its checkpoint height:
     /// history from there is re-delivered, and consumers should treat confirmed outpoints as
     /// idempotent.
-    pub fn start(self, from: Height) -> FrigateHandle {
+    ///
+    /// The socket is not read between this call returning and the stream being polled.
+    /// [`FrigateScanner::new`] has already subscribed to headers, so poll promptly.
+    pub fn start(self, from: Height) -> FrigateStream {
         info!("Frigate scan from {}", from.to_consensus_u32());
-        let (mut tx, events) = channel(EVENT_BUFFER);
-        let worker = tokio::spawn(async move {
-            if let Err(Stop::Disconnect(message)) = self.run(from, &mut tx).await {
-                let _ = tx.send(FrigateEvent::Disconnected(message)).await;
-            }
-        });
-        FrigateHandle { events, worker }
+        let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let driver = self
+            .driver
+            .lock()
+            .unwrap()
+            .take()
+            .expect("start consumes the scanner driver");
+        let run = {
+            let queue = queue.clone();
+            Box::pin(async move {
+                // Same contract as the old spawned wrapper: a Disconnect is
+                // queued before the loop returns.
+                if let Err(message) = self.run(from, &queue).await {
+                    push(&queue, FrigateEvent::Disconnected(message));
+                }
+            })
+        };
+        FrigateStream {
+            driver,
+            driver_done: false,
+            run,
+            queue,
+            ended: false,
+        }
     }
 
-    async fn run(mut self, from: Height, tx: &mut Sender<FrigateEvent>) -> Result<(), Stop> {
-        if !send(
-            tx,
+    async fn run(mut self, from: Height, queue: &EventQueue) -> Result<(), String> {
+        push(
+            queue,
             FrigateEvent::Tip {
                 height: self.tip_height,
                 hash: self.tip_hash,
             },
-        )
-        .await
-        {
-            return Err(Stop::CallerGone);
-        }
+        );
 
         let start = SpSubscribeStart::Point(from.to_consensus_u32().into());
 
@@ -171,9 +243,7 @@ impl FrigateScanner {
             labels: self.labels.take(),
         };
         if let Err(err) = self.client.subscribe(subscribe_params).await {
-            return Err(Stop::Disconnect(format!(
-                "silent payment subscribe failed: {err}"
-            )));
+            return Err(format!("silent payment subscribe failed: {err}"));
         }
 
         let mut watch = Watch {
@@ -192,7 +262,7 @@ impl FrigateScanner {
                 .extend(outpoints);
             let request = request::ScriptHashSubscribe { script_hash };
             match self.client.scripthash_subscribe(request).await {
-                Ok(_) => sweep_script(&self.client, script_hash, &mut watch, tx).await?,
+                Ok(_) => sweep_script(&self.client, script_hash, &mut watch, queue).await?,
                 // The script stays tracked: if a spend arrives later, the
                 // script-hash notification re-runs the sweep.
                 Err(err) => {
@@ -207,28 +277,28 @@ impl FrigateScanner {
             };
             match notification {
                 Notification::SpSubscribe(notification) => {
-                    self.on_silent_payments(notification, tx, &mut watch)
+                    self.on_silent_payments(notification, queue, &mut watch)
                         .await?;
                 }
                 Notification::ScriptHash(notification) => {
-                    self.on_script_hash(notification, tx, &mut watch).await?;
+                    self.on_script_hash(notification, queue, &mut watch).await?;
                 }
-                Notification::Header(header) => self.on_header(header, tx).await?,
+                Notification::Header(header) => self.on_header(&header, queue)?,
                 Notification::Unknown(notification) => {
                     debug!("Ignoring unsupported notification: {notification:?}");
                 }
             }
         }
 
-        Err(Stop::Disconnect("frigate event stream ended".to_owned()))
+        Err("frigate event stream ended".to_owned())
     }
 
     async fn on_silent_payments(
         &mut self,
         notification: SpNotification,
-        tx: &mut Sender<FrigateEvent>,
+        queue: &EventQueue,
         watch: &mut Watch,
-    ) -> Result<(), Stop> {
+    ) -> Result<(), String> {
         let mut confirmed_by_height: BTreeMap<u32, Vec<(Txid, PublicKey)>> = BTreeMap::new();
         let mut mempool = Vec::new();
         for history in notification.history {
@@ -243,32 +313,29 @@ impl FrigateScanner {
         }
 
         for (height, tweaks) in confirmed_by_height {
-            let header =
-                self.client.get_block_header(height).await.map_err(|err| {
-                    Stop::Disconnect(format!("block header {height} failed: {err}"))
-                })?;
+            let header = self
+                .client
+                .get_block_header(height)
+                .await
+                .map_err(|err| format!("block header {height} failed: {err}"))?;
             let blkheight = Height::from_consensus(height)
-                .map_err(|err| Stop::Disconnect(format!("invalid block height {height}: {err}")))?;
+                .map_err(|err| format!("invalid block height {height}: {err}"))?;
             let blkhash = header.header.block_hash();
             for (txid, tweak) in tweaks {
                 let Some(discovered_outputs) = self.discover(txid, &tweak).await? else {
                     continue;
                 };
                 watch.unconfirmed.remove(&txid);
-                subscribe_outputs(&self.client, watch, &discovered_outputs, tx).await?;
-                if !send(
-                    tx,
+                subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
+                push(
+                    queue,
                     FrigateEvent::Confirmed(ScanResult {
                         blkheight,
                         blkhash,
                         discovered_inputs: HashSet::new(),
                         discovered_outputs,
                     }),
-                )
-                .await
-                {
-                    return Err(Stop::CallerGone);
-                }
+                );
             }
         }
 
@@ -276,27 +343,21 @@ impl FrigateScanner {
             let Some(discovered_outputs) = self.discover(txid, &tweak).await? else {
                 continue;
             };
-            subscribe_outputs(&self.client, watch, &discovered_outputs, tx).await?;
+            subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
             watch.unconfirmed.insert(txid, discovered_outputs.clone());
-            if !send(
-                tx,
+            push(
+                queue,
                 FrigateEvent::Unconfirmed {
                     txid,
                     discovered_outputs,
                 },
-            )
-            .await
-            {
-                return Err(Stop::CallerGone);
-            }
+            );
         }
 
         if notification.progress >= 1.0 && !watch.caught_up {
             watch.caught_up = true;
             info!("Frigate scan caught up");
-            if !send(tx, FrigateEvent::CaughtUp).await {
-                return Err(Stop::CallerGone);
-            }
+            push(queue, FrigateEvent::CaughtUp);
         }
         Ok(())
     }
@@ -304,25 +365,21 @@ impl FrigateScanner {
     async fn on_script_hash(
         &mut self,
         notification: ScriptHashNotification,
-        tx: &mut Sender<FrigateEvent>,
+        queue: &EventQueue,
         watch: &mut Watch,
-    ) -> Result<(), Stop> {
+    ) -> Result<(), String> {
         let script_hash = notification.script_hash();
         if !watch.tracked_scripts.contains_key(&script_hash) {
             debug!("Ignoring script-hash notification for untracked script {script_hash}");
             return Ok(());
         }
-        sweep_script(&self.client, script_hash, watch, tx).await
+        sweep_script(&self.client, script_hash, watch, queue).await
     }
 
-    async fn on_header(
-        &mut self,
-        header: HeaderNotification,
-        tx: &mut Sender<FrigateEvent>,
-    ) -> Result<(), Stop> {
+    fn on_header(&mut self, header: &HeaderNotification, queue: &EventQueue) -> Result<(), String> {
         let notified = header.height();
         let new_height = Height::from_consensus(notified)
-            .map_err(|err| Stop::Disconnect(format!("invalid tip height {notified}: {err}")))?;
+            .map_err(|err| format!("invalid tip height {notified}: {err}"))?;
         let new_hash = header.header().block_hash();
         if new_height < self.tip_height
             || (new_height == self.tip_height && new_hash != self.tip_hash)
@@ -343,17 +400,13 @@ impl FrigateScanner {
 
         self.tip_height = new_height;
         self.tip_hash = new_hash;
-        if !send(
-            tx,
+        push(
+            queue,
             FrigateEvent::Tip {
                 height: new_height,
                 hash: new_hash,
             },
-        )
-        .await
-        {
-            return Err(Stop::CallerGone);
-        }
+        );
         Ok(())
     }
 
@@ -362,21 +415,21 @@ impl FrigateScanner {
     ///
     /// A transaction fetch that exhausts the client's retries is skipped (with
     /// a warning) unless the consecutive-failure budget is exceeded, in which
-    /// case the connection is treated as broken and the worker stops with
-    /// `Stop::Disconnect` (surfaced as [`FrigateEvent::Disconnected`]).
+    /// case the connection is treated as broken and the worker stops. The
+    /// error is surfaced as [`FrigateEvent::Disconnected`].
     async fn discover(
         &self,
         txid: Txid,
         tweak: &PublicKey,
-    ) -> Result<Option<HashMap<OutPoint, DiscoveredOutput>>, Stop> {
+    ) -> Result<Option<HashMap<OutPoint, DiscoveredOutput>>, String> {
         let full_tx = match self.client.get_transaction(txid).await {
             Ok(full_tx) => full_tx,
             Err(err) => {
                 let failures = self.client.consecutive_tx_fetch_failures();
                 if failures > MAX_CONSECUTIVE_TX_FETCH_FAILURES {
-                    return Err(Stop::Disconnect(format!(
+                    return Err(format!(
                         "{failures} consecutive transaction-fetch failures (limit {MAX_CONSECUTIVE_TX_FETCH_FAILURES}); connection treated as broken"
-                    )));
+                    ));
                 }
                 warn!("Skipping transaction {txid} after fetch failure: {err}");
                 return Ok(None);
@@ -396,8 +449,10 @@ impl FrigateScanner {
     }
 }
 
-async fn send(tx: &mut Sender<FrigateEvent>, event: FrigateEvent) -> bool {
-    tx.send(event).await.is_ok()
+/// Queues an event for the consumer. Infallible: the queue drops with the
+/// stream — "consumer gone" is now "stream dropped", not a send failure.
+fn push(queue: &EventQueue, event: FrigateEvent) {
+    queue.lock().unwrap().push_back(event);
 }
 
 /// Subscribes to the script hash of every discovered output and tracks its outpoints.
@@ -409,13 +464,13 @@ async fn send(tx: &mut Sender<FrigateEvent>, event: FrigateEvent) -> bool {
 /// are detected here and emitted as [`FrigateEvent::Spent`].
 ///
 /// Subscribe failures are logged and skipped (the script stays tracked; a later script-hash
-/// notification re-runs the sweep). Only a failure to forward an event on the channel is fatal.
+/// notification re-runs the sweep). A disconnect while sweeping stops the scan.
 async fn subscribe_outputs(
     client: &FrigateClient,
     watch: &mut Watch,
     discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
-    tx: &mut Sender<FrigateEvent>,
-) -> Result<(), Stop> {
+    queue: &EventQueue,
+) -> Result<(), String> {
     for (outpoint, output) in discovered_outputs {
         let script_hash = ElectrumScriptHash::from(output.txout.script_pubkey.as_script());
         let first_output_for_script = !watch.tracked_scripts.contains_key(&script_hash);
@@ -435,7 +490,7 @@ async fn subscribe_outputs(
             continue;
         }
 
-        sweep_script(client, script_hash, watch, tx).await?;
+        sweep_script(client, script_hash, watch, queue).await?;
     }
     Ok(())
 }
@@ -447,25 +502,22 @@ async fn subscribe_outputs(
 /// become [`FrigateEvent::Spent`]. History and transaction fetch failures are logged and
 /// skipped WITHOUT being marked inspected, so a later notification for the script retries
 /// them; each transaction-fetch failure counts toward the client's consecutive-failure
-/// budget. Only a failure to forward an event on the channel is fatal (the consumer is gone).
+/// budget. Exceeding that budget stops the scan; the error is surfaced as
+/// [`FrigateEvent::Disconnected`].
 async fn sweep_script(
     client: &FrigateClient,
     script_hash: ElectrumScriptHash,
     watch: &mut Watch,
-    tx: &mut Sender<FrigateEvent>,
-) -> Result<(), Stop> {
+    queue: &EventQueue,
+) -> Result<(), String> {
     let events = script_events(client, script_hash, watch).await?;
-    emit_script_events(script_hash, events, watch, tx).await
+    emit_script_events(events, watch, queue);
+    Ok(())
 }
 
 /// Applies the event bookkeeping (dropping spent outpoints from tracking, together with the
 /// script's inspection cache once it has no tracked outpoints left) and forwards the events.
-async fn emit_script_events(
-    script_hash: ElectrumScriptHash,
-    events: Vec<FrigateEvent>,
-    watch: &mut Watch,
-    tx: &mut Sender<FrigateEvent>,
-) -> Result<(), Stop> {
+fn emit_script_events(events: Vec<FrigateEvent>, watch: &mut Watch, queue: &EventQueue) {
     for event in events {
         if let FrigateEvent::Spent(ref spent) = event {
             for outpoints in watch.tracked_scripts.values_mut() {
@@ -474,14 +526,15 @@ async fn emit_script_events(
             watch
                 .tracked_scripts
                 .retain(|_, outpoints| !outpoints.is_empty());
-            // The script left tracking: its inspection cache can no longer grow.
-            watch.inspected_txids.remove(&script_hash);
+            // A script with outpoints left must keep its cache: dropping it
+            // re-fetches the same history and emits `Spent` again. Scripts
+            // that just went empty can no longer grow a cache.
+            watch
+                .inspected_txids
+                .retain(|script, _| watch.tracked_scripts.contains_key(script));
         }
-        if !send(tx, event).await {
-            return Err(Stop::CallerGone);
-        }
+        push(queue, event);
     }
-    Ok(())
 }
 
 /// Turns one fetch of `script_hash`'s history into events.
@@ -495,13 +548,13 @@ async fn emit_script_events(
 /// Errors: a `get_history` failure is logged and yields no events (the next notification for
 /// the script re-runs the sweep); a transaction fetch that exhausts the client's retries is
 /// skipped uninspected unless the consecutive-failure budget is exceeded, in which case the
-/// connection is treated as broken and `Stop::Disconnect` propagates (the worker stops and
+/// connection is treated as broken and the error propagates (the worker stops and
 /// surfaces [`FrigateEvent::Disconnected`]; the txid stays uninspected so a restart re-checks it).
 async fn script_events(
     client: &FrigateClient,
     script_hash: ElectrumScriptHash,
     watch: &mut Watch,
-) -> Result<Vec<FrigateEvent>, Stop> {
+) -> Result<Vec<FrigateEvent>, String> {
     let Some(owned_outpoints) = watch.tracked_scripts.get(&script_hash).cloned() else {
         return Ok(Vec::new());
     };
@@ -553,9 +606,9 @@ async fn script_events(
             Err(err) => {
                 let failures = client.consecutive_tx_fetch_failures();
                 if failures > MAX_CONSECUTIVE_TX_FETCH_FAILURES {
-                    return Err(Stop::Disconnect(format!(
+                    return Err(format!(
                         "{failures} consecutive transaction-fetch failures (limit {MAX_CONSECUTIVE_TX_FETCH_FAILURES}); connection treated as broken"
-                    )));
+                    ));
                 }
                 error!("Unable to fetch transaction {txid}: {err}");
                 continue;
