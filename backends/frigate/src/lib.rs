@@ -9,4 +9,4 @@
 
 mod client;
 
-pub use client::{FrigateClient, FrigateError};
+pub use client::{FrigateClient, FrigateError, FrigateWorker};

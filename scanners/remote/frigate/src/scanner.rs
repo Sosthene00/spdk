@@ -1,28 +1,146 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
+use backend_frigate::{FrigateClient, FrigateWorker};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
-use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, Txid, XOnlyPublicKey};
-use backend_frigate::FrigateClient;
-use electrum_streaming_client::notification::Notification;
-use electrum_streaming_client::request::SpSubscribeStart;
+use bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, TxOut, Txid, XOnlyPublicKey};
+use electrum_streaming_client::notification::{
+    HeaderNotification, Notification, ScriptHashNotification, SpNotification,
+};
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
-use futures::channel::mpsc::{Receiver, channel};
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{Stream, StreamExt as _};
 use log::{debug, error, info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
 use silentpayments::utils::receiving::{
     calculate_ecdh_shared_secret, generate_script_pubkey_from_output_key,
 };
-use spdk_core::scanner::{DiscoveredOutput, ScanResult, Scanner};
+use spdk_core::scanner::{DiscoveredOutput, ScanResult};
 
+/// Events the run loop has produced, drained by the stream's `poll_next`.
+/// One poll of the run loop can enqueue a whole history sweep; `poll_next`
+/// yields one event at a time after that.
+type EventQueue = Arc<Mutex<VecDeque<FrigateEvent>>>;
+
+/// Consecutive transaction-fetch failures (counted after each call's request
+/// retries were exhausted) tolerated before the connection is treated as
+/// broken and the worker stops.
+const MAX_CONSECUTIVE_TX_FETCH_FAILURES: u32 = 10;
+
+/// Events from a [`FrigateScanner`] worker.
+///
+/// Historical results arrive before the first [`FrigateEvent::CaughtUp`]. Later events are the
+/// current phase: new blocks, mempool transactions, tip changes, and spends. The worker does not
+/// retract a confirmed output whose block is later reorged.
+#[derive(Debug)]
+pub enum FrigateEvent {
+    /// Owned outputs confirmed in a block.
+    Confirmed(ScanResult),
+    /// Owned outputs seen in the mempool. A later [`FrigateEvent::Confirmed`] reports confirmation.
+    Unconfirmed {
+        txid: Txid,
+        discovered_outputs: HashMap<OutPoint, DiscoveredOutput>,
+    },
+    /// The historical scan has reached progress `1.0`. Emitted once.
+    CaughtUp,
+    /// The chain tip. A same-height notice with a different hash is a reorg of the tip block.
+    Tip { height: Height, hash: BlockHash },
+    /// Outpoints spent in a confirmed transaction.
+    Spent(HashSet<OutPoint>),
+    /// The connection ended. No further events follow.
+    Disconnected(String),
+}
+
+/// The running subscription: the run loop and the electrum socket driver,
+/// polled together — no spawned task anywhere. Dropping the stream drops
+/// both futures and closes the connection.
+#[must_use = "dropping the stream closes the frigate connection"]
+pub struct FrigateStream {
+    driver: FrigateWorker,
+    /// Set once `driver` returns. A completed future must not be polled again.
+    driver_done: bool,
+    run: Pin<Box<dyn Future<Output = ()> + Send>>,
+    queue: EventQueue,
+    ended: bool,
+}
+
+impl Stream for FrigateStream {
+    type Item = FrigateEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FrigateEvent>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(event) = this.queue.lock().unwrap().pop_front() {
+                return Poll::Ready(Some(event));
+            }
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            // The driver must be polled for requests and notifications to
+            // make progress; the run loop awaits both. Idle poll is cheap
+            // (returns Pending off the socket). A finished driver is not
+            // polled again: the run loop observes the event-stream end.
+            if !this.driver_done
+                && let Poll::Ready(result) = this.driver.as_mut().poll(cx)
+            {
+                debug!("electrum driver finished: {result:?}");
+                this.driver_done = true;
+            }
+            match this.run.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    // The wrapper queues `Disconnected` before returning.
+                    debug!("frigate run loop ended");
+                    this.ended = true;
+                }
+                Poll::Pending => {
+                    // The run loop may have queued a request after the driver
+                    // poll above. Poll once more so that request is written
+                    // before we yield; if the socket closed on that poll, give
+                    // the run loop another turn to observe it.
+                    if !this.driver_done
+                        && let Poll::Ready(result) = this.driver.as_mut().poll(cx)
+                    {
+                        debug!("electrum driver finished: {result:?}");
+                        this.driver_done = true;
+                        continue;
+                    }
+                    // Events are queued before the run loop awaits the next
+                    // notification. Yield them on this poll; the socket will
+                    // not wake us just because the queue is non-empty.
+                    if !this.queue.lock().unwrap().is_empty() {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+struct Watch {
+    tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    inspected_txids: HashMap<ElectrumScriptHash, HashSet<Txid>>,
+    unconfirmed: HashMap<Txid, HashMap<OutPoint, DiscoveredOutput>>,
+    caught_up: bool,
+}
 
 pub struct FrigateScanner {
     client: FrigateClient,
     b_scan: SecretKey,
     sp_receiver: SpReceiver,
     labels: Option<Vec<u32>>,
-    owned_outpoints: HashSet<OutPoint>,
+    /// Outputs of earlier runs of this wallet (script → outpoints). Re-subscribed on `start`,
+    /// so spend monitoring survives a restart: the Frigate protocol re-delivers silent payment
+    /// history only from the requested start height, so without this, outputs confirmed before
+    /// the checkpoint would never be watched for spends again.
+    previous_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
+    tip_height: Height,
+    tip_hash: BlockHash,
+    /// Taken by [`FrigateScanner::start`]. Behind a `Mutex` so the scanner
+    /// stays `Sync`: the run loop holds `&self` across `.await`.
+    driver: Mutex<Option<FrigateWorker>>,
 }
 
 impl FrigateScanner {
@@ -31,252 +149,330 @@ impl FrigateScanner {
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
         labels: Option<Vec<u32>>,
-        owned_outpoints: HashSet<OutPoint>,
+        previous_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
     ) -> anyhow::Result<Self> {
-        let client = FrigateClient::connect(&host_url, None).await?;
+        let mut client = FrigateClient::connect(&host_url, None).await?;
+        let mut driver = client
+            .take_worker()
+            .expect("fresh FrigateClient always holds its worker");
+        // `block_height` subscribes and waits for the response; the socket is
+        // only serviced while `driver` is polled.
+        let (tip_height, tip_hash) =
+            FrigateClient::drive_worker(&mut driver, client.block_height())
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("electrum connection ended before the tip was fetched: {err}")
+                })??;
         Ok(Self {
             client,
+            driver: Mutex::new(Some(driver)),
             b_scan,
             sp_receiver,
             labels,
-            owned_outpoints,
+            previous_outputs,
+            tip_height,
+            tip_hash,
         })
     }
 
-    /// Starts a scan and keeps listening for confirmed spends of discovered outputs.
+    /// Subscribe from `from` and return the event stream.
     ///
-    /// The scan receiver is closed when the historical scan reaches progress `1.0`. The spent
-    /// receiver remains open for subsequent script-hash notifications.
-    pub fn scan_blocks_with_spent_outputs(
-        self,
-        range: std::ops::RangeInclusive<Height>,
-    ) -> (Receiver<ScanResult>, Receiver<HashSet<OutPoint>>) {
-        self.start_scan(range, true)
+    /// Polling the stream drives the electrum socket; nothing runs in the
+    /// background. Dropping it closes the connection. The first events are the
+    /// current tip and historical matches. [`FrigateEvent::CaughtUp`] marks the
+    /// end of history. Later events are live blocks, mempool, tip changes, and
+    /// spends.
+    ///
+    /// The outputs of earlier runs (passed to [`FrigateScanner::new`]) are re-subscribed right
+    /// after the silent payment subscribe, and their history is swept once: the Frigate protocol
+    /// reports a script's pre-existing history only in the subscribe response and does not
+    /// re-notify it, so this is the only chance to detect spends that happened while the wallet
+    /// was offline. They surface as [`FrigateEvent::Spent`].
+    ///
+    /// On [`FrigateEvent::Disconnected`] the consumer may rebuild a scanner (passing its
+    /// persisted outputs as `previous_outputs`) and `start` again from its checkpoint height:
+    /// history from there is re-delivered, and consumers should treat confirmed outpoints as
+    /// idempotent.
+    ///
+    /// The socket is not read between this call returning and the stream being polled.
+    /// [`FrigateScanner::new`] has already subscribed to headers, so poll promptly.
+    pub fn start(self, from: Height) -> FrigateStream {
+        info!("Frigate scan from {}", from.to_consensus_u32());
+        let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let driver = self
+            .driver
+            .lock()
+            .unwrap()
+            .take()
+            .expect("start consumes the scanner driver");
+        let run = {
+            let queue = queue.clone();
+            Box::pin(async move {
+                // Same contract as the old spawned wrapper: a Disconnect is
+                // queued before the loop returns.
+                if let Err(message) = self.run(from, &queue).await {
+                    push(&queue, FrigateEvent::Disconnected(message));
+                }
+            })
+        };
+        FrigateStream {
+            driver,
+            driver_done: false,
+            run,
+            queue,
+            ended: false,
+        }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "scan orchestration will be refactored later"
-    )]
-    fn start_scan(
-        mut self,
-        range: std::ops::RangeInclusive<Height>,
-        monitor_spent: bool,
-    ) -> (Receiver<ScanResult>, Receiver<HashSet<OutPoint>>) {
-        let start = SpSubscribeStart::Range {
-            from: range.start().to_consensus_u32(),
-            to: range.end().to_consensus_u32(),
-        };
+    async fn run(mut self, from: Height, queue: &EventQueue) -> Result<(), String> {
+        push(
+            queue,
+            FrigateEvent::Tip {
+                height: self.tip_height,
+                hash: self.tip_hash,
+            },
+        );
 
         let subscribe_params = request::SpSubscribe {
             scan_priv_key: self.b_scan,
             spend_pub_key: self.sp_receiver.receiving_code().m_pubkey(),
-            start: Some(start),
-            labels: self.labels,
+            start: Some(request::SpSubscribeStart::Point(from.to_consensus_u32().into())),
+            labels: self.labels.take(),
+        };
+        if let Err(err) = self.client.subscribe(subscribe_params).await {
+            return Err(format!("silent payment subscribe failed: {err}"));
+        }
+
+        let mut watch = Watch {
+            tracked_scripts: HashMap::new(),
+            inspected_txids: HashMap::new(),
+            unconfirmed: HashMap::new(),
+            caught_up: false,
         };
 
-        info!(
-            "start: {} end: {}",
-            range.start().to_consensus_u32(),
-            range.end().to_consensus_u32(),
-        );
-
-        let (scan_tx, scan_rx) = channel(100_000);
-        let (mut spent_tx, spent_rx) = channel(100_000);
-
-        tokio::spawn(async move {
-            let mut scan_tx = Some(scan_tx);
-            let mut tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>> =
-                HashMap::new();
-            let mut inspected_txids: HashMap<ElectrumScriptHash, HashSet<Txid>> = HashMap::new();
-
-            match self.client.subscribe(subscribe_params).await {
-                Ok(sub_resp) => info!("Subscribed to silent payments address {}", sub_resp.address),
-                Err(e) => {
-                    error!("Unable to subscribe to silent payments: {e}");
-                    return;
+        for (script, outpoints) in std::mem::take(&mut self.previous_outputs) {
+            let script_hash = ElectrumScriptHash::from(script.as_script());
+            watch
+                .tracked_scripts
+                .entry(script_hash)
+                .or_default()
+                .extend(outpoints);
+            let request = request::ScriptHashSubscribe { script_hash };
+            match self.client.scripthash_subscribe(request).await {
+                Ok(_) => sweep_script(&self.client, script_hash, &mut watch, queue).await?,
+                // The script stays tracked: if a spend arrives later, the
+                // script-hash notification re-runs the sweep.
+                Err(err) => {
+                    error!("Unable to resubscribe previous output script {script_hash}: {err}");
                 }
             }
+        }
 
-            while let Some(event) = self.client.events.next().await {
-                let Event::Notification(notification) = event else {
+        while let Some(event) = self.client.events.next().await {
+            let Event::Notification(notification) = event else {
+                continue;
+            };
+            match notification {
+                Notification::SpSubscribe(notification) => {
+                    self.on_silent_payments(notification, queue, &mut watch)
+                        .await?;
+                }
+                Notification::ScriptHash(notification) => {
+                    self.on_script_hash(notification, queue, &mut watch).await?;
+                }
+                Notification::Header(header) => self.on_header(&header, queue)?,
+                Notification::Unknown(notification) => {
+                    debug!("Ignoring unsupported notification: {notification:?}");
+                }
+            }
+        }
+
+        Err("frigate event stream ended".to_owned())
+    }
+
+    async fn on_silent_payments(
+        &mut self,
+        notification: SpNotification,
+        queue: &EventQueue,
+        watch: &mut Watch,
+    ) -> Result<(), String> {
+        let mut confirmed_by_height: BTreeMap<u32, Vec<(Txid, PublicKey)>> = BTreeMap::new();
+        let mut mempool = Vec::new();
+        for history in notification.history {
+            if history.height == 0 {
+                mempool.push((history.tx_hash, history.tweak_key));
+            } else {
+                confirmed_by_height
+                    .entry(history.height)
+                    .or_default()
+                    .push((history.tx_hash, history.tweak_key));
+            }
+        }
+
+        for (height, tweaks) in confirmed_by_height {
+            let header = self
+                .client
+                .get_block_header(height)
+                .await
+                .map_err(|err| format!("block header {height} failed: {err}"))?;
+            let blkheight = Height::from_consensus(height)
+                .map_err(|err| format!("invalid block height {height}: {err}"))?;
+            let blkhash = header.header.block_hash();
+            for (txid, tweak) in tweaks {
+                let Some(discovered_outputs) = self.discover(txid, &tweak).await? else {
                     continue;
                 };
-
-                match notification {
-                    Notification::SpSubscribe(sp_subscribe_notification) => {
-                        let histories = sp_subscribe_notification.history;
-                        let progress = sp_subscribe_notification.progress;
-                        let mut secrets_by_height: BTreeMap<u32, HashMap<Txid, PublicKey>> =
-                            BTreeMap::new();
-
-                        debug!("Received history {histories:#?}");
-                        info!("Found a total of {} output(s)", histories.len());
-
-                        for history in &histories {
-                            if history.height == 0 {
-                                debug!("Skipping mempool transaction {}", history.tx_hash);
-                                continue;
-                            }
-
-                            secrets_by_height
-                                .entry(history.height)
-                                .or_default()
-                                .insert(history.tx_hash, history.tweak_key);
-                        }
-
-                        for (height, tx_tweaks) in secrets_by_height {
-                            let blk_header = match self.client.get_block_header(height).await {
-                                Ok(header) => header,
-                                Err(e) => {
-                                    error!("Unable to fetch block header at height {height}: {e}");
-                                    return;
-                                }
-                            };
-                            let blkheight = match Height::from_consensus(height) {
-                                Ok(height) => height,
-                                Err(e) => {
-                                    error!(
-                                        "Invalid block height {height} received from Frigate: {e}"
-                                    );
-                                    return;
-                                }
-                            };
-
-                            for (txid, tweak) in tx_tweaks {
-                                let full_tx = match self.client.get_transaction(txid).await {
-                                    Ok(full_tx) => full_tx,
-                                    Err(e) => {
-                                        warn!(
-                                            "Skipping transaction {txid} after fetch failure: {e}"
-                                        );
-                                        continue;
-                                    }
-                                };
-                                let discovered_outputs = match process_outputs(
-                                    &full_tx.tx,
-                                    &self.b_scan,
-                                    &self.sp_receiver,
-                                    &tweak,
-                                ) {
-                                    Ok(outputs) => outputs,
-                                    Err(e) => {
-                                        warn!("Skipping malformed transaction {txid}: {e}");
-                                        continue;
-                                    }
-                                };
-
-                                self.owned_outpoints.extend(discovered_outputs.keys());
-
-                                if monitor_spent {
-                                    subscribe_outputs(
-                                        &mut self.client,
-                                        &mut tracked_scripts,
-                                        &discovered_outputs,
-                                    )
-                                    .await;
-                                }
-
-                                let scan_res = ScanResult {
-                                    blkheight,
-                                    blkhash: blk_header.header.block_hash(),
-                                    discovered_inputs: HashSet::new(),
-                                    discovered_outputs,
-                                };
-
-                                if let Some(sender) = scan_tx.as_mut() {
-                                    if let Err(e) = sender.send(scan_res).await {
-                                        error!(
-                                            "Unable to send scan result: {e}; stopping scan output"
-                                        );
-                                        scan_tx = None;
-                                        if !monitor_spent {
-                                            return;
-                                        }
-                                    } else {
-                                        info!("Scan result sent!");
-                                    }
-                                }
-                            }
-                        }
-
-                        if progress >= 1.0f32 {
-                            if !monitor_spent {
-                                info!("Scan completed!");
-                                break;
-                            }
-
-                            if scan_tx.take().is_some() {
-                                info!("Scan completed, monitoring spent outputs");
-                            }
-                        }
-                    }
-                    Notification::ScriptHash(notification) if monitor_spent => {
-                        let script_hash = notification.script_hash();
-                        let spent = match confirmed_spent_outpoints(
-                            &mut self.client,
-                            script_hash,
-                            &tracked_scripts,
-                            &mut inspected_txids,
-                        )
-                        .await
-                        {
-                            Ok(spent) => spent,
-                            Err(e) => {
-                                error!(
-                                    "Unable to inspect history for script hash {script_hash}: {e}"
-                                );
-                                continue;
-                            }
-                        };
-
-                        if spent.is_empty() {
-                            continue;
-                        }
-
-                        self.owned_outpoints
-                            .retain(|outpoint| !spent.contains(outpoint));
-                        for outpoints in tracked_scripts.values_mut() {
-                            outpoints.retain(|outpoint| !spent.contains(outpoint));
-                        }
-                        tracked_scripts.retain(|_, outpoints| !outpoints.is_empty());
-
-                        if let Err(e) = spent_tx.send(spent).await {
-                            error!("Unable to send spent output update: {e}; stopping monitor");
-                            return;
-                        }
-                    }
-                    Notification::ScriptHash(_) => {
-                        debug!("Ignoring script-hash notification after finite scan");
-                    }
-                    notification => {
-                        debug!("Ignoring unsupported notification: {notification:?}");
-                    }
-                }
+                watch.unconfirmed.remove(&txid);
+                subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
+                push(
+                    queue,
+                    FrigateEvent::Confirmed(ScanResult {
+                        blkheight,
+                        blkhash,
+                        discovered_inputs: HashSet::new(),
+                        discovered_outputs,
+                    }),
+                );
             }
-        });
+        }
 
-        (scan_rx, spent_rx)
+        for (txid, tweak) in mempool {
+            let Some(discovered_outputs) = self.discover(txid, &tweak).await? else {
+                continue;
+            };
+            subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
+            watch.unconfirmed.insert(txid, discovered_outputs.clone());
+            push(
+                queue,
+                FrigateEvent::Unconfirmed {
+                    txid,
+                    discovered_outputs,
+                },
+            );
+        }
+
+        if notification.progress >= 1.0 && !watch.caught_up {
+            watch.caught_up = true;
+            info!("Frigate scan caught up");
+            push(queue, FrigateEvent::CaughtUp);
+        }
+        Ok(())
+    }
+
+    async fn on_script_hash(
+        &mut self,
+        notification: ScriptHashNotification,
+        queue: &EventQueue,
+        watch: &mut Watch,
+    ) -> Result<(), String> {
+        let script_hash = notification.script_hash();
+        if !watch.tracked_scripts.contains_key(&script_hash) {
+            debug!("Ignoring script-hash notification for untracked script {script_hash}");
+            return Ok(());
+        }
+        sweep_script(&self.client, script_hash, watch, queue).await
+    }
+
+    fn on_header(&mut self, header: &HeaderNotification, queue: &EventQueue) -> Result<(), String> {
+        let notified = header.height();
+        let new_height = Height::from_consensus(notified)
+            .map_err(|err| format!("invalid tip height {notified}: {err}"))?;
+        let new_hash = header.header().block_hash();
+        if new_height < self.tip_height
+            || (new_height == self.tip_height && new_hash != self.tip_hash)
+        {
+            warn!(
+                "Chain tip moved from {} ({}) to {new_height} ({new_hash})",
+                self.tip_height, self.tip_hash
+            );
+        } else if new_hash != self.tip_hash {
+            info!(
+                "Chain tip advanced from {} to {new_height}",
+                self.tip_height
+            );
+        } else {
+            debug!("Header notification repeats tip {new_height}");
+            return Ok(());
+        }
+
+        self.tip_height = new_height;
+        self.tip_hash = new_hash;
+        push(
+            queue,
+            FrigateEvent::Tip {
+                height: new_height,
+                hash: new_hash,
+            },
+        );
+        Ok(())
+    }
+
+    /// Fetches `txid` and returns its owned outputs, or `None` when the
+    /// transaction holds none of ours or could not be processed.
+    ///
+    /// A transaction fetch that exhausts the client's retries is skipped (with
+    /// a warning) unless the consecutive-failure budget is exceeded, in which
+    /// case the connection is treated as broken and the worker stops. The
+    /// error is surfaced as [`FrigateEvent::Disconnected`].
+    async fn discover(
+        &self,
+        txid: Txid,
+        tweak: &PublicKey,
+    ) -> Result<Option<HashMap<OutPoint, DiscoveredOutput>>, String> {
+        let full_tx = match self.client.get_transaction(txid).await {
+            Ok(full_tx) => full_tx,
+            Err(err) => {
+                let failures = self.client.consecutive_tx_fetch_failures();
+                if failures > MAX_CONSECUTIVE_TX_FETCH_FAILURES {
+                    return Err(format!(
+                        "{failures} consecutive transaction-fetch failures (limit {MAX_CONSECUTIVE_TX_FETCH_FAILURES}); connection treated as broken"
+                    ));
+                }
+                warn!("Skipping transaction {txid} after fetch failure: {err}");
+                return Ok(None);
+            }
+        };
+        match process_outputs(&full_tx.tx, &self.b_scan, &self.sp_receiver, tweak) {
+            Ok(outputs) if outputs.is_empty() => {
+                debug!("No owned outputs in {txid}");
+                Ok(None)
+            }
+            Ok(outputs) => Ok(Some(outputs)),
+            Err(err) => {
+                warn!("Skipping malformed transaction {txid}: {err}");
+                Ok(None)
+            }
+        }
     }
 }
 
-impl Scanner for FrigateScanner {
-    fn scan_blocks(self, range: std::ops::RangeInclusive<Height>) -> Receiver<ScanResult> {
-        let (scan_rx, spent_rx) = self.start_scan(range, false);
-        drop(spent_rx);
-        scan_rx
-    }
+/// Queues an event for the consumer. Infallible: the queue drops with the
+/// stream — "consumer gone" is now "stream dropped", not a send failure.
+fn push(queue: &EventQueue, event: FrigateEvent) {
+    queue.lock().unwrap().push_back(event);
 }
 
+/// Subscribes to the script hash of every discovered output and tracks its outpoints.
+///
+/// For a script tracked for the first time, the subscription is immediately followed by a
+/// history sweep: the Frigate protocol reports a script's pre-existing history only in the
+/// subscribe response and does not re-notify it, so spends that pre-date the subscription
+/// (an output spent inside the block we just learned about, or while the wallet was offline)
+/// are detected here and emitted as [`FrigateEvent::Spent`].
+///
+/// Subscribe failures are logged and skipped (the script stays tracked; a later script-hash
+/// notification re-runs the sweep). A disconnect while sweeping stops the scan.
 async fn subscribe_outputs(
-    client: &mut FrigateClient,
-    tracked_scripts: &mut HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    client: &FrigateClient,
+    watch: &mut Watch,
     discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
-) {
+    queue: &EventQueue,
+) -> Result<(), String> {
     for (outpoint, output) in discovered_outputs {
         let script_hash = ElectrumScriptHash::from(output.txout.script_pubkey.as_script());
-        let first_output_for_script = !tracked_scripts.contains_key(&script_hash);
-        tracked_scripts
+        let first_output_for_script = !watch.tracked_scripts.contains_key(&script_hash);
+        watch
+            .tracked_scripts
             .entry(script_hash)
             .or_default()
             .insert(*outpoint);
@@ -286,47 +482,158 @@ async fn subscribe_outputs(
         }
 
         let request = request::ScriptHashSubscribe { script_hash };
-        if let Err(e) = client.scripthash_subscribe(request).await {
-            error!("Unable to subscribe to script hash {script_hash}: {e}");
+        if let Err(err) = client.scripthash_subscribe(request).await {
+            error!("Unable to subscribe to script hash {script_hash}: {err}");
+            continue;
         }
+
+        sweep_script(client, script_hash, watch, queue).await?;
+    }
+    Ok(())
+}
+
+/// Fetches `script_hash`'s history once and forwards the events it yields.
+///
+/// Held mempool discoveries that now show a confirmation height become
+/// [`FrigateEvent::Confirmed`]; unseen confirmed transactions spending tracked outpoints
+/// become [`FrigateEvent::Spent`]. History and transaction fetch failures are logged and
+/// skipped WITHOUT being marked inspected, so a later notification for the script retries
+/// them; each transaction-fetch failure counts toward the client's consecutive-failure
+/// budget. Exceeding that budget stops the scan; the error is surfaced as
+/// [`FrigateEvent::Disconnected`].
+async fn sweep_script(
+    client: &FrigateClient,
+    script_hash: ElectrumScriptHash,
+    watch: &mut Watch,
+    queue: &EventQueue,
+) -> Result<(), String> {
+    let events = script_events(client, script_hash, watch).await?;
+    emit_script_events(events, watch, queue);
+    Ok(())
+}
+
+/// Applies the event bookkeeping (dropping spent outpoints from tracking, together with the
+/// script's inspection cache once it has no tracked outpoints left) and forwards the events.
+fn emit_script_events(events: Vec<FrigateEvent>, watch: &mut Watch, queue: &EventQueue) {
+    for event in events {
+        if let FrigateEvent::Spent(ref spent) = event {
+            for outpoints in watch.tracked_scripts.values_mut() {
+                outpoints.retain(|outpoint| !spent.contains(outpoint));
+            }
+            watch
+                .tracked_scripts
+                .retain(|_, outpoints| !outpoints.is_empty());
+            // A script with outpoints left must keep its cache: dropping it
+            // re-fetches the same history and emits `Spent` again. Scripts
+            // that just went empty can no longer grow a cache.
+            watch
+                .inspected_txids
+                .retain(|script, _| watch.tracked_scripts.contains_key(script));
+        }
+        push(queue, event);
     }
 }
 
-async fn confirmed_spent_outpoints(
-    client: &mut FrigateClient,
+/// Turns one fetch of `script_hash`'s history into events.
+///
+/// A held mempool discovery is confirmed once its txid shows a confirmation height in the
+/// script's history (the canonical confirmation channel — the Frigate protocol does not
+/// re-notify a mempool transaction when it confirms). Every confirmed history transaction not
+/// inspected yet is fetched and its inputs are checked against the script's tracked outpoints;
+/// inspected txids are remembered so each transaction is inspected once.
+///
+/// Errors: a `get_history` failure is logged and yields no events (the next notification for
+/// the script re-runs the sweep); a transaction fetch that exhausts the client's retries is
+/// skipped uninspected unless the consecutive-failure budget is exceeded, in which case the
+/// connection is treated as broken and the error propagates (the worker stops and
+/// surfaces [`FrigateEvent::Disconnected`]; the txid stays uninspected so a restart re-checks it).
+async fn script_events(
+    client: &FrigateClient,
     script_hash: ElectrumScriptHash,
-    tracked_scripts: &HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
-    inspected_txids: &mut HashMap<ElectrumScriptHash, HashSet<Txid>>,
-) -> anyhow::Result<HashSet<OutPoint>> {
-    let Some(owned_outpoints) = tracked_scripts.get(&script_hash) else {
-        return Ok(HashSet::new());
+    watch: &mut Watch,
+) -> Result<Vec<FrigateEvent>, String> {
+    let Some(owned_outpoints) = watch.tracked_scripts.get(&script_hash).cloned() else {
+        return Ok(Vec::new());
     };
 
-    let inspected_for_script = inspected_txids.entry(script_hash).or_default();
+    let history = match client.get_history(script_hash).await {
+        Ok(history) => history,
+        Err(err) => {
+            // Transient: the next notification for this script re-runs the sweep.
+            error!("Unable to inspect history for script hash {script_hash}: {err}");
+            return Ok(Vec::new());
+        }
+    };
+
+    let mut events = Vec::new();
     let mut spent = HashSet::new();
-    for history_entry in client.get_history(script_hash).await? {
-        if history_entry.confirmation_height().is_none() {
+    let mut newly_inspected = HashSet::new();
+
+    for entry in history {
+        let Some(height) = entry.confirmation_height() else {
+            continue;
+        };
+        let txid = entry.txid();
+
+        if let Some(discovered_outputs) = watch.unconfirmed.remove(&txid) {
+            match client.get_block_header(height.to_consensus_u32()).await {
+                Ok(header) => events.push(FrigateEvent::Confirmed(ScanResult {
+                    blkheight: height,
+                    blkhash: header.header.block_hash(),
+                    discovered_inputs: HashSet::new(),
+                    discovered_outputs,
+                })),
+                Err(err) => {
+                    error!("Unable to fetch block header at height {height} for {txid}: {err}");
+                    watch.unconfirmed.insert(txid, discovered_outputs);
+                }
+            }
+        }
+
+        let already_inspected = watch
+            .inspected_txids
+            .get(&script_hash)
+            .is_some_and(|seen| seen.contains(&txid));
+        if already_inspected || newly_inspected.contains(&txid) {
             continue;
         }
 
-        let txid = history_entry.txid();
-        if inspected_for_script.contains(&txid) {
-            continue;
-        }
-
-        let full_tx = client.get_transaction(txid).await?;
+        let full_tx = match client.get_transaction(txid).await {
+            Ok(full_tx) => full_tx,
+            Err(err) => {
+                let failures = client.consecutive_tx_fetch_failures();
+                if failures > MAX_CONSECUTIVE_TX_FETCH_FAILURES {
+                    return Err(format!(
+                        "{failures} consecutive transaction-fetch failures (limit {MAX_CONSECUTIVE_TX_FETCH_FAILURES}); connection treated as broken"
+                    ));
+                }
+                error!("Unable to fetch transaction {txid}: {err}");
+                continue;
+            }
+        };
         for input in full_tx.tx.input {
             if owned_outpoints.contains(&input.previous_output) {
                 spent.insert(input.previous_output);
             }
         }
-        inspected_for_script.insert(txid);
+        newly_inspected.insert(txid);
     }
 
-    Ok(spent)
+    if !newly_inspected.is_empty() {
+        watch
+            .inspected_txids
+            .entry(script_hash)
+            .or_default()
+            .extend(newly_inspected);
+    }
+
+    if !spent.is_empty() {
+        events.push(FrigateEvent::Spent(spent));
+    }
+    Ok(events)
 }
 
-fn process_outputs(
+pub fn process_outputs(
     tx: &Transaction,
     b_scan: &SecretKey,
     sp_receiver: &SpReceiver,
