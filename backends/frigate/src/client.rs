@@ -64,13 +64,15 @@ pub struct FrigateClient {
     /// before it is polled; the lock is never held across an await.
     worker: Mutex<Option<FrigateWorker>>,
     protocol_version: String,
-    /// Consecutive `get_transaction` calls whose request retries were all
-    /// exhausted; every successful fetch resets it to zero. The scanner ends
-    /// the scan when the count exceeds its budget, treating the connection as
-    /// broken: a connection that fails every transaction fetch keeps the
-    /// event stream alive, so this counter is the only broken-connection
-    /// signal the scanner has.
-    consecutive_tx_fetch_failures: AtomicU32,
+    /// Cumulative `get_transaction` calls whose request retries were all
+    /// exhausted on this connection; successful fetches do NOT reset it, so
+    /// intermittent failures count toward the scanner's broken-connection
+    /// budget (a consecutive-only counter never trips on a flaky server and
+    /// outputs drop silently). The scanner ends the scan when the count
+    /// exceeds its budget, treating the connection as broken: a connection
+    /// that fails every transaction fetch keeps the event stream alive, so
+    /// this counter is the only broken-connection signal the scanner has.
+    tx_fetch_failures_total: AtomicU32,
 }
 
 #[derive(Debug)]
@@ -223,7 +225,7 @@ impl FrigateClient {
             worker: Mutex::new(Some(Box::pin(worker))),
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
             protocol_version: String::new(),
-            consecutive_tx_fetch_failures: AtomicU32::new(0),
+            tx_fetch_failures_total: AtomicU32::new(0),
         }
     }
 
@@ -261,10 +263,10 @@ impl FrigateClient {
         }
     }
 
-    /// Number of consecutive `get_transaction` calls whose request retries
-    /// were all exhausted (a successful fetch resets the count to zero).
-    pub fn consecutive_tx_fetch_failures(&self) -> u32 {
-        self.consecutive_tx_fetch_failures.load(Ordering::Relaxed)
+    /// Cumulative number of `get_transaction` calls whose request retries
+    /// were all exhausted on this connection (never reset by a success).
+    pub fn total_tx_fetch_failures(&self) -> u32 {
+        self.tx_fetch_failures_total.load(Ordering::Relaxed)
     }
 
     /// Returns the network this server is following.
@@ -318,20 +320,17 @@ impl FrigateClient {
     /// Fetches a full transaction by txid, retrying transient failures.
     ///
     /// A call whose request retries were all exhausted counts as one
-    /// consecutive transaction-fetch failure on this client; a successful
-    /// call resets the count to zero. Callers use the count to detect a
-    /// broken connection.
+    /// cumulative transaction-fetch failure on this client; a successful
+    /// call does NOT reset the count, so an intermittently failing server
+    /// still eventually crosses the caller's broken-connection budget
+    /// instead of silently dropping outputs forever. Callers use the count
+    /// to detect a broken connection.
     pub async fn get_transaction(&self, txid: Txid) -> Result<FullTx> {
         let result = retry_request!(self, "GetTx request", request::GetTx { txid });
         match result {
-            Ok(full_tx) => {
-                self.consecutive_tx_fetch_failures
-                    .store(0, Ordering::Relaxed);
-                Ok(full_tx)
-            }
+            Ok(full_tx) => Ok(full_tx),
             Err(err) => {
-                self.consecutive_tx_fetch_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.tx_fetch_failures_total.fetch_add(1, Ordering::Relaxed);
                 Err(err)
             }
         }

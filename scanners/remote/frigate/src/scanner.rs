@@ -24,10 +24,12 @@ use spdk_core::scanner::{DiscoveredOutput, ScanResult};
 /// yields one event at a time after that.
 type EventQueue = Arc<Mutex<VecDeque<FrigateEvent>>>;
 
-/// Consecutive transaction-fetch failures (counted after each call's request
-/// retries were exhausted) tolerated before the connection is treated as
-/// broken and the worker stops.
-const MAX_CONSECUTIVE_TX_FETCH_FAILURES: u32 = 10;
+/// Cumulative transaction-fetch failures (counted after each call's request
+/// retries were exhausted; NOT reset by successful fetches) tolerated before
+/// the connection is treated as broken and the worker stops. Total rather
+/// than consecutive: a server that fails intermittently would otherwise
+/// never cross the budget while silently dropping outputs (F-rev1214).
+const MAX_TX_FETCH_FAILURES: u32 = 10;
 
 /// Events from a [`FrigateScanner`] worker.
 ///
@@ -123,7 +125,20 @@ struct Watch {
     tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
     inspected_txids: HashMap<ElectrumScriptHash, HashSet<Txid>>,
     unconfirmed: HashMap<Txid, HashMap<OutPoint, DiscoveredOutput>>,
+    /// Transactions whose fetch was skipped below the failure budget, queued
+    /// for in-run re-request (F-rev1214): a skip must not be final.
+    retry_fetches: HashMap<Txid, PendingFetch>,
     caught_up: bool,
+}
+
+/// A queued re-fetch: a `get_transaction` skipped below the failure budget
+/// (see [`FrigateScanner::discover`]), kept so the fetch is retried in-run
+/// instead of dropping the transaction silently. `confirmed` is the leg the
+/// entry came from: `Some(height)` re-emits `Confirmed` once fetched,
+/// `None` re-emits `Unconfirmed`.
+struct PendingFetch {
+    tweak: PublicKey,
+    confirmed: Option<u32>,
 }
 
 pub struct FrigateScanner {
@@ -236,7 +251,9 @@ impl FrigateScanner {
         let subscribe_params = request::SpSubscribe {
             scan_priv_key: self.b_scan,
             spend_pub_key: self.sp_receiver.receiving_code().m_pubkey(),
-            start: Some(request::SpSubscribeStart::Point(from.to_consensus_u32().into())),
+            start: Some(request::SpSubscribeStart::Point(
+                from.to_consensus_u32().into(),
+            )),
             labels: self.labels.take(),
         };
         if let Err(err) = self.client.subscribe(subscribe_params).await {
@@ -247,6 +264,7 @@ impl FrigateScanner {
             tracked_scripts: HashMap::new(),
             inspected_txids: HashMap::new(),
             unconfirmed: HashMap::new(),
+            retry_fetches: HashMap::new(),
             caught_up: false,
         };
 
@@ -257,15 +275,7 @@ impl FrigateScanner {
                 .entry(script_hash)
                 .or_default()
                 .extend(outpoints);
-            let request = request::ScriptHashSubscribe { script_hash };
-            match self.client.scripthash_subscribe(request).await {
-                Ok(_) => sweep_script(&self.client, script_hash, &mut watch, queue).await?,
-                // The script stays tracked: if a spend arrives later, the
-                // script-hash notification re-runs the sweep.
-                Err(err) => {
-                    error!("Unable to resubscribe previous output script {script_hash}: {err}");
-                }
-            }
+            subscribe_and_sweep(&self.client, script_hash, &mut watch, queue).await?;
         }
 
         while let Some(event) = self.client.events.next().await {
@@ -280,7 +290,9 @@ impl FrigateScanner {
                 Notification::ScriptHash(notification) => {
                     self.on_script_hash(notification, queue, &mut watch).await?;
                 }
-                Notification::Header(header) => self.on_header(&header, queue)?,
+                Notification::Header(header) => {
+                    self.on_header(&header, queue, &mut watch).await?;
+                }
                 Notification::Unknown(notification) => {
                     debug!("Ignoring unsupported notification: {notification:?}");
                 }
@@ -319,10 +331,15 @@ impl FrigateScanner {
                 .map_err(|err| format!("invalid block height {height}: {err}"))?;
             let blkhash = header.header.block_hash();
             for (txid, tweak) in tweaks {
-                let Some(discovered_outputs) = self.discover(txid, &tweak).await? else {
+                let Some(discovered_outputs) =
+                    self.discover(txid, &tweak, watch, Some(height)).await?
+                else {
                     continue;
                 };
                 watch.unconfirmed.remove(&txid);
+                // A queued re-fetch for this txid is now resolved: drop it so
+                // a stale leg cannot re-emit after the Confirmed above.
+                watch.retry_fetches.remove(&txid);
                 subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
                 push(
                     queue,
@@ -337,11 +354,14 @@ impl FrigateScanner {
         }
 
         for (txid, tweak) in mempool {
-            let Some(discovered_outputs) = self.discover(txid, &tweak).await? else {
+            let Some(discovered_outputs) = self.discover(txid, &tweak, watch, None).await? else {
                 continue;
             };
             subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
             watch.unconfirmed.insert(txid, discovered_outputs.clone());
+            // A queued re-fetch for this txid is now resolved: drop it so a
+            // stale leg cannot re-emit after the Unconfirmed above.
+            watch.retry_fetches.remove(&txid);
             push(
                 queue,
                 FrigateEvent::Unconfirmed {
@@ -350,6 +370,11 @@ impl FrigateScanner {
                 },
             );
         }
+
+        // Re-request fetches skipped earlier in the run so a recovered
+        // historical output precedes `CaughtUp`: once the consumer advances
+        // its checkpoint past the tx, a restart never re-delivers it.
+        self.retry_pending(queue, watch).await?;
 
         if notification.progress >= 1.0 && !watch.caught_up {
             watch.caught_up = true;
@@ -373,7 +398,16 @@ impl FrigateScanner {
         sweep_script(&self.client, script_hash, watch, queue).await
     }
 
-    fn on_header(&mut self, header: &HeaderNotification, queue: &EventQueue) -> Result<(), String> {
+    async fn on_header(
+        &mut self,
+        header: &HeaderNotification,
+        queue: &EventQueue,
+        watch: &mut Watch,
+    ) -> Result<(), String> {
+        // Periodic retry trigger: header notifications arrive on every new
+        // block even with no wallet activity, so a queued mempool fetch is
+        // re-requested without waiting for the next silent-payment event.
+        self.retry_pending(queue, watch).await?;
         let notified = header.height();
         let new_height = Height::from_consensus(notified)
             .map_err(|err| format!("invalid tip height {notified}: {err}"))?;
@@ -410,25 +444,38 @@ impl FrigateScanner {
     /// Fetches `txid` and returns its owned outputs, or `None` when the
     /// transaction holds none of ours or could not be processed.
     ///
-    /// A transaction fetch that exhausts the client's retries is skipped (with
-    /// a warning) unless the consecutive-failure budget is exceeded, in which
+    /// A transaction fetch that exhausts the client's retries is skipped
+    /// (with a warning) and queued on `watch.retry_fetches` for in-run
+    /// re-request, unless the cumulative-failure budget is exceeded, in which
     /// case the connection is treated as broken and the worker stops. The
     /// error is surfaced as [`FrigateEvent::Disconnected`].
     async fn discover(
         &self,
         txid: Txid,
         tweak: &PublicKey,
+        watch: &mut Watch,
+        confirmed: Option<u32>,
     ) -> Result<Option<HashMap<OutPoint, DiscoveredOutput>>, String> {
         let full_tx = match self.client.get_transaction(txid).await {
             Ok(full_tx) => full_tx,
             Err(err) => {
-                let failures = self.client.consecutive_tx_fetch_failures();
-                if failures > MAX_CONSECUTIVE_TX_FETCH_FAILURES {
+                let failures = self.client.total_tx_fetch_failures();
+                if failures > MAX_TX_FETCH_FAILURES {
                     return Err(format!(
-                        "{failures} consecutive transaction-fetch failures (limit {MAX_CONSECUTIVE_TX_FETCH_FAILURES}); connection treated as broken"
+                        "{failures} transaction-fetch failures (limit {MAX_TX_FETCH_FAILURES}); connection treated as broken"
                     ));
                 }
                 warn!("Skipping transaction {txid} after fetch failure: {err}");
+                // Queue for in-run retry (F-rev1214): a skipped fetch must
+                // not silently drop the transaction. Re-requested on every
+                // later notification and before `CaughtUp`.
+                watch.retry_fetches.insert(
+                    txid,
+                    PendingFetch {
+                        tweak: *tweak,
+                        confirmed,
+                    },
+                );
                 return Ok(None);
             }
         };
@@ -444,6 +491,64 @@ impl FrigateScanner {
             }
         }
     }
+
+    /// Re-requests every queued transaction fetch (see `discover`). A retry
+    /// that succeeds is processed exactly like the original leg would have
+    /// been; one that fails again is re-queued by `discover`. Called on
+    /// every silent-payment and header notification, so a skipped fetch is
+    /// retried within the run — before `CaughtUp`, and on later blocks for
+    /// mempool entries.
+    async fn retry_pending(&self, queue: &EventQueue, watch: &mut Watch) -> Result<(), String> {
+        let pending: Vec<(Txid, PendingFetch)> = std::mem::take(&mut watch.retry_fetches)
+            .into_iter()
+            .collect();
+        for (txid, fetch) in pending {
+            let confirmed = fetch.confirmed;
+            let Some(discovered_outputs) =
+                self.discover(txid, &fetch.tweak, watch, confirmed).await?
+            else {
+                continue;
+            };
+            if let Some(height) = confirmed {
+                match self.client.get_block_header(height).await {
+                    Ok(header) => {
+                        watch.unconfirmed.remove(&txid);
+                        let blkheight = Height::from_consensus(height)
+                            .map_err(|err| format!("invalid block height {height}: {err}"))?;
+                        let blkhash = header.header.block_hash();
+                        subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
+                        push(
+                            queue,
+                            FrigateEvent::Confirmed(ScanResult {
+                                blkheight,
+                                blkhash,
+                                discovered_inputs: HashSet::new(),
+                                discovered_outputs,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        // Header still failing: keep the entry queued; the
+                        // next notification retries it. The retry path never
+                        // aborts the worker — the main path owns that policy.
+                        warn!("Retry of {txid}: block header {height} failed: {err}");
+                        watch.retry_fetches.insert(txid, fetch);
+                    }
+                }
+            } else {
+                subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
+                watch.unconfirmed.insert(txid, discovered_outputs.clone());
+                push(
+                    queue,
+                    FrigateEvent::Unconfirmed {
+                        txid,
+                        discovered_outputs,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Queues an event for the consumer. Infallible: the queue drops with the
@@ -452,42 +557,44 @@ fn push(queue: &EventQueue, event: FrigateEvent) {
     queue.lock().unwrap().push_back(event);
 }
 
-/// Subscribes to the script hash of every discovered output and tracks its outpoints.
+/// Subscribes to the script hash /// Subscribes to the script of every discovered output and tracks its outpoints.
 ///
-/// For a script tracked for the first time, the subscription is immediately followed by a
-/// history sweep: the Frigate protocol reports a script's pre-existing history only in the
-/// subscribe response and does not re-notify it, so spends that pre-date the subscription
-/// (an output spent inside the block we just learned about, or while the wallet was offline)
-/// are detected here and emitted as [`FrigateEvent::Spent`].
+/// Tracking happens in full BEFORE any subscribe-and-sweep: a discovery that
+/// carries two outpoints on the same script (one transaction paying twice to
+/// the same taproot key) must have both outpoints tracked when the history
+/// sweep runs — `script_events` checks spent inputs against `tracked_scripts`,
+/// so a sibling outpoint missing from tracking at sweep time makes its
+/// pre-existing spend invisible to the only sweep that will ever see it.
 ///
-/// Subscribe failures are logged and skipped (the script stays tracked; a later script-hash
-/// notification re-runs the sweep). A disconnect while sweeping stops the scan.
+/// Each newly-tracked script is subscribed and swept exactly once. Scripts that
+/// were already tracked are skipped entirely: their sweep ran when tracking
+/// began, and any spend AFTER that subscribe arrives as a script-hash status
+/// notification, which `on_script_hash` re-sweeps.
+///
+/// Failures are fatal (see `subscribe_and_sweep`).
 async fn subscribe_outputs(
     client: &FrigateClient,
     watch: &mut Watch,
     discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
     queue: &EventQueue,
 ) -> Result<(), String> {
+    let mut new_scripts: Vec<ElectrumScriptHash> = Vec::new();
     for (outpoint, output) in discovered_outputs {
         let script_hash = ElectrumScriptHash::from(output.txout.script_pubkey.as_script());
-        let first_output_for_script = !watch.tracked_scripts.contains_key(&script_hash);
+        if !watch.tracked_scripts.contains_key(&script_hash) {
+            if !new_scripts.contains(&script_hash) {
+                new_scripts.push(script_hash);
+            }
+        }
         watch
             .tracked_scripts
             .entry(script_hash)
             .or_default()
             .insert(*outpoint);
+    }
 
-        if !first_output_for_script {
-            continue;
-        }
-
-        let request = request::ScriptHashSubscribe { script_hash };
-        if let Err(err) = client.scripthash_subscribe(request).await {
-            error!("Unable to subscribe to script hash {script_hash}: {err}");
-            continue;
-        }
-
-        sweep_script(client, script_hash, watch, queue).await?;
+    for script_hash in new_scripts {
+        subscribe_and_sweep(client, script_hash, watch, queue).await?;
     }
     Ok(())
 }
@@ -544,7 +651,7 @@ fn emit_script_events(events: Vec<FrigateEvent>, watch: &mut Watch, queue: &Even
 ///
 /// Errors: a `get_history` failure is logged and yields no events (the next notification for
 /// the script re-runs the sweep); a transaction fetch that exhausts the client's retries is
-/// skipped uninspected unless the consecutive-failure budget is exceeded, in which case the
+/// skipped uninspected unless the cumulative-failure budget is exceeded, in which case the
 /// connection is treated as broken and the error propagates (the worker stops and
 /// surfaces [`FrigateEvent::Disconnected`]; the txid stays uninspected so a restart re-checks it).
 async fn script_events(
@@ -559,9 +666,9 @@ async fn script_events(
     let history = match client.get_history(script_hash).await {
         Ok(history) => history,
         Err(err) => {
-            // Transient: the next notification for this script re-runs the sweep.
-            error!("Unable to inspect history for script hash {script_hash}: {err}");
-            return Ok(Vec::new());
+            return Err(format!(
+                "Unable to inspect history for script hash {script_hash}: {err}"
+            ));
         }
     };
 
@@ -601,10 +708,10 @@ async fn script_events(
         let full_tx = match client.get_transaction(txid).await {
             Ok(full_tx) => full_tx,
             Err(err) => {
-                let failures = client.consecutive_tx_fetch_failures();
-                if failures > MAX_CONSECUTIVE_TX_FETCH_FAILURES {
+                let failures = client.total_tx_fetch_failures();
+                if failures > MAX_TX_FETCH_FAILURES {
                     return Err(format!(
-                        "{failures} consecutive transaction-fetch failures (limit {MAX_CONSECUTIVE_TX_FETCH_FAILURES}); connection treated as broken"
+                        "{failures} transaction-fetch failures (limit {MAX_TX_FETCH_FAILURES}); connection treated as broken"
                     ));
                 }
                 error!("Unable to fetch transaction {txid}: {err}");
@@ -687,4 +794,29 @@ pub fn process_outputs(
     }
 
     Ok(res)
+}
+
+/// Subscribes to `script_hash` and sweeps its existing history once.
+///
+/// Both steps are mandatory. The Frigate server reports a script's pre-existing
+/// history only in the subscribe response and does not re-notify it, so this is
+/// the single chance to detect spends that pre-date the subscription — offline
+/// spends, or a spend confirmed in the same block the output was discovered in.
+/// Any failure is fatal: the caller surfaces `Disconnected`, the consumer
+/// re-subscribes from its checkpoint, and the replay re-runs the sweep with
+/// identical inputs (confirmed outputs are idempotent, B3.4 dedupe).
+async fn subscribe_and_sweep(
+    client: &FrigateClient,
+    script_hash: ElectrumScriptHash,
+    watch: &mut Watch,
+    queue: &EventQueue,
+) -> Result<(), String> {
+    let request = request::ScriptHashSubscribe { script_hash };
+    if let Err(err) = client.scripthash_subscribe(request).await {
+        return Err(format!(
+            "scripthash subscribe failed for {script_hash}: {err} — \
+             pre-subscribe spends are unrecoverable without a re-subscribe"
+        ));
+    }
+    sweep_script(client, script_hash, watch, queue).await
 }
