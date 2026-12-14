@@ -340,16 +340,17 @@ impl FrigateScanner {
                 // A queued re-fetch for this txid is now resolved: drop it so
                 // a stale leg cannot re-emit after the Confirmed above.
                 watch.retry_fetches.remove(&txid);
-                subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
+                // subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
                 push(
                     queue,
                     FrigateEvent::Confirmed(ScanResult {
                         blkheight,
                         blkhash,
                         discovered_inputs: HashSet::new(),
-                        discovered_outputs,
+                        discovered_outputs: discovered_outputs.clone(),
                     }),
                 );
+                subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
             }
         }
 
@@ -357,7 +358,6 @@ impl FrigateScanner {
             let Some(discovered_outputs) = self.discover(txid, &tweak, watch, None).await? else {
                 continue;
             };
-            subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
             watch.unconfirmed.insert(txid, discovered_outputs.clone());
             // A queued re-fetch for this txid is now resolved: drop it so a
             // stale leg cannot re-emit after the Unconfirmed above.
@@ -366,9 +366,10 @@ impl FrigateScanner {
                 queue,
                 FrigateEvent::Unconfirmed {
                     txid,
-                    discovered_outputs,
+                    discovered_outputs: discovered_outputs.clone(),
                 },
             );
+            subscribe_outputs(&self.client, watch, &discovered_outputs, queue).await?;
         }
 
         // Re-request fetches skipped earlier in the run so a recovered
