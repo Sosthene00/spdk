@@ -1,0 +1,18 @@
+[package]
+name = "chain-correctness"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Self-contained chain-correctness primitives: identity probe, hash checkpoints, hash continuity, depth-buffer confirms, reorg invalidation, graded zero-match signal."
+
+[dependencies]
+bitcoin = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+
+[lints]
+workspace = true

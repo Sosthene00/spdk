@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "chain-correctness",
   "spdk-core",
   "backends/blindbit-v1",
   "spdk-wallet",
