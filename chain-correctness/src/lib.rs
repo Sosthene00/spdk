@@ -5,7 +5,7 @@
 //! unified trait layer. The unified chain-monitor trait layer (lane G1) can
 //! adopt these primitives by calling them from its trait default methods.
 //!
-//! # Deliverable mapping (frigate-restart card t_a2556249, rulings D3-D5)
+//! # Deliverable mapping (frigate-restart card `t_a2556249`, rulings D3-D5)
 //!
 //! | Deliverable | Ruling | Where |
 //! |---|---|---|

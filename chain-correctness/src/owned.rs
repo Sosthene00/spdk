@@ -68,7 +68,7 @@ pub enum PurgePlan {
 /// Returns the purge plan for a reorg strictly above the checkpoint, or a
 /// loud [`ChainIntegrityError::ReorgAcrossCheckpoint`] when the reorg crossed
 /// the checkpoint (the checkpoint is itself invalid).
-pub fn plan_reorg_invalidation(
+pub const fn plan_reorg_invalidation(
     checkpoint: &ChainCheckpoint,
     fork_height: u32,
 ) -> Result<PurgePlan, ChainIntegrityError> {

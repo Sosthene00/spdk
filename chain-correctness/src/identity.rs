@@ -73,14 +73,14 @@ fn probe_regtest_identity(
             ),
         }
     })?;
-    if let Some(cross_check_hash) = cross_check {
-        if cross_check_hash != backend_hash {
+    if let Some(cross_check_hash) = cross_check
+        && cross_check_hash != backend_hash
+    {
             return Err(ChainIntegrityError::IdentityCrossCheckMismatch {
                 at_height: 1,
                 backend_hash,
                 cross_check_hash,
             });
-        }
     }
     Ok(())
 }
