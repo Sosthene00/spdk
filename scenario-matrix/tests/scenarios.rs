@@ -22,12 +22,13 @@ use chain_correctness::identity::{probe_identity, ObservedChainIdentity};
 use chain_correctness::zero_match::ZeroMatchTracker;
 use futures::Stream;
 use spdk_core::chain::ChainBackend;
-use spdk_core::monitor::ChainMonitor as _;
+use spdk_core::monitor::{Capability, ChainError, ChainMonitor as _};
 use spdk_core::monitor::MonitorEvent;
 use spdk_core::scanner::Scanner as _;
+use frigate::BitcoindRpc;
 use scenario_matrix::{
-    chain_headers, BlindbitFixture, BlindbitScript, ElectrumFixture, ElectrumScript,
-    HistoryEntry, SpHistoryEntry,
+    chain_headers, BitcoindFixture, BitcoindScript, BlindbitFixture, BlindbitScript,
+    ElectrumFixture, ElectrumScript, HistoryEntry, SpHistoryEntry,
 };
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash;
@@ -826,6 +827,8 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
         wallet.sp_receiver,
         None,
         (height(0), genesis_block(Network::Bitcoin).block_hash()),
+        Network::Regtest,
+        None,
     )
     .await
     .expect("connect");
@@ -948,6 +951,8 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
         wallet.sp_receiver,
         None,
         (height(0), genesis_block(Network::Bitcoin).block_hash()),
+        Network::Regtest,
+        None,
     )
     .await
     .expect("connect");
@@ -1000,4 +1005,115 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
         fixture.history_queries() >= 2,
         "the reorg was observed through a re-inspection of script history"
     );
+}
+
+/// S14 — bitcoind-RPC-backed hash attestation on the frigate leg (D4). The
+/// electrum/friglet wire cannot self-attest a block hash for a height, so
+/// [`frigate::FrigateMonitor`] may only declare
+/// `verified_tip_with_hash` when a configured bitcoind (the only tip
+/// authority per D4) is supplied at connect and its attestation of the
+/// hash-at-height-1 agrees with the wire's own data path
+/// ([`spdk_core::monitor::probe_chain_identity`], fail-fast on mismatch).
+/// Clauses: D4 (checkpoints and identity), D3 (tip is a trait capability —
+/// declared, never faked).
+#[tokio::test]
+async fn s14_frigate_bitcoind_crosscheck_declares_verified_tip() {
+    let wallet = wallet();
+    let chain = chain_headers(10);
+    let fixture = ElectrumFixture::start(ElectrumScript::default().with_chain(10)).await;
+    // The sanctioned cross-check attests the SAME chain the wire serves.
+    let bitcoind = BitcoindFixture::start(
+        BitcoindScript::new()
+            .with_hash(0, genesis_block(Network::Regtest).block_hash())
+            .with_hash(1, chain[0].block_hash()),
+    );
+    let rpc = BitcoindRpc::new(bitcoind.url(), "user", "pass");
+
+    let monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        Some(&rpc),
+    )
+    .await
+    .expect("matching cross-check must not refuse the scan");
+
+    assert!(
+        monitor.capabilities().verified_tip_with_hash,
+        "attested connect must declare verified_tip_with_hash"
+    );
+    assert!(
+        monitor
+            .capabilities()
+            .requires(Capability::VerifiedTipWithHash)
+            .is_ok(),
+        "the declared capability must be requestable"
+    );
+}
+
+/// S14b — a bitcoind cross-check that DISAGREES with the wire's own
+/// hash-at-height-1 attestation is a loud refusal: fail-fast, never scan on
+/// a mis-attested chain (D4).
+#[tokio::test]
+async fn s14b_frigate_crosscheck_mismatch_refuses_to_scan() {
+    let wallet = wallet();
+    let fixture = ElectrumFixture::start(ElectrumScript::default().with_chain(10)).await;
+    let bitcoind = BitcoindFixture::start(
+        BitcoindScript::new()
+            .with_hash(0, genesis_block(Network::Regtest).block_hash())
+            .with_hash(1, derived_hash(0xAB, 1)),
+    );
+    let rpc = BitcoindRpc::new(bitcoind.url(), "user", "pass");
+
+    let err = match frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        Some(&rpc),
+    )
+    .await
+    {
+        Ok(_) => panic!("a disagreeing cross-check must refuse to scan"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, ChainError::Consistency { .. }),
+        "mismatch must surface as a Consistency fact, got {err:?}"
+    );
+}
+
+/// S14c — without a supplied bitcoind cross-check the frigate leg keeps the
+/// CURRENT contract: connect succeeds, `verified_tip_with_hash` stays
+/// undeclared (the wire cannot self-attest), consumers branch on the
+/// capability (D4/D2).
+#[tokio::test]
+async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
+    let wallet = wallet();
+    let fixture = ElectrumFixture::start(ElectrumScript::default().with_chain(10)).await;
+
+    let monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("unattested connect keeps working");
+
+    assert!(!monitor.capabilities().verified_tip_with_hash);
+    assert!(matches!(
+        monitor
+            .capabilities()
+            .requires(Capability::VerifiedTipWithHash),
+        Err(ChainError::CapabilityRefused { capability }) if capability == "verified_tip_with_hash"
+    ));
 }

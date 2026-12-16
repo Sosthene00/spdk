@@ -42,3 +42,6 @@ Expected-failure scenarios are pinned with `#[ignore = "<violated clause>"]`
 so `cargo test --workspace` stays green while keeping them enumerated as the
 integration card's checklist. Run them explicitly with
 `cargo test -p scenario-matrix -- --ignored`.
+| S14 | `s14_frigate_bitcoind_crosscheck_declares_verified_tip` | **D4** (checkpoints and identity; D3 tip capability) | The electrum wire cannot self-attest a hash for a height, so FrigateMonitor declares `verified_tip_with_hash` only when a bitcoind RPC cross-check is supplied at connect and its hash-at-height-1 attestation agrees with the wire's own data path (`get_block_header(1)`), via `probe_chain_identity` — checkpoints can then commit hash-backed on the frigate leg. |
+| S14b | `s14b_frigate_crosscheck_mismatch_refuses_to_scan` | **D4** | A bitcoind cross-check that disagrees with the wire's hash-at-height-1 attestation is a loud `Consistency` fact: fail-fast, refuse to scan — never scan on a mis-attested chain. |
+| S14c | `s14c_frigate_without_crosscheck_keeps_capability_undeclared` | **D4/D2** | Without a supplied bitcoind cross-check, connect succeeds but `verified_tip_with_hash` stays undeclared (the wire cannot self-attest); consumers branch on the capability, never on backend identity. |
