@@ -49,9 +49,9 @@ use spdk_core::monitor::{
 use spdk_core::scanner::DiscoveredOutput;
 
 use chain_correctness::checkpoint::ChainCheckpoint;
-use chain_correctness::identity::ObservedChainIdentity;
 use chain_correctness::continuity::{BlockLink, validate_continuity};
 use chain_correctness::error::ChainIntegrityError;
+use chain_correctness::identity::ObservedChainIdentity;
 use chain_correctness::owned::{
     OutputState, OwnedOutputRow, PurgePlan, partition_for_purge, plan_reorg_invalidation,
 };
@@ -442,18 +442,26 @@ impl FrigateMonitor {
         expected_network: Network,
         cross_check: Option<&BitcoindRpc>,
     ) -> Result<Self, ChainError> {
-        let (client, driver) = connect_client(&host_url).await?;
+        let (client, mut driver) = connect_client(&host_url).await?;
         let caps = match cross_check {
             Some(rpc) => {
                 let bitcoind_genesis = rpc.block_hash(0).await?;
                 let bitcoind_hash_at_1 = rpc.block_hash(1).await?;
-                let wire_hash_at_1 = client
-                    .get_block_header(1)
+                // The split client/drive model (phase-1 reconciliation):
+                // the socket is idle unless the driver is polled, so the
+                // attestation request is driven like every other request.
+                let attest = |detail: String| ChainError::Consistency { detail };
+                let wire_hash_at_1 = drive(&mut driver, client.get_block_header(1))
                     .await
-                    .map_err(|e| ChainError::Consistency {
-                        detail: format!(
+                    .map_err(|e| {
+                        attest(format!(
                             "frigate wire cannot attest hash-at-height-1 (attested connect): {e}"
-                        ),
+                        ))
+                    })?
+                    .map_err(|e| {
+                        attest(format!(
+                            "frigate wire cannot attest hash-at-height-1 (attested connect): {e}"
+                        ))
                     })?
                     .header
                     .block_hash();
@@ -1601,13 +1609,17 @@ mod tests {
         assert!(
             matches!(
                 leg_opening_fact(false),
-                MonitorEvent::Extension(BackendExtension::Frigate { via_push_stream: false })
+                MonitorEvent::Extension(BackendExtension::Frigate {
+                    via_push_stream: false
+                })
             ),
             "the pull leg must open with via_push_stream=false"
         );
         assert!(matches!(
             leg_opening_fact(true),
-            MonitorEvent::Extension(BackendExtension::Frigate { via_push_stream: true })
+            MonitorEvent::Extension(BackendExtension::Frigate {
+                via_push_stream: true
+            })
         ));
     }
 }

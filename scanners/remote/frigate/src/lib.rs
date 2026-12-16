@@ -1,5 +1,5 @@
-pub mod attest;
 mod adapter;
+pub mod attest;
 mod scanner;
 
 pub use attest::BitcoindRpc;
