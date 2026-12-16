@@ -160,6 +160,12 @@ pub fn probe_chain_identity(
 #[derive(Debug)]
 pub struct ZeroMatchGate(ZeroMatchTracker);
 
+impl Default for ZeroMatchGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ZeroMatchGate {
     #[must_use]
     pub const fn new() -> Self {
