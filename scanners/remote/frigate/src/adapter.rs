@@ -351,6 +351,9 @@ struct EventStream<'a> {
     sp_receiver: SpReceiver,
     labels: Option<Vec<u32>>,
     tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    /// Fresh per stream BY DESIGN (CONTRACT rule 5): every reconnect re-sweep
+    /// re-derives spend facts from pull; cross-stream dedup is consumer
+    /// policy (rule 8). Do not hoist this into the monitor.
     inspected_txids: HashMap<ElectrumScriptHash, HashSet<Txid>>,
     pending: VecDeque<MonitorEvent>,
     phase: Phase,
@@ -491,8 +494,11 @@ async fn run_sweep(state: &mut EventStream<'_>) -> Result<(), MonitorEvent> {
                     // script-history pull surface itself instead of waiting
                     // for a script-hash push to trigger the inspection — a
                     // dropped push can never leave the consumer stale across
-                    // a re-sweep. Spends are folded AFTER the discoveries so
-                    // Confirmed-before-Spent ordering holds (CONTRACT rule 1).
+                    // a re-sweep that completes (progress 1.0). A sweep that
+                    // dies early reports its Disconnected fact (rule 4); the
+                    // reconnect re-sweep re-derives everything. Spends are
+                    // folded AFTER the discoveries so Confirmed-before-Spent
+                    // ordering holds (CONTRACT rule 1).
                     for script_hash in state.tracked_scripts.keys().copied().collect::<Vec<_>>() {
                         let spends = confirmed_spends(state, script_hash).await?;
                         state.pending.extend(FrigateAdapter::on_spends(spends));
