@@ -11,9 +11,14 @@ use bitcoin::{BlockHash, OutPoint, Txid};
 use futures::Stream;
 
 use crate::monitor::capability::{Capability, CapabilitySet};
-use crate::monitor::core::{BlockDataBundle, ChainMonitor as _, ChainMonitorCore, LiveEventSource, MatchedInput, MatchedOutput, MonitorSession};
+use crate::monitor::core::{
+    BlockDataBundle, ChainMonitor as _, ChainMonitorCore, LiveEventSource, MatchedInput,
+    MatchedOutput, MonitorSession,
+};
 use crate::monitor::error::ChainError;
-use crate::monitor::events::{BackendExtension, events_for_block, MonitorEvent, OutputEvent, SpendEvent};
+use crate::monitor::events::{
+    BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
+};
 
 fn dummy_hash() -> BlockHash {
     BlockHash::from_byte_array([0u8; 32])
@@ -176,15 +181,30 @@ fn terminal_failure_surfaces_as_fact() {
 fn undeclared_capability_is_refused() {
     let caps = CapabilitySet::none();
     assert_eq!(caps, CapabilitySet::default());
-    for capability in [Capability::MempoolLeg, Capability::VerifiedTipWithHash, Capability::PushStream] {
+    for capability in [
+        Capability::MempoolLeg,
+        Capability::VerifiedTipWithHash,
+        Capability::PushStream,
+    ] {
         assert!(
-            matches!(caps.requires(capability), Err(ChainError::CapabilityRefused { .. })),
+            matches!(
+                caps.requires(capability),
+                Err(ChainError::CapabilityRefused { .. })
+            ),
             "undeclared {capability:?} must be refused"
         );
     }
     // Declaring exactly one capability enables exactly that one.
-    assert!(caps.with_push_stream().requires(Capability::PushStream).is_ok());
-    assert!(caps.with_push_stream().requires(Capability::MempoolLeg).is_err());
+    assert!(
+        caps.with_push_stream()
+            .requires(Capability::PushStream)
+            .is_ok()
+    );
+    assert!(
+        caps.with_push_stream()
+            .requires(Capability::MempoolLeg)
+            .is_err()
+    );
 }
 
 /// Startup sweep is mandatory: live events are refused before it, and the
@@ -208,7 +228,10 @@ fn startup_sweep_is_mandatory_and_one_shot() {
         Err(ChainError::ContractViolation { detail }) => {
             assert!(detail.contains("startup sweep"));
         }
-        other => panic!("events before sweep must be refused, got {:?}", other.map(|_| ())),
+        other => panic!(
+            "events before sweep must be refused, got {:?}",
+            other.map(|_| ())
+        ),
     }
 
     session.startup_sweep().expect("first sweep succeeds");

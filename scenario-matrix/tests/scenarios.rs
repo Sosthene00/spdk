@@ -12,27 +12,29 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
 
+use bitcoin::Network;
 use bitcoin::absolute::Height;
-use bitcoin::secp256k1::{SecretKey, Secp256k1};
+use bitcoin::blockdata::constants::genesis_block;
+use bitcoin::hashes::Hash as _;
+use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness};
-use chain_correctness::checkpoint::{commit_checkpoint, verify_resume, ChainCheckpoint, ObservedBlock};
-use chain_correctness::continuity::{validate_chain, BlockLink};
+use chain_correctness::checkpoint::{
+    ChainCheckpoint, ObservedBlock, commit_checkpoint, verify_resume,
+};
+use chain_correctness::continuity::{BlockLink, validate_chain};
 use chain_correctness::error::ChainIntegrityError;
-use chain_correctness::identity::{probe_identity, ObservedChainIdentity};
+use chain_correctness::identity::{ObservedChainIdentity, probe_identity};
 use chain_correctness::zero_match::ZeroMatchTracker;
+use frigate::BitcoindRpc;
 use futures::Stream;
 use futures::StreamExt as _;
+use scenario_matrix::{
+    BitcoindFixture, BitcoindScript, BlindbitFixture, BlindbitScript, ElectrumFixture,
+    ElectrumScript, HistoryEntry, SpHistoryEntry, chain_headers,
+};
 use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{Capability, ChainError, ChainMonitor as _, MonitorEvent};
 use spdk_core::scanner::Scanner as _;
-use frigate::BitcoindRpc;
-use scenario_matrix::{
-    chain_headers, BitcoindFixture, BitcoindScript, BlindbitFixture, BlindbitScript,
-    ElectrumFixture, ElectrumScript, HistoryEntry, SpHistoryEntry,
-};
-use bitcoin::blockdata::constants::genesis_block;
-use bitcoin::hashes::Hash as _;
-use bitcoin::Network;
 
 /// Minimal stderr logger so scanner behavior is observable under `--nocapture`.
 struct StderrLogger;
@@ -572,9 +574,18 @@ async fn until_settled(stream: &mut frigate::FrigateStream) -> Vec<frigate::Frig
 async fn next_monitor_event(
     rx: &mut Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>,
 ) -> Option<MonitorEvent> {
-    tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
-        .await
-        .expect("liveness timeout (fixture misbehaved)")
+    // D1 provenance (replay reconciliation): the unified surface opens with —
+    // and re-tags on pull→push leg switches with — backend `Extension` facts.
+    // Scenario assertions target the behavioral events, so provenance facts
+    // are skipped here rather than assumed away.
+    loop {
+        let event = tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
+            .await
+            .expect("liveness timeout (fixture misbehaved)")?;
+        if !matches!(event, MonitorEvent::Extension(_)) {
+            return Some(event);
+        }
+    }
 }
 
 /// S7 — mandatory startup sweep delivers confirmed scan events with the

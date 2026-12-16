@@ -17,5 +17,5 @@ pub mod electrum_fixture;
 pub use bitcoind_fixture::{BitcoindFixture, BitcoindScript};
 pub use blindbit_fixture::{BlindbitBlock, BlindbitFixture, BlindbitScript};
 pub use electrum_fixture::{
-    chain_headers, ElectrumFixture, ElectrumScript, HistoryEntry, SpHistoryEntry,
+    ElectrumFixture, ElectrumScript, HistoryEntry, SpHistoryEntry, chain_headers,
 };
