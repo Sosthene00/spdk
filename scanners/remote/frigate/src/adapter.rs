@@ -1622,4 +1622,176 @@ mod tests {
             })
         ));
     }
+
+    // ---- D5 depth-buffer confirm rule (t_be59f872) ----
+
+    /// D5: a hash-attested discovery inside the depth buffer of the observed
+    /// tip is HELD — no Confirmed, no checkpoint, no owned row — until the
+    /// observed tip makes it N deep (default 6); it then confirms under its
+    /// OWN block hash with the truthful confirmation count.
+    #[test]
+    fn depth_gate_holds_shallow_batch_until_deep() {
+        let mut adapter = FrigateAdapter::new((h(0), hash(0)));
+
+        // Block 100 folds with the observed tip at 100: 1 conf < 6 → held.
+        let events =
+            adapter.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0)]));
+        assert!(events.is_empty(), "shallow discovery must be held, got {events:?}");
+        assert_eq!(
+            adapter.checkpoint(),
+            (h(0), hash(0)),
+            "the checkpoint never commits onto a shallow height"
+        );
+        assert!(
+            adapter.owned_rows.is_empty(),
+            "no owned row is anchored for a held discovery"
+        );
+
+        // Four more observed blocks: 5 deep — still held.
+        for height in 101..=104u32 {
+            let events = adapter.on_sweep_discovery(&discovery(
+                height,
+                Some(hash(u8::try_from(height).expect("fits"))),
+                vec![],
+            ));
+            assert!(events.is_empty(), "tip {height}: still held, got {events:?}");
+        }
+
+        // The fifth subsequent block (tip 105) makes block 100 exactly 6
+        // deep: the held discovery confirms under its own hash.
+        let events =
+            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0)]));
+        assert_eq!(
+            events.len(), 1,
+            "only the now-deep discovery confirms, got {events:?}"
+        );
+        match &events[0] {
+            MonitorEvent::Confirmed(output) => {
+                assert_eq!(output.txid, txid(1));
+                assert_eq!(
+                    output.block_hash,
+                    Some(hash(100)),
+                    "confirms under its own hash"
+                );
+                assert_eq!(output.confirmation_depth, 6, "truthful D5 depth");
+            }
+            other => panic!("expected Confirmed, got {other:?}"),
+        }
+        assert_eq!(
+            adapter.checkpoint(),
+            (h(100), hash(100)),
+            "checkpoint = deepest deep block, never the shallow tip"
+        );
+
+        // The tip-block discovery is itself shallow: held (dedup of the
+        // already-confirmed key is separate from the hold queue).
+        let events =
+            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0)]));
+        assert!(events.is_empty(), "tip-block discovery stays held");
+    }
+
+    /// D5 on the block-bundle fold: a shallow bundle is held WHOLE (its
+    /// Confirmed and Spent facts together, so Confirmed-before-Spent
+    /// survives the deferral) and drains in ascending height order once the
+    /// observed tip makes it deep.
+    #[test]
+    fn depth_gate_holds_block_bundle_and_drains_in_order() {
+        let mut adapter = FrigateAdapter::new((h(0), hash(0)));
+
+        let blk100 = BlockDataBundle {
+            height: h(100),
+            block_hash: hash(100),
+            tweaks: vec![pubkey(9)],
+            matched_outputs: vec![MatchedOutput {
+                txid: txid(1),
+                vout: 0,
+                tweak: pubkey(1),
+            }],
+            matched_inputs: vec![MatchedInput {
+                outpoint: outpoint(1, 0),
+                spent_by: txid(2),
+            }],
+            confirmation_depth: 1,
+        };
+        assert!(
+            adapter.on_confirmed_block(&blk100, &[]).is_empty(),
+            "shallow bundle held whole"
+        );
+        assert!(
+            adapter.owned_rows.is_empty(),
+            "no rows anchored for a held block"
+        );
+
+        let blk105 = BlockDataBundle {
+            height: h(105),
+            block_hash: hash(105),
+            tweaks: vec![],
+            matched_outputs: vec![],
+            matched_inputs: vec![],
+            confirmation_depth: 1,
+        };
+        let events = adapter.on_confirmed_block(&blk105, &[]);
+        assert_eq!(
+            events.len(), 1,
+            "held bundle drains at the depth boundary, got {events:?}"
+        );
+        assert!(
+            matches!(
+                &events[0],
+                MonitorEvent::Confirmed(o)
+                    if o.txid == txid(1)
+                        && o.block_hash == Some(hash(100))
+                        && o.confirmation_depth == 6
+            ),
+            "drained in order with truthful depth, got {:?}",
+            events[0]
+        );
+        assert_eq!(adapter.checkpoint(), (h(100), hash(100)));
+    }
+
+    /// A reorg above the checkpoint also drops HELD (shallow) discoveries:
+    /// they re-derive from the new chain on a later fold and can only ever
+    /// confirm under the POST-reorg hash — never the stale pre-fork one.
+    #[test]
+    fn reorg_drops_held_shallow_discoveries() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+
+        // Shallow at tip 6: held.
+        assert!(
+            adapter
+                .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0)]))
+                .is_empty()
+        );
+
+        // Same height, different hash: the reorg forked at 6 — the held
+        // pre-fork discovery is dropped with the old chain.
+        adapter
+            .observe_block(BlockLink {
+                height: 6,
+                hash: hash(9),
+                parent_hash: hash(5),
+            })
+            .expect("reorg above checkpoint purges");
+
+        // The observed tip advances to 11...
+        assert!(
+            adapter
+                .on_sweep_discovery(&discovery(11, Some(hash(11)), vec![]))
+                .is_empty()
+        );
+
+        // ...and the re-delivered height-6 discovery (new chain's hash) is
+        // now 6 deep: it confirms under the POST-reorg hash only.
+        let events =
+            adapter.on_sweep_discovery(&discovery(6, Some(hash(9)), vec![(txid(1), 0)]));
+        assert_eq!(events.len(), 1, "re-derived on the new chain, got {events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                MonitorEvent::Confirmed(o) if o.block_hash == Some(hash(9))
+            ),
+            "confirms under the post-reorg hash, got {:?}",
+            events[0]
+        );
+    }
 }

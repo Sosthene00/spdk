@@ -1232,3 +1232,112 @@ async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
         Err(ChainError::CapabilityRefused { capability }) if capability == "verified_tip_with_hash"
     ));
 }
+
+/// S15 — D5 depth buffer is ENFORCED on the unified confirm path: a
+/// hash-attested discovery within the default depth (6) of the observed tip
+/// is HELD — no Confirmed event, no checkpoint commit — until the observed
+/// chain advances past the depth boundary, where the reconnect re-sweep
+/// (pull is truth) confirms it under its OWN block hash with the truthful
+/// depth. Contract: D5 (depth-buffer confirm rule), D2 (re-sweep
+/// re-derivation), D3/D4 (hash-attested anchors).
+#[tokio::test]
+async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, outpoint, _out_script) =
+        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+
+    let mut script = ElectrumScript::default().with_chain(12);
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    script.txs = txs;
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect");
+    monitor.startup_sweep().expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // The payment sits in block 5 with the observed tip at 5 — 1 conf,
+    // inside the depth buffer: HELD. Nothing confirms, nothing checkpoints.
+    let nothing = tokio::time::timeout(
+        Duration::from_millis(500),
+        futures::StreamExt::next(&mut events),
+    )
+    .await;
+    assert!(
+        nothing.is_err(),
+        "D5: a 1-conf discovery must be held, got {nothing:?}"
+    );
+    drop(events);
+    assert_eq!(
+        monitor.checkpoint().0,
+        height(0),
+        "the checkpoint never commits onto a shallow height"
+    );
+
+    // The chain grows: the payment's history now also reaches height 12.
+    fixture.append_sp_history(vec![SpHistoryEntry {
+        height: 12,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }]);
+
+    // Reconnect (consumer policy, D6): the re-sweep observes tip 12, block 5
+    // is 8 deep, and the held discovery confirms under its own hash.
+    let mut events = monitor.events().expect("reconnect events stream");
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("deep-enough discovery must confirm on the re-sweep");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the now-deep payment, got {confirmed:?}");
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(confirmed.confirmation_depth, 6, "truthful D5 depth");
+    let headers = chain_headers(12);
+    assert_eq!(
+        confirmed.block_hash,
+        Some(headers[4].block_hash()),
+        "confirms under its own block hash, never the tip block"
+    );
+
+    // The height-12 copy is itself shallow at tip 12: still held.
+    let nothing = tokio::time::timeout(
+        Duration::from_millis(500),
+        futures::StreamExt::next(&mut events),
+    )
+    .await;
+    assert!(
+        nothing.is_err(),
+        "the tip-block discovery stays held, got {nothing:?}"
+    );
+    assert!(
+        fixture.history_queries() >= 2,
+        "the re-sweep re-queried history (pull is truth)"
+    );
+    drop(events);
+    assert_eq!(
+        monitor.checkpoint().0,
+        height(5),
+        "checkpoint = deepest deep block, never the shallow tip"
+    );
+}
