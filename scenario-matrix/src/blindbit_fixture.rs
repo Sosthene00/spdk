@@ -1,0 +1,271 @@
+//! Fake blindbit-oracle HTTP server.
+//!
+//! std-only (blocking `TcpListener`, one thread per connection), speaks just
+//! enough HTTP/1.1 for `reqwest`. Every response is scripted per block in
+//! [`BlindbitScript`], so failure modes (flavor misconfiguration, stale
+//! old-chain residue, re-pointed chains) are staged deterministically — the
+//! fixture mutates its script only on explicit test action, never on a timer.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::PublicKey;
+use bitcoin::BlockHash;
+use serde_json::{json, Value};
+
+/// Scripted per-block data.
+#[derive(Debug, Clone)]
+pub struct BlindbitBlock {
+    /// Hash the fixture attests for this block (free-form: a blindbit
+    /// instance reports hashes as bare data — no header proof — which is
+    /// exactly why D4 demands hash verification of the attestation).
+    pub hash: BlockHash,
+    /// Tweaks served by `/tweak-index/{h}` (full flavor).
+    pub full_tweaks: Vec<PublicKey>,
+    /// Tweaks served by `/tweaks/{h}` (cut-through flavor).
+    pub cut_through_tweaks: Vec<PublicKey>,
+}
+
+/// Scriptable fixture state.
+#[derive(Debug, Default)]
+pub struct BlindbitScript {
+    /// Tip served by `/block-height`.
+    pub tip: u32,
+    /// Per-block scripted data.
+    pub blocks: BTreeMap<u32, BlindbitBlock>,
+    /// Hash-at-height-1 attestation (identity probe, D4). `None` simulates a
+    /// backend that cannot self-attest.
+    pub hash_at_height_1: Option<BlockHash>,
+    /// Flavor misconfiguration: index endpoints answer empty-but-valid (`[]`)
+    /// while `/info` still advertises full flavor.
+    pub empty_but_valid: bool,
+    /// Requests recorded for endpoint-routing assertions.
+    pub tweak_index_hits: VecDeque<u32>,
+    /// Requests recorded for endpoint-routing assertions.
+    pub cut_through_hits: VecDeque<u32>,
+}
+
+impl BlindbitScript {
+    /// Convenience constructor: `count` blocks whose hashes are derived from
+    /// the height, full flavor, empty cut-through.
+    #[must_use]
+    pub fn new_chain(tip: u32, hash_prefix: u8) -> Self {
+        let mut blocks = BTreeMap::new();
+        for h in 1..=tip {
+            let mut bytes = [hash_prefix; 32];
+            bytes[..4].copy_from_slice(&h.to_be_bytes());
+            blocks.insert(
+                h,
+                BlindbitBlock {
+                    hash: BlockHash::from_byte_array(bytes),
+                    full_tweaks: Vec::new(),
+                    cut_through_tweaks: Vec::new(),
+                },
+            );
+        }
+        Self {
+            tip,
+            blocks,
+            ..Self::default()
+        }
+    }
+}
+
+/// Running fake blindbit instance.
+pub struct BlindbitFixture {
+    /// Base URL to hand to `BlindbitClient::new`.
+    pub url: String,
+    script: Arc<Mutex<BlindbitScript>>,
+}
+
+impl BlindbitFixture {
+    /// Bind a random port on localhost and start serving `script`.
+    #[must_use]
+    pub fn start(script: BlindbitScript) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let addr = listener.local_addr().expect("local addr");
+        let script = Arc::new(Mutex::new(script));
+        let shared = Arc::clone(&script);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || handle_connection(stream, shared));
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            script,
+        }
+    }
+
+    /// Recorded endpoint hits: `(tweak-index hits, cut-through hits)`.
+    #[must_use]
+    pub fn flavor_hits(&self) -> (Vec<u32>, Vec<u32>) {
+        let s = self.script.lock().expect("script lock");
+        (
+            s.tweak_index_hits.iter().copied().collect(),
+            s.cut_through_hits.iter().copied().collect(),
+        )
+    }
+
+    /// The block the fixture would attest at `height`.
+    #[must_use]
+    pub fn attested(&self, height: u32) -> Option<BlindbitBlock> {
+        self.script
+            .lock()
+            .expect("script lock")
+            .blocks
+            .get(&height)
+            .cloned()
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, script: Arc<Mutex<BlindbitScript>>) {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => buf.push(byte[0]),
+        }
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 16 * 1024 {
+            return;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let path = head
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    let (status, body) = route(&path, &script);
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn route(path: &str, script: &Arc<Mutex<BlindbitScript>>) -> (String, String) {
+    let mut s = script.lock().expect("script lock");
+    let path = path.split('?').next().unwrap_or(path);
+
+    if path == "/block-height" {
+        return reply(json!({ "block_height": s.tip }));
+    }
+    if path == "/info" {
+        return reply(json!({
+            "network": "regtest",
+            "height": s.tip,
+            "tweaks_only": false,
+            "tweaks_full_basic": true,
+            "tweaks_full_with_dust_filter": true,
+            "tweaks_cut_through_with_dust_filter": true,
+        }));
+    }
+
+    if let Some(height) = path.strip_prefix("/tweak-index/") {
+        return tweak_reply(&mut s, height, false);
+    }
+    if let Some(height) = path.strip_prefix("/tweaks/") {
+        return tweak_reply(&mut s, height, true);
+    }
+    if let Some(height) = path.strip_prefix("/filter/new-utxos/") {
+        return filter_reply(&s, height, "new-utxos");
+    }
+    if let Some(height) = path.strip_prefix("/filter/spent/") {
+        return filter_reply(&s, height, "spent");
+    }
+    if let Some(height) = path.strip_prefix("/spent-index/") {
+        return match parse_height(height) {
+            Some(h) => match block_hash(&s, h) {
+                Some(hash) => reply(json!({ "block_hash": hash.to_string(), "data": [] })),
+                None => not_found(),
+            },
+            None => not_found(),
+        };
+    }
+    if path.starts_with("/utxos/") {
+        return reply(json!([]));
+    }
+
+    not_found()
+}
+
+fn tweak_reply(
+    s: &mut BlindbitScript,
+    height: &str,
+    cut_through: bool,
+) -> (String, String) {
+    let Some(h) = parse_height(height) else {
+        return not_found();
+    };
+    if cut_through {
+        s.cut_through_hits.push_back(h);
+    } else {
+        s.tweak_index_hits.push_back(h);
+    }
+    if s.empty_but_valid {
+        return reply(json!([]));
+    }
+    match s.blocks.get(&h) {
+        Some(block) => {
+            let tweaks: Vec<PublicKey> = if cut_through {
+                block.cut_through_tweaks.clone()
+            } else {
+                block.full_tweaks.clone()
+            };
+            let encoded: Vec<String> = tweaks.iter().map(ToString::to_string).collect();
+            reply(json!(encoded))
+        }
+        None => not_found(),
+    }
+}
+
+fn filter_reply(s: &BlindbitScript, height: &str, kind: &str) -> (String, String) {
+    let Some(h) = parse_height(height) else {
+        return not_found();
+    };
+    let hash = if h == 1 {
+        s.hash_at_height_1.or_else(|| block_hash(s, h))
+    } else {
+        block_hash(s, h)
+    };
+    match hash {
+        Some(hash) => reply(json!({
+            "block_hash": hash.to_string(),
+            "block_height": h,
+            "data": "00",
+            "filter_type": if kind == "spent" { 1 } else { 0 },
+        })),
+        None => not_found(),
+    }
+}
+
+fn block_hash(s: &BlindbitScript, h: u32) -> Option<BlockHash> {
+    s.blocks.get(&h).map(|b| b.hash)
+}
+
+fn parse_height(raw: &str) -> Option<u32> {
+    raw.parse().ok()
+}
+
+fn reply(value: Value) -> (String, String) {
+    ("200 OK".to_string(), value.to_string())
+}
+
+fn not_found() -> (String, String) {
+    (
+        "404 Not Found".to_string(),
+        json!({ "error": "unmocked endpoint" }).to_string(),
+    )
+}
