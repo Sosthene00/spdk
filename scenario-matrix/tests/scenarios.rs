@@ -978,12 +978,19 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
 /// S13 — reorg reprocessing on the unified monitor (D5). A confirmed
 /// transaction that a reorg moves between blocks (same txid, new height,
 /// new anchor) must be RE-PROCESSED: the inspected-txid memo must not
-/// freeze the pre-reorg view. Wiring proven: parent-hash continuity per
-/// history batch (`chain_correctness::continuity::BlockLink`) and a
-/// purge/invalidation pass over owned-output rows on hash discontinuity —
-/// the consumer re-derives the (txid, vout, `block_hash`, state) row rather
-/// than trusting the memo. Clauses: D5 (reorg reserved schema +
-/// invalidation path), D4 (hash verification of confirmed events).
+/// freeze the pre-reorg view. Proven here: the purge/invalidation path —
+/// the in-stream re-inspection of script history observes the txid at a
+/// different height, purges the owned rows (and the memo) from the stale
+/// anchor, and re-derives the (txid, vout, block_hash, state) row with
+/// the new anchor. The OTHER D5 wiring — parent-hash continuity per
+/// history batch (`chain_correctness::continuity::BlockLink` in
+/// `fold_history -> observe_block`) — is NOT exercised by this scenario
+/// (the fixture's silent-payments history is static); it is covered by
+/// the adapter unit tests. The purge internals (`owned_rows` is private)
+/// are likewise unit-tested at the adapter level; this scenario proves
+/// the consumer-observable re-derivation. Clauses: D5 (reorg reserved
+/// schema + invalidation path), D4 (hash verification of confirmed
+/// events).
 #[tokio::test]
 async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Debug));
@@ -1022,10 +1029,10 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
         }],
     );
     // Staged reorg: the spender re-lands in block 8 with a different block
-    // hash. The SECOND `get_history` (the in-stream re-inspection on the
-    // live leg) serves the rewritten truth, so the reorg lands INSIDE one
-    // stream — exactly where the inspected-txid memo used to freeze the
-    // pre-reorg view.
+    // hash. The fixture serves the rewritten truth from the SECOND
+    // `get_history` (the in-stream re-inspection of script history), so
+    // the reorg lands INSIDE one stream — exactly where the
+    // inspected-txid memo used to freeze the pre-reorg view.
     script.rewritten_history.insert(
         script_hash,
         vec![HistoryEntry {
