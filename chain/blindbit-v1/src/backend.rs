@@ -68,7 +68,11 @@ pub struct BlindbitBackend {
 }
 
 impl BlindbitBackend {
-    pub fn new(host_url: &str) -> Result<Self> {
+    pub const fn new(client: BlindbitClient) -> Self {
+        Self { client }
+    }
+
+    pub fn new_from_url(host_url: &str) -> Result<Self> {
         Ok(Self {
             client: BlindbitClient::new(host_url)?,
         })

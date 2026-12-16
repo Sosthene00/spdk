@@ -6,12 +6,12 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use bitcoin::absolute::Height;
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::Hash as _;
 use bitcoin::{BlockHash, OutPoint, Txid};
-use futures::{Stream, StreamExt};
+use futures::Stream;
 
 use crate::monitor::capability::{Capability, CapabilitySet};
-use crate::monitor::core::{BlockDataBundle, ChainMonitor, ChainMonitorCore, MatchedInput, MatchedOutput, MonitorSession};
+use crate::monitor::core::{BlockDataBundle, ChainMonitor as _, ChainMonitorCore, MatchedInput, MatchedOutput, MonitorSession};
 use crate::monitor::error::ChainError;
 use crate::monitor::events::{events_for_block, MonitorEvent, SpendEvent};
 
@@ -154,7 +154,7 @@ fn terminal_failure_surfaces_as_fact() {
     let core = MockCore {
         caps: CapabilitySet::none(),
         facts: Mutex::new(vec![Err(ChainError::ConnectionLost {
-            detail: "electrum EOF during pull".to_string(),
+            detail: "electrum EOF during pull".to_owned(),
         })]),
     };
 
@@ -216,5 +216,5 @@ fn startup_sweep_is_mandatory_and_one_shot() {
         matches!(session.startup_sweep(), Err(ChainError::Consistency { .. })),
         "second sweep must be refused (one-shot)"
     );
-    session.events().expect("events allowed after sweep");
+    let _ = session.events().expect("events allowed after sweep");
 }
