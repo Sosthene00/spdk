@@ -34,7 +34,6 @@ use scenario_matrix::{
 };
 use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{Capability, ChainError, ChainMonitor as _, MonitorEvent};
-
 /// Minimal stderr logger so scanner behavior is observable under `--nocapture`.
 struct StderrLogger;
 impl log::Log for StderrLogger {
@@ -930,7 +929,8 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
         None,
     )
     .await
-    .expect("connect");
+    .expect("connect")
+    .with_confirm_depth(1);
     monitor
         .startup_sweep()
         .expect("one-shot startup sweep gate");
@@ -1069,7 +1069,8 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
         None,
     )
     .await
-    .expect("connect");
+    .expect("connect")
+    .with_confirm_depth(1);
     monitor
         .startup_sweep()
         .expect("one-shot startup sweep gate");
@@ -1222,7 +1223,8 @@ async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
         None,
     )
     .await
-    .expect("unattested connect keeps working");
+    .expect("unattested connect keeps working")
+    .with_confirm_depth(1);
 
     assert!(!monitor.capabilities().verified_tip_with_hash);
     assert!(matches!(
@@ -1240,6 +1242,9 @@ async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
 /// (pull is truth) confirms it under its OWN block hash with the truthful
 /// depth. Contract: D5 (depth-buffer confirm rule), D2 (re-sweep
 /// re-derivation), D3/D4 (hash-attested anchors).
+// One coherent scenario in four phases (hold, grow, confirm, still-held);
+// splitting it would obscure the depth-buffer narrative.
+#[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     let wallet = wallet();
@@ -1273,15 +1278,25 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     )
     .await
     .expect("connect");
-    monitor.startup_sweep().expect("one-shot startup sweep gate");
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
     let mut events = monitor.events().expect("events stream after startup sweep");
 
     // The payment sits in block 5 with the observed tip at 5 — 1 conf,
     // inside the depth buffer: HELD. Nothing confirms, nothing checkpoints.
-    let nothing = tokio::time::timeout(
-        Duration::from_millis(500),
-        futures::StreamExt::next(&mut events),
-    )
+    // D1 provenance: the stream opens with backend `Extension` facts — skip
+    // them; the hold window must deliver no BEHAVIORAL event.
+    let nothing = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let event = futures::StreamExt::next(&mut events)
+                .await
+                .expect("stream ended while holding");
+            if !matches!(event, MonitorEvent::Extension(_)) {
+                break event;
+            }
+        }
+    })
     .await;
     assert!(
         nothing.is_err(),
@@ -1302,7 +1317,10 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     }]);
 
     // Reconnect (consumer policy, D6): the re-sweep observes tip 12, block 5
-    // is 8 deep, and the held discovery confirms under its own hash.
+    // is 8 deep (12 - 5 + 1), and the held discovery confirms under its own
+    // hash with the TRUTHFUL count — the 6 boundary is the hold/confirm
+    // threshold, not the reported depth (the ==6 boundary case is covered by
+    // the adapter unit tests).
     let mut events = monitor.events().expect("reconnect events stream");
     let confirmed = next_monitor_event(&mut events)
         .await
@@ -1312,7 +1330,10 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     };
     assert_eq!(confirmed.txid, outpoint.txid);
     assert_eq!(confirmed.vout, outpoint.vout);
-    assert_eq!(confirmed.confirmation_depth, 6, "truthful D5 depth");
+    assert_eq!(
+        confirmed.confirmation_depth, 8,
+        "truthful D5 depth: block 5 at tip 12 is 8 deep"
+    );
     let headers = chain_headers(12);
     assert_eq!(
         confirmed.block_hash,
@@ -1321,10 +1342,16 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     );
 
     // The height-12 copy is itself shallow at tip 12: still held.
-    let nothing = tokio::time::timeout(
-        Duration::from_millis(500),
-        futures::StreamExt::next(&mut events),
-    )
+    let nothing = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let event = futures::StreamExt::next(&mut events)
+                .await
+                .expect("stream ended while holding");
+            if !matches!(event, MonitorEvent::Extension(_)) {
+                break event;
+            }
+        }
+    })
     .await;
     assert!(
         nothing.is_err(),
