@@ -1,0 +1,10 @@
+# DESIGN — G1 unified chain-monitor trait layer → rulings
+
+- Deliverable 1 (module + `ChainMonitorCore` + `ChainMonitor`/`MonitorEvent`): **D1** — pull-shaped core with the push stream adapted down later; one unified event stream over FRB, no second surface.
+- Deliverable 2 (`CONTRACT.md` + trait doc comments): **D2** — frigate's contract is the shared contract (Confirmed-before-Spent, one-shot mandatory sweep, terminal-on-sweep-failure as fact, pull is truth, mempool candidates only).
+- Deliverable 3 (`CapabilitySet`): **D2** — consumers branch on capability, never backend identity; capabilities are never faked.
+- Deliverable 4 (`ChainError`, closed, facts-only): **D6** — terminality is consumer policy; the trait never decides recovery.
+- Deliverable 5 (`BackendExtension`): **D1** — backend-tagged variants ride the single FRB surface.
+- Deliverable 6 (mock tests): executable proof of D2 ordering rules and D6 facts-only errors.
+- Deliverable 7 (this file): traceability.
+- Schema reservation: `(block_hash, confirmation_depth)` on every event/bundle = **D5** (reorg deferred, purge path before data accumulates).
