@@ -1,0 +1,1272 @@
+//! Adapter from the push-shaped [`crate::scanner::FrigateScanner`]
+//! to the unified event stream of `spdk_core::monitor` (card G3, rulings
+//! D1–D3).
+//!
+//! Layout:
+//!
+//! - [`FrigateAdapter`] is the pure, testable mapping core: it folds sweep
+//!   discoveries and spend facts into [`MonitorEvent`]s while enforcing the
+//!   shared contract (`spdk-core/src/monitor/CONTRACT.md`).
+//! - [`FrigateMonitor`] implements [`ChainMonitor`] over a live
+//!   [`FrigateClient`]. Its event stream is *driven*: the pull sweep and the
+//!   push leg execute only while the consumer polls, no task is spawned, and
+//!   dropping the stream cancels all I/O (D1 execution-model ruling — the
+//!   lifecycle of the existing scanner is preserved, not its `tokio::spawn`).
+//! - [`FrigateCore`] implements [`ChainMonitorCore`], the pull-shaped truth
+//!   leg yielding [`BlockDataBundle`]s for a closed height range.
+//!
+//! Semantics (D2): push is an optimization, pull is truth — every stream
+//! starts with the pull re-sweep from the checkpoint; height-0 (mempool)
+//! discoveries are candidates only and never move the checkpoint; the
+//! unconfirmed→confirmed conversion happens exclusively while folding
+//! frigate's silent-payments *history* notifications (the history-sweep
+//! surface of this backend); sweep/subscribe failures are reported as
+//! [`MonitorEvent::Disconnected`] facts and terminality is consumer policy
+//! (D6). Confirmed-before-Spent ordering is delegated to
+//! [`spdk_core::monitor::events_for_block`] so the existing fixture semantics
+//! are preserved verbatim.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::RangeInclusive;
+use std::pin::Pin;
+
+use backend_frigate::{FrigateClient, FrigateWorker};
+use bitcoin::absolute::Height;
+use bitcoin::secp256k1::{PublicKey, SecretKey};
+use bitcoin::{BlockHash, OutPoint, Txid};
+use electrum_streaming_client::notification::{Notification, SpNotification};
+use electrum_streaming_client::response::TxTweak;
+use electrum_streaming_client::{ElectrumScriptHash, Event, request};
+use futures::StreamExt as _;
+use futures::lock::Mutex as AsyncMutex;
+use futures::stream::{Stream, unfold};
+use log::{info, warn};
+use silentpayments::receiving::Receiver as SpReceiver;
+use spdk_core::monitor::{
+    BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitor, ChainMonitorCore,
+    MatchedOutput, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
+};
+use spdk_core::scanner::DiscoveredOutput;
+
+use crate::scanner::process_outputs;
+
+/// Capabilities declared by the frigate backend (D2): the mempool leg is real
+/// (height-0 discoveries exist and are emitted as candidates only) and the
+/// electrum push stream is adapted down as an accelerator. Consumers branch on
+/// these flags, never on backend identity. `verified_tip_with_hash` stays
+/// undeclared until the D4 checkpoint card adds hash self-attestation on
+/// resume.
+#[must_use]
+pub const fn frigate_capabilities() -> CapabilitySet {
+    CapabilitySet::none().with_mempool_leg().with_push_stream()
+}
+
+/// One pull-sweep discovery batch handed to [`FrigateAdapter`] by the network
+/// glue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepDiscovery {
+    /// Block height; `0` marks a mempool (height-0) candidate batch.
+    pub height: u32,
+    /// Hash of the confirming block, fetched from the backend's own data path
+    /// (never a bare external-URL height, D3/D4). `None` for mempool batches.
+    pub block_hash: Option<BlockHash>,
+    /// Discovered `(txid, vout)` pairs in this batch.
+    pub outputs: Vec<(Txid, u32)>,
+}
+
+/// Pure mapping core of the frigate adapter: folds backend facts into the
+/// unified event stream while enforcing the shared contract. Holds no I/O.
+#[derive(Debug, Clone)]
+pub struct FrigateAdapter {
+    checkpoint: (Height, BlockHash),
+    /// Mempool candidates awaiting confirmation, in discovery order.
+    unconfirmed: Vec<(Txid, u32)>,
+    /// Already-confirmed discoveries (dedup across repeated history
+    /// notifications: idempotent re-sweeps, no duplicate `Confirmed` events).
+    confirmed_seen: HashSet<(Txid, u32)>,
+}
+
+impl FrigateAdapter {
+    /// Bind the adapter to a checkpoint `(height, block_hash)` whose hash was
+    /// seen in the backend's own data path (D3/D4).
+    #[must_use]
+    pub fn new(checkpoint: (Height, BlockHash)) -> Self {
+        Self {
+            checkpoint,
+            unconfirmed: Vec::new(),
+            confirmed_seen: HashSet::new(),
+        }
+    }
+
+    /// Last committed checkpoint. Only confirmed blocks with a backend-attested
+    /// hash advance it; mempool candidates never do (D2/D3).
+    #[must_use]
+    pub const fn checkpoint(&self) -> (Height, BlockHash) {
+        self.checkpoint
+    }
+
+    /// Fact factory (D6): a reported failure. Terminality is consumer policy —
+    /// the adapter never retries and never decides recovery.
+    #[must_use]
+    pub const fn disconnected(err: ChainError) -> MonitorEvent {
+        MonitorEvent::Disconnected(err)
+    }
+
+    /// Mempool candidates currently tracked (unconfirmed, awaiting a history
+    /// sweep to confirm them).
+    #[must_use]
+    pub fn unconfirmed(&self) -> &[(Txid, u32)] {
+        &self.unconfirmed
+    }
+
+    /// Fold one history-sweep discovery batch (the startup sweep, a reconnect
+    /// re-sweep, or a live silent-payments history delta — all are the
+    /// backend's history-sweep surface, the only place an unconfirmed
+    /// candidate may convert to a confirmation, CONTRACT rule 2).
+    ///
+    /// Height-0 batches emit [`MonitorEvent::Unconfirmed`] candidates only:
+    /// never checkpoints, never confirmations (D2). Confirmed batches emit
+    /// [`MonitorEvent::Confirmed`]; a confirmed height without a
+    /// backend-attested hash reports a [`ChainError::SweepFailed`] fact and
+    /// emits nothing for it (a confirmation without a hash can never commit,
+    /// D3/D4). Discoveries below the checkpoint are already reflected in it
+    /// and are never re-emitted; the checkpoint never regresses.
+    pub fn on_sweep_discovery(&mut self, discovery: &SweepDiscovery) -> Vec<MonitorEvent> {
+        if discovery.height == 0 {
+            let mut events = Vec::with_capacity(discovery.outputs.len());
+            for &(txid, vout) in &discovery.outputs {
+                if !self.unconfirmed.contains(&(txid, vout)) {
+                    self.unconfirmed.push((txid, vout));
+                    events.push(MonitorEvent::Unconfirmed(OutputEvent {
+                        txid,
+                        vout,
+                        block_hash: None,
+                        confirmation_depth: 0,
+                    }));
+                }
+            }
+            return events;
+        }
+
+        let Some(block_hash) = discovery.block_hash else {
+            return vec![Self::disconnected(ChainError::SweepFailed {
+                detail: format!(
+                    "confirmed discovery at height {} has no backend-attested block hash",
+                    discovery.height
+                ),
+            })];
+        };
+        let height = match Height::from_consensus(discovery.height) {
+            Ok(height) => height,
+            Err(e) => {
+                return vec![Self::disconnected(ChainError::Consistency {
+                    detail: format!(
+                        "invalid block height {} from backend: {e}",
+                        discovery.height
+                    ),
+                })];
+            }
+        };
+
+        if height < self.checkpoint.0 {
+            return Vec::new();
+        }
+
+        let mut events = Vec::with_capacity(discovery.outputs.len());
+        for &(txid, vout) in &discovery.outputs {
+            if !self.confirmed_seen.insert((txid, vout)) {
+                continue;
+            }
+            // Unconfirmed→Confirmed conversion happens ONLY here, inside a
+            // history-sweep fold (CONTRACT rule 2); the candidate is drained.
+            if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (txid, vout)) {
+                self.unconfirmed.remove(pos);
+            }
+            events.push(MonitorEvent::Confirmed(OutputEvent {
+                txid,
+                vout,
+                block_hash: Some(block_hash),
+                confirmation_depth: 1,
+            }));
+        }
+
+        if height > self.checkpoint.0 {
+            self.checkpoint = (height, block_hash);
+        }
+        events
+    }
+
+    /// Map one confirmed pull-leg block (a [`BlockDataBundle`] from
+    /// [`ChainMonitorCore::block_data_stream`]) plus its confirmed spend facts
+    /// onto the unified stream, delegating the shared Confirmed-before-Spent
+    /// ordering to [`events_for_block`] (fixture semantics preserved:
+    /// same-block spend of an unconfirmed output confirms first; the dual
+    /// outpoints of a same-script sweep arrive as the COMPLETE outpoint set in
+    /// `spends`).
+    pub fn on_confirmed_block(
+        &mut self,
+        block: &BlockDataBundle,
+        spends: &[SpendEvent],
+    ) -> Vec<MonitorEvent> {
+        if block.height < self.checkpoint.0 {
+            return Vec::new();
+        }
+
+        let events = events_for_block(block, &self.unconfirmed, spends);
+        for event in &events {
+            if let MonitorEvent::Confirmed(output) = event {
+                self.confirmed_seen.insert((output.txid, output.vout));
+                if let Some(pos) = self
+                    .unconfirmed
+                    .iter()
+                    .position(|&key| key == (output.txid, output.vout))
+                {
+                    self.unconfirmed.remove(pos);
+                }
+            }
+        }
+        if block.height > self.checkpoint.0 {
+            self.checkpoint = (block.height, block.block_hash);
+        }
+        events
+    }
+
+    /// Map confirmed spend facts observed on the push leg (script-hash
+    /// monitoring) onto the stream. The glue passes only *confirmed* spends —
+    /// mempool spends never convert a candidate (CONTRACT rule 2) — and checks
+    /// the COMPLETE tracked outpoint set per script.
+    #[must_use]
+    pub fn on_spends(spends: Vec<SpendEvent>) -> Vec<MonitorEvent> {
+        spends.into_iter().map(MonitorEvent::Spent).collect()
+    }
+}
+
+/// The backend-tagged extension fact of every item this adapter serves (D1):
+/// frigate items come via the push stream only when the push leg delivered
+/// them; the pull sweep always reports `via_push_stream = false` (pull is
+/// truth). Kept as a helper so callers can tag items without rebuilding the
+/// variant.
+#[must_use]
+pub const fn frigate_extension(via_push_stream: bool) -> BackendExtension {
+    BackendExtension::Frigate { via_push_stream }
+}
+
+/// Unified-monitor front end over the frigate electrum backend (D1): ONE
+/// stream, adapted down from the push scanner. The electrum client is reused
+/// as-is; no task is spawned; cancellation is dropping the stream; no retry
+/// state machine lives here (recovery is consumer policy, D6).
+pub struct FrigateMonitor {
+    client: FrigateClient,
+    /// Electrum socket future. The backend client does not spawn it; requests
+    /// and notifications make progress only while this is polled alongside them.
+    /// `AsyncMutex` keeps the monitor `Sync` (`ChainMonitor` requires it): the
+    /// worker future itself is not `Sync`.
+    driver: AsyncMutex<FrigateWorker>,
+    b_scan: SecretKey,
+    sp_receiver: SpReceiver,
+    labels: Option<Vec<u32>>,
+    caps: CapabilitySet,
+    adapter: FrigateAdapter,
+    swept: bool,
+}
+
+impl FrigateMonitor {
+    /// Connect to the frigate electrum backend and bind the adapter to
+    /// `checkpoint (height, block_hash)`.
+    pub async fn connect(
+        host_url: String,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        labels: Option<Vec<u32>>,
+        checkpoint: (Height, BlockHash),
+    ) -> Result<Self, ChainError> {
+        let (client, driver) = connect_client(&host_url).await?;
+        Ok(Self {
+            client,
+            driver: AsyncMutex::new(driver),
+            b_scan,
+            sp_receiver,
+            labels,
+            caps: frigate_capabilities(),
+            adapter: FrigateAdapter::new(checkpoint),
+            swept: false,
+        })
+    }
+}
+
+impl ChainMonitor for FrigateMonitor {
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.caps
+    }
+
+    fn checkpoint(&self) -> (Height, BlockHash) {
+        self.adapter.checkpoint()
+    }
+
+    /// One-shot mandatory startup sweep gate (CONTRACT rule 3). The sweep I/O
+    /// itself runs driven, as the first leg of the [`Self::events`] stream —
+    /// pull-side I/O executes when the consumer polls (D1 execution-model
+    /// ruling); no live event can flow before it because the stream sweeps
+    /// first.
+    fn startup_sweep(&mut self) -> Result<(), ChainError> {
+        if self.swept {
+            return Err(ChainError::Consistency {
+                detail: "startup sweep is one-shot and already ran".to_owned(),
+            });
+        }
+        self.swept = true;
+        Ok(())
+    }
+
+    /// The unified event stream: pull re-sweep from the checkpoint first (push
+    /// is an optimization, pull is truth — this holds on startup AND on every
+    /// reconnect, because a reconnect is a fresh [`Self::events`] stream from
+    /// the same checkpoint), then the adapted push leg. Failures surface as
+    /// [`MonitorEvent::Disconnected`] facts and end the stream; recovery is
+    /// consumer policy (D6).
+    fn events(
+        &mut self,
+    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
+        if !self.swept {
+            return Err(ChainError::ContractViolation {
+                detail: "startup sweep is mandatory before live events".to_owned(),
+            });
+        }
+        let state = EventStream {
+            client: &mut self.client,
+            driver: &self.driver,
+            adapter: &mut self.adapter,
+            b_scan: self.b_scan,
+            sp_receiver: self.sp_receiver.clone(),
+            labels: self.labels.clone(),
+            tracked_scripts: HashMap::new(),
+            inspected_txids: HashMap::new(),
+            pending: VecDeque::new(),
+            phase: Phase::Sweep,
+        };
+        Ok(Box::pin(unfold(state, |mut state| async move {
+            // Copy the mutex reference out before locking so the guard does
+            // not borrow `state` for the rest of the step.
+            let driver = state.driver;
+            let mut driver = driver.lock().await;
+            let item = next_event(&mut state, &mut driver).await;
+            item.map(|event| (event, state))
+        })))
+    }
+}
+
+struct EventStream<'a> {
+    client: &'a mut FrigateClient,
+    driver: &'a AsyncMutex<FrigateWorker>,
+    adapter: &'a mut FrigateAdapter,
+    b_scan: SecretKey,
+    sp_receiver: SpReceiver,
+    labels: Option<Vec<u32>>,
+    tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    inspected_txids: HashMap<ElectrumScriptHash, HashSet<Txid>>,
+    pending: VecDeque<MonitorEvent>,
+    phase: Phase,
+}
+
+enum Phase {
+    /// Pull re-sweep from the checkpoint (startup sweep / reconnect re-sweep).
+    Sweep,
+    /// Adapted push leg (the optimization).
+    Live,
+    /// A terminal fact was reported; the stream ends after draining `pending`.
+    Done,
+}
+
+/// Drive the stream one step. Returns `None` once a terminal fact was reported
+/// and drained — the consumer then reconnects and re-sweeps from
+/// [`ChainMonitor::checkpoint`] (its policy, D6).
+async fn next_event(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+) -> Option<MonitorEvent> {
+    loop {
+        if let Some(event) = state.pending.pop_front() {
+            return Some(event);
+        }
+        match state.phase {
+            Phase::Done => return None,
+            Phase::Sweep => match run_sweep(state, driver).await {
+                Ok(()) => state.phase = Phase::Live,
+                Err(fact) => {
+                    state.pending.push_back(fact);
+                    state.phase = Phase::Done;
+                }
+            },
+            Phase::Live => match live_step(state, driver).await {
+                Ok(()) => {}
+                Err(fact) => {
+                    state.pending.push_back(fact);
+                    state.phase = Phase::Done;
+                }
+            },
+        }
+    }
+}
+
+/// Fold one silent-payments history notification: group by height, fetch
+/// headers + transactions from the backend's own data path, and hand each
+/// batch to [`FrigateAdapter::on_sweep_discovery`].
+async fn fold_history(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+    history: &[TxTweak],
+) -> Result<(), MonitorEvent> {
+    let mut by_height: BTreeMap<u32, Vec<&TxTweak>> = BTreeMap::new();
+    for entry in history {
+        by_height.entry(entry.height).or_default().push(entry);
+    }
+    info!("history fold: {} height bucket(s)", by_height.len());
+
+    for (height, entries) in by_height {
+        let block_hash = if height == 0 {
+            None
+        } else {
+            match drive(driver, state.client.get_block_header(height)).await {
+                Err(e) => return Err(io_lost(&e)),
+                Ok(Ok(header)) => Some(header.header.block_hash()),
+                Ok(Err(e)) => {
+                    // Fail the sweep as a fact (D6): a confirmed height without
+                    // a backend-attested hash can never confirm.
+                    return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+                        detail: format!("block header fetch at height {height} failed: {e}"),
+                    }));
+                }
+            }
+        };
+
+        for entry in entries {
+            let full_tx = match drive(driver, state.client.get_transaction(entry.tx_hash)).await {
+                Err(e) => return Err(io_lost(&e)),
+                Ok(Ok(full_tx)) => full_tx,
+                Ok(Err(e)) => {
+                    // Existing scanner fixture semantics: a single transaction
+                    // fetch failure skips that transaction (reported, not
+                    // fatal for the sweep).
+                    warn!(
+                        "Skipping transaction {} after fetch failure: {e}",
+                        entry.tx_hash
+                    );
+                    continue;
+                }
+            };
+            let discovered = match process_outputs(
+                &full_tx.tx,
+                &state.b_scan,
+                &state.sp_receiver,
+                &entry.tweak_key,
+            ) {
+                Ok(discovered) => discovered,
+                Err(e) => {
+                    warn!("Skipping malformed transaction {}: {e}", entry.tx_hash);
+                    continue;
+                }
+            };
+
+            if height > 0 {
+                // Subscribe the discovered scripts so the push leg can report
+                // spends (push is an optimization; the pull re-sweep still
+                // works without it).
+                subscribe_outputs(
+                    state.client,
+                    driver,
+                    &mut state.tracked_scripts,
+                    &discovered,
+                )
+                .await?;
+            }
+
+            let outputs: Vec<(Txid, u32)> = discovered
+                .keys()
+                .map(|outpoint| (outpoint.txid, outpoint.vout))
+                .collect();
+            for event in state.adapter.on_sweep_discovery(&SweepDiscovery {
+                height,
+                block_hash,
+                outputs,
+            }) {
+                state.pending.push_back(event);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pull re-sweep from the checkpoint: subscribe from `checkpoint().height` and
+/// fold history notifications until the backend reports progress `1.0`. Runs
+/// on startup AND on every reconnect (push is an optimization, pull is truth).
+async fn run_sweep(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+) -> Result<(), MonitorEvent> {
+    let subscribe_params = request::SpSubscribe {
+        scan_priv_key: state.b_scan,
+        spend_pub_key: state.sp_receiver.receiving_code().m_pubkey(),
+        start: Some(request::SpSubscribeStart::Point(
+            state.adapter.checkpoint().0.to_consensus_u32().into(),
+        )),
+        labels: state.labels.clone(),
+    };
+    if let Err(e) = drive(driver, state.client.subscribe(subscribe_params))
+        .await
+        .map_err(|err| io_lost(&err))?
+    {
+        return Err(FrigateAdapter::disconnected(ChainError::SubscribeFailed {
+            detail: format!("silent-payments subscribe failed: {e}"),
+        }));
+    }
+
+    loop {
+        match drive(driver, state.client.events.next())
+            .await
+            .map_err(|err| io_lost(&err))?
+        {
+            Some(Event::Notification(Notification::SpSubscribe(notification))) => {
+                fold_history(state, driver, &notification.history).await?;
+                if notification.progress >= 1.0 {
+                    info!("pull sweep from checkpoint complete");
+                    return Ok(());
+                }
+            }
+            Some(_) => {}
+            None => {
+                return Err(FrigateAdapter::disconnected(ChainError::ConnectionLost {
+                    detail: "event stream closed during the pull sweep".to_owned(),
+                }));
+            }
+        }
+    }
+}
+
+/// One step of the live push leg (the optimization): map silent-payments
+/// history deltas through the same history-sweep fold (candidates convert only
+/// here, CONTRACT rule 2) and script-hash notifications into confirmed
+/// [`SpendEvent`] facts (never conversions).
+async fn live_step(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+) -> Result<(), MonitorEvent> {
+    loop {
+        let Some(event) = drive(driver, state.client.events.next())
+            .await
+            .map_err(|err| io_lost(&err))?
+        else {
+            return Err(FrigateAdapter::disconnected(ChainError::ConnectionLost {
+                detail: "event stream closed on the live push leg".to_owned(),
+            }));
+        };
+        let Event::Notification(notification) = event else {
+            continue;
+        };
+
+        match notification {
+            Notification::SpSubscribe(sp) => {
+                fold_history(state, driver, &sp.history).await?;
+                if !state.pending.is_empty() {
+                    return Ok(());
+                }
+            }
+            Notification::ScriptHash(sh) => {
+                let spends = confirmed_spends(state, driver, sh.script_hash()).await?;
+                if !spends.is_empty() {
+                    state.pending.extend(FrigateAdapter::on_spends(spends));
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Confirmed spends of the tracked outpoints for one script hash. Checks the
+/// COMPLETE tracked outpoint set for the script (fixture semantics) and
+/// reports the spending txid and the backend-attested block hash of each
+/// spend. Mempool history entries are skipped: a live spend never converts a
+/// candidate (CONTRACT rule 2).
+async fn confirmed_spends(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+    script_hash: ElectrumScriptHash,
+) -> Result<Vec<SpendEvent>, MonitorEvent> {
+    let Some(tracked) = state.tracked_scripts.get(&script_hash) else {
+        return Ok(Vec::new());
+    };
+
+    let mut spends = Vec::new();
+    let history = drive(driver, state.client.get_history(script_hash))
+        .await
+        .map_err(|err| io_lost(&err))?
+        .map_err(|e| {
+            FrigateAdapter::disconnected(ChainError::FetchFailed {
+                detail: format!("script history for {script_hash} failed: {e}"),
+            })
+        })?;
+
+    for entry in history {
+        let Some(confirmation_height) = entry.confirmation_height() else {
+            continue;
+        };
+        let txid = entry.txid();
+        if state
+            .inspected_txids
+            .entry(script_hash)
+            .or_default()
+            .contains(&txid)
+        {
+            continue;
+        }
+
+        let full_tx = drive(driver, state.client.get_transaction(txid))
+            .await
+            .map_err(|err| io_lost(&err))?
+            .map_err(|e| {
+                FrigateAdapter::disconnected(ChainError::FetchFailed {
+                    detail: format!("transaction {txid} fetch failed: {e}"),
+                })
+            })?;
+
+        for input in &full_tx.tx.input {
+            if !tracked.contains(&input.previous_output) {
+                continue;
+            }
+            let block_hash = match drive(
+                driver,
+                state
+                    .client
+                    .get_block_header(confirmation_height.to_consensus_u32()),
+            )
+            .await
+            .map_err(|err| io_lost(&err))?
+            {
+                Ok(header) => Some(header.header.block_hash()),
+                Err(e) => {
+                    return Err(FrigateAdapter::disconnected(ChainError::FetchFailed {
+                        detail: format!(
+                            "block header at height {} failed: {e}",
+                            confirmation_height.to_consensus_u32()
+                        ),
+                    }));
+                }
+            };
+            spends.push(SpendEvent {
+                spent_outpoint: input.previous_output,
+                spent_by: txid,
+                block_hash,
+                confirmation_depth: 1,
+            });
+        }
+        state
+            .inspected_txids
+            .entry(script_hash)
+            .or_default()
+            .insert(txid);
+    }
+
+    Ok(spends)
+}
+
+/// Pull-shaped core leg for frigate (the "truth" leg, D2): yields
+/// [`BlockDataBundle`]s for a closed height range by subscribing from the
+/// range start and folding the returned history, one ascending height per
+/// item. Failures surface as `Err(ChainError)` items on the stream and end it
+/// — never swallowed (D6). `matched_inputs` is empty: frigate observes spends
+/// through script-hash monitoring, not block scans; spends ride the
+/// [`ChainMonitor`] surface as [`MonitorEvent::Spent`]. Height-0 entries are
+/// excluded from bundles: candidates ride the [`ChainMonitor`] surface as
+/// [`MonitorEvent::Unconfirmed`] (D2).
+pub struct FrigateCore {
+    client: AsyncMutex<FrigateClient>,
+    driver: AsyncMutex<FrigateWorker>,
+    b_scan: SecretKey,
+    sp_receiver: SpReceiver,
+    labels: Option<Vec<u32>>,
+    caps: CapabilitySet,
+}
+
+impl FrigateCore {
+    /// Connect to the frigate electrum backend.
+    pub async fn connect(
+        host_url: String,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        labels: Option<Vec<u32>>,
+    ) -> Result<Self, ChainError> {
+        let (client, driver) = connect_client(&host_url).await?;
+        Ok(Self {
+            client: AsyncMutex::new(client),
+            driver: AsyncMutex::new(driver),
+            b_scan,
+            sp_receiver,
+            labels,
+            caps: frigate_capabilities(),
+        })
+    }
+}
+
+impl ChainMonitorCore for FrigateCore {
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.caps
+    }
+
+    fn block_data_stream(
+        &self,
+        range: RangeInclusive<Height>,
+    ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
+        let state = CoreStream {
+            client: &self.client,
+            driver: &self.driver,
+            b_scan: self.b_scan,
+            sp_receiver: self.sp_receiver.clone(),
+            labels: self.labels.clone(),
+            start: *range.start(),
+            end: *range.end(),
+            subscribed: false,
+            pending: VecDeque::new(),
+            done: false,
+        };
+        Box::pin(unfold(state, |mut state| async move {
+            let item = next_bundle(&mut state).await;
+            item.map(|bundle| (bundle, state))
+        }))
+    }
+}
+
+/// The tweak of a discovered output arrives as a `Scalar` on the scanner
+/// surface; the unified layer carries it as the matching `PublicKey`.
+fn tweak_public_key(scalar: &bitcoin::secp256k1::Scalar) -> PublicKey {
+    let secret =
+        SecretKey::from_slice(&scalar.to_be_bytes()).expect("scalar is a valid secret key");
+    PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::signing_only(), &secret)
+}
+
+struct CoreStream<'a> {
+    client: &'a AsyncMutex<FrigateClient>,
+    driver: &'a AsyncMutex<FrigateWorker>,
+    b_scan: SecretKey,
+    sp_receiver: SpReceiver,
+    labels: Option<Vec<u32>>,
+    start: Height,
+    end: Height,
+    subscribed: bool,
+    pending: VecDeque<Result<BlockDataBundle, ChainError>>,
+    done: bool,
+}
+
+/// Drive the core pull stream one step: subscribe on first poll, fold history
+/// into per-height bundles, stop after `range.end()`.
+async fn next_bundle(state: &mut CoreStream<'_>) -> Option<Result<BlockDataBundle, ChainError>> {
+    loop {
+        if let Some(item) = state.pending.pop_front() {
+            if item.is_err() {
+                // Fail-fast: an error fact ends the pull stream (D6).
+                state.done = true;
+            }
+            return Some(item);
+        }
+        if state.done {
+            return None;
+        }
+        match pull_history(state).await {
+            Ok(true) => {}
+            Ok(false) => state.done = true,
+            Err(fact) => {
+                state.pending.push_back(Err(fact));
+            }
+        }
+    }
+}
+
+/// Subscribe from the range start and queue one bundle per confirmed height
+/// bucket. Returns `Ok(false)` once the sweep reached progress `1.0`.
+async fn pull_history(state: &mut CoreStream<'_>) -> Result<bool, ChainError> {
+    let client_mutex = state.client;
+    let driver_mutex = state.driver;
+    let mut client = client_mutex.lock().await;
+    let mut driver = driver_mutex.lock().await;
+    if !state.subscribed {
+        let subscribe_params = request::SpSubscribe {
+            scan_priv_key: state.b_scan,
+            spend_pub_key: state.sp_receiver.receiving_code().m_pubkey(),
+            start: Some(request::SpSubscribeStart::Point(
+                state.start.to_consensus_u32().into(),
+            )),
+            labels: state.labels.clone(),
+        };
+        if let Err(e) = drive(&mut driver, client.subscribe(subscribe_params))
+            .await
+            .map_err(|err| io_chain(&err))?
+        {
+            return Err(ChainError::SubscribeFailed {
+                detail: format!("silent-payments subscribe failed: {e}"),
+            });
+        }
+        state.subscribed = true;
+    }
+
+    loop {
+        match drive(&mut driver, client.events.next())
+            .await
+            .map_err(|err| io_chain(&err))?
+        {
+            Some(Event::Notification(Notification::SpSubscribe(notification))) => {
+                if !enqueue_core_history(state, &mut client, &mut driver, notification).await? {
+                    return Ok(false);
+                }
+            }
+            Some(_) => {}
+            None => {
+                return Err(ChainError::ConnectionLost {
+                    detail: "event stream closed during the pull sweep".to_owned(),
+                });
+            }
+        }
+    }
+}
+
+/// Queue one [`BlockDataBundle`] per confirmed height in `notification`.
+///
+/// `Ok(false)` means the sweep is finished (progress `1.0`, or the range end
+/// was reached). Height-0 entries are skipped: candidates ride the
+/// [`ChainMonitor`] surface.
+async fn enqueue_core_history(
+    state: &mut CoreStream<'_>,
+    client: &mut FrigateClient,
+    driver: &mut FrigateWorker,
+    notification: SpNotification,
+) -> Result<bool, ChainError> {
+    let mut by_height: BTreeMap<u32, Vec<TxTweak>> = BTreeMap::new();
+    for entry in notification.history {
+        if entry.height == 0 {
+            continue;
+        }
+        by_height.entry(entry.height).or_default().push(entry);
+    }
+
+    for (height, entries) in by_height {
+        let height = Height::from_consensus(height).map_err(|e| ChainError::Consistency {
+            detail: format!("invalid block height from backend: {e}"),
+        })?;
+        let header = drive(driver, client.get_block_header(height.to_consensus_u32()))
+            .await
+            .map_err(|err| io_chain(&err))?
+            .map_err(|e| ChainError::SweepFailed {
+                detail: format!("block header fetch at height {height} failed: {e}"),
+            })?;
+        let block_hash = header.header.block_hash();
+
+        let mut tweaks = Vec::new();
+        let mut matched_outputs = Vec::new();
+        for entry in &entries {
+            tweaks.push(entry.tweak_key);
+            let full_tx = match drive(driver, client.get_transaction(entry.tx_hash)).await {
+                Err(e) => return Err(io_chain(&e)),
+                Ok(Ok(full_tx)) => full_tx,
+                Ok(Err(e)) => {
+                    // Existing scanner fixture semantics: skip the transaction,
+                    // keep the sweep moving.
+                    warn!("Skipping transaction {} after fetch failure: {e}", entry.tx_hash);
+                    continue;
+                }
+            };
+            let discovered = match process_outputs(
+                &full_tx.tx,
+                &state.b_scan,
+                &state.sp_receiver,
+                &entry.tweak_key,
+            ) {
+                Ok(discovered) => discovered,
+                Err(e) => {
+                    warn!("Skipping malformed transaction {}: {e}", entry.tx_hash);
+                    continue;
+                }
+            };
+            for (outpoint, output) in discovered {
+                matched_outputs.push(MatchedOutput {
+                    txid: outpoint.txid,
+                    vout: outpoint.vout,
+                    tweak: tweak_public_key(&output.tweak),
+                });
+            }
+        }
+
+        state.pending.push_back(Ok(BlockDataBundle {
+            height,
+            block_hash,
+            tweaks,
+            matched_outputs,
+            matched_inputs: Vec::new(),
+            confirmation_depth: 1,
+        }));
+        if height >= state.end {
+            return Ok(false);
+        }
+    }
+
+    Ok(notification.progress < 1.0)
+}
+
+/// Connect and take the socket driver. [`FrigateClient::connect`] negotiates
+/// the version with the driver, then puts it back; nothing else polls it.
+async fn connect_client(host_url: &str) -> Result<(FrigateClient, FrigateWorker), ChainError> {
+    let mut client =
+        FrigateClient::connect(host_url, None)
+            .await
+            .map_err(|e| ChainError::ConnectionLost {
+                detail: format!("connect to '{host_url}' failed: {e}"),
+            })?;
+    let driver = client
+        .take_worker()
+        .ok_or_else(|| ChainError::ConnectionLost {
+            detail: "frigate client returned without its socket driver".to_owned(),
+        })?;
+    Ok((client, driver))
+}
+
+/// Poll `driver` until `fut` finishes. The socket is idle unless the driver is
+/// polled, so every request and notification wait goes through here.
+async fn drive<T>(driver: &mut FrigateWorker, fut: impl Future<Output = T>) -> std::io::Result<T> {
+    FrigateClient::drive_worker(driver, fut).await
+}
+
+fn io_lost(err: &std::io::Error) -> MonitorEvent {
+    FrigateAdapter::disconnected(ChainError::ConnectionLost {
+        detail: format!("electrum connection ended: {err}"),
+    })
+}
+
+fn io_chain(err: &std::io::Error) -> ChainError {
+    ChainError::ConnectionLost {
+        detail: format!("electrum connection ended: {err}"),
+    }
+}
+
+/// Track discovered outpoints and subscribe each new script once.
+///
+/// The scanner's `subscribe_outputs` also sweeps history into `FrigateEvent`s.
+/// This monitor has its own tracking map and reports spends on the unified
+/// stream, so it only needs the subscribe half of that function.
+async fn subscribe_outputs(
+    client: &FrigateClient,
+    driver: &mut FrigateWorker,
+    tracked_scripts: &mut HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
+) -> Result<(), MonitorEvent> {
+    for (outpoint, output) in discovered_outputs {
+        let script_hash = ElectrumScriptHash::from(output.txout.script_pubkey.as_script());
+        let first_output_for_script = !tracked_scripts.contains_key(&script_hash);
+        tracked_scripts
+            .entry(script_hash)
+            .or_default()
+            .insert(*outpoint);
+
+        if !first_output_for_script {
+            continue;
+        }
+
+        let request = request::ScriptHashSubscribe { script_hash };
+        match drive(driver, client.scripthash_subscribe(request)).await {
+            Err(err) => return Err(io_lost(&err)),
+            Ok(Err(err)) => {
+                warn!("Unable to subscribe to script hash {script_hash}: {err}");
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::Hash as _;
+    use spdk_core::monitor::{Capability, MatchedInput, MatchedOutput};
+
+    fn hash(byte: u8) -> BlockHash {
+        BlockHash::from_byte_array([byte; 32])
+    }
+
+    fn txid(byte: u8) -> Txid {
+        let mut bytes = [0u8; 32];
+        bytes[0] = byte;
+        Txid::from_byte_array(bytes)
+    }
+
+    fn h(n: u32) -> Height {
+        Height::from_consensus(n).expect("valid height")
+    }
+
+    fn pubkey(byte: u8) -> PublicKey {
+        let sk = SecretKey::from_slice(&[byte; 32]).expect("valid secret key");
+        PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::signing_only(), &sk)
+    }
+
+    fn discovery(
+        height: u32,
+        block_hash: Option<BlockHash>,
+        outputs: Vec<(Txid, u32)>,
+    ) -> SweepDiscovery {
+        SweepDiscovery {
+            height,
+            block_hash,
+            outputs,
+        }
+    }
+
+    fn outpoint(byte: u8, vout: u32) -> OutPoint {
+        OutPoint::new(txid(byte), vout)
+    }
+
+    fn spend(byte: u8, vout: u32, spent_by: u8, block: u8) -> SpendEvent {
+        SpendEvent {
+            spent_outpoint: outpoint(byte, vout),
+            spent_by: txid(spent_by),
+            block_hash: Some(hash(block)),
+            confirmation_depth: 1,
+        }
+    }
+
+    /// Adapter event mapping: sweep discoveries confirm with the
+    /// backend-attested hash, the checkpoint advances only on a hash, never
+    /// regresses below itself, and repeated history deliveries are idempotent.
+    #[test]
+    fn sweep_mapping_confirms_and_advances_checkpoint_on_hash() {
+        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+
+        let events = adapter.on_sweep_discovery(&discovery(
+            5,
+            Some(hash(5)),
+            vec![(txid(1), 0), (txid(1), 1)],
+        ));
+        assert_eq!(events.len(), 2, "one Confirmed per discovered outpoint");
+        for (idx, event) in events.iter().enumerate() {
+            match event {
+                MonitorEvent::Confirmed(output) => {
+                    assert_eq!(output.vout, u32::try_from(idx).expect("fits"));
+                    assert_eq!(output.block_hash, Some(hash(5)));
+                    assert_eq!(output.confirmation_depth, 1);
+                }
+                other => panic!("expected Confirmed, got {other:?}"),
+            }
+        }
+        assert_eq!(adapter.checkpoint(), (h(5), hash(5)));
+
+        // Below the checkpoint: already reflected in it, never re-emitted.
+        assert_eq!(
+            adapter
+                .on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(2), 0)])),
+            []
+        );
+        assert_eq!(adapter.checkpoint(), (h(5), hash(5)), "no regression");
+
+        // Re-delivered history is idempotent (no duplicate Confirmed).
+        assert_eq!(
+            adapter
+                .on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0)])),
+            []
+        );
+
+        // A confirmed height without a backend-attested hash reports a fact
+        // and emits nothing (D3/D4).
+        let events = adapter.on_sweep_discovery(&discovery(6, None, vec![(txid(3), 0)]));
+        assert!(
+            matches!(
+                &events[0],
+                MonitorEvent::Disconnected(ChainError::SweepFailed { .. })
+            ),
+            "got {:?}",
+            events[0]
+        );
+        assert_eq!(adapter.checkpoint(), (h(5), hash(5)));
+    }
+
+    /// Reconnect re-sweep (D2: push is an optimization, pull is truth): a
+    /// fresh adapter bound to the checkpoint re-sweeps from it — pre-checkpoint
+    /// confirmations are not re-emitted, the checkpoint height itself is
+    /// re-delivered at-least-once, and later blocks advance the checkpoint on
+    /// their hash.
+    #[test]
+    fn reconnect_resweep_from_checkpoint() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+
+        assert_eq!(
+            adapter
+                .on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0)])),
+            []
+        );
+        assert_eq!(adapter.checkpoint(), (h(5), hash(5)));
+
+        let events = adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(2), 0)]));
+        assert!(matches!(
+            &events[0],
+            MonitorEvent::Confirmed(output) if output.txid == txid(2) && output.block_hash == Some(hash(5))
+        ));
+
+        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(3), 0)]));
+        assert!(matches!(
+            &events[0],
+            MonitorEvent::Confirmed(output) if output.txid == txid(3) && output.block_hash == Some(hash(6))
+        ));
+        assert_eq!(adapter.checkpoint(), (h(6), hash(6)));
+    }
+
+    /// Height-0 confinement (D2): mempool discoveries are candidates ONLY —
+    /// Unconfirmed events, never checkpoints, never confirmations — and the
+    /// unconfirmed→confirmed conversion happens exclusively in a history
+    /// sweep, in that order.
+    #[test]
+    fn height0_discoveries_are_candidates_only() {
+        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+
+        let events =
+            adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0), (txid(1), 0)]));
+        assert_eq!(events.len(), 1, "duplicate candidate deduped");
+        match &events[0] {
+            MonitorEvent::Unconfirmed(output) => {
+                assert_eq!(output.txid, txid(1));
+                assert_eq!(output.block_hash, None);
+                assert_eq!(output.confirmation_depth, 0);
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(
+            adapter.checkpoint(),
+            (h(1), hash(1)),
+            "candidates never checkpoint"
+        );
+        assert_eq!(adapter.unconfirmed(), &[(txid(1), 0)]);
+
+        // Conversion only in a history sweep: the candidate confirms afterwards.
+        let events = adapter.on_sweep_discovery(&discovery(2, Some(hash(2)), vec![(txid(1), 0)]));
+        match &events[0] {
+            MonitorEvent::Confirmed(output) => {
+                assert_eq!(output.block_hash, Some(hash(2)));
+            }
+            other => panic!("expected Confirmed, got {other:?}"),
+        }
+        assert!(
+            adapter.unconfirmed().is_empty(),
+            "candidate drained on conversion"
+        );
+        assert_eq!(adapter.checkpoint(), (h(2), hash(2)));
+    }
+
+    /// Confirmed-before-Spent through the adapter (fixture semantics): a
+    /// same-block spend of a previously-unconfirmed output confirms first.
+    #[test]
+    fn confirmed_before_spent_on_same_block_spend() {
+        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+        adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0)]));
+
+        let blk = BlockDataBundle {
+            height: h(2),
+            block_hash: hash(2),
+            tweaks: vec![pubkey(9)],
+            matched_outputs: vec![MatchedOutput {
+                txid: txid(1),
+                vout: 0,
+                tweak: pubkey(1),
+            }],
+            matched_inputs: vec![MatchedInput {
+                outpoint: outpoint(1, 0),
+                spent_by: txid(2),
+            }],
+            confirmation_depth: 1,
+        };
+        let spends = vec![spend(1, 0, 2, 2)];
+
+        let events = adapter.on_confirmed_block(&blk, &spends);
+        assert_eq!(events.len(), 2, "one Confirmed + one Spent");
+        assert!(
+            matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(1) && o.block_hash == Some(hash(2))),
+            "first event must be Confirmed, got {:?}",
+            events[0]
+        );
+        assert!(
+            matches!(&events[1], MonitorEvent::Spent(s) if s.spent_outpoint == outpoint(1, 0)),
+            "second event must be Spent, got {:?}",
+            events[1]
+        );
+        assert_eq!(adapter.checkpoint(), (h(2), hash(2)));
+        assert_eq!(adapter.unconfirmed(), []);
+    }
+
+    /// Dual-outpoint same-script sweep: the COMPLETE outpoint set is passed in
+    /// one block, so every spend of the set is mapped.
+    #[test]
+    fn dual_outpoint_same_script_sweep_maps_complete_set() {
+        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+        let blk = BlockDataBundle {
+            height: h(2),
+            block_hash: hash(2),
+            tweaks: vec![],
+            matched_outputs: vec![
+                MatchedOutput {
+                    txid: txid(1),
+                    vout: 0,
+                    tweak: pubkey(1),
+                },
+                MatchedOutput {
+                    txid: txid(1),
+                    vout: 1,
+                    tweak: pubkey(1),
+                },
+            ],
+            matched_inputs: vec![
+                MatchedInput {
+                    outpoint: outpoint(1, 0),
+                    spent_by: txid(2),
+                },
+                MatchedInput {
+                    outpoint: outpoint(1, 1),
+                    spent_by: txid(2),
+                },
+            ],
+            confirmation_depth: 1,
+        };
+        let spends = vec![spend(1, 0, 2, 2), spend(1, 1, 2, 2)];
+
+        let events = adapter.on_confirmed_block(&blk, &spends);
+        assert_eq!(events.len(), 4, "two Spent + two Confirmed");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, MonitorEvent::Spent(_)))
+                .count(),
+            2,
+            "both outpoints of the same-script set must be reported spent"
+        );
+    }
+
+    /// Capability report (D2): `mempool_leg=true` and `push_stream=true` for
+    /// frigate; `verified_tip_with_hash` stays undeclared until the D4 card;
+    /// consumers branch on the capability, never on backend identity.
+    #[test]
+    fn frigate_declares_mempool_leg_and_push_stream() {
+        let caps = frigate_capabilities();
+        assert!(caps.mempool_leg, "frigate must declare mempool_leg=true");
+        assert!(caps.push_stream);
+        assert!(!caps.verified_tip_with_hash);
+        assert!(caps.requires(Capability::MempoolLeg).is_ok());
+        assert!(caps.requires(Capability::PushStream).is_ok());
+        assert!(matches!(
+            caps.requires(Capability::VerifiedTipWithHash),
+            Err(ChainError::CapabilityRefused { capability }) if capability == "verified_tip_with_hash"
+        ));
+        assert_eq!(
+            frigate_extension(true),
+            BackendExtension::Frigate {
+                via_push_stream: true
+            }
+        );
+        assert!(matches!(
+            frigate_extension(false),
+            BackendExtension::Frigate {
+                via_push_stream: false
+            }
+        ));
+    }
+}
