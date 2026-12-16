@@ -10,9 +10,11 @@
 //! rulings D1–D6. Scenarios live in `tests/scenarios.rs`; see README.md
 //! for the scenario → clause → observable matrix.
 
+pub mod bitcoind_fixture;
 pub mod blindbit_fixture;
 pub mod electrum_fixture;
 
+pub use bitcoind_fixture::{BitcoindFixture, BitcoindScript};
 pub use blindbit_fixture::{BlindbitBlock, BlindbitFixture, BlindbitScript};
 pub use electrum_fixture::{
     chain_headers, ElectrumFixture, ElectrumScript, HistoryEntry, SpHistoryEntry,
