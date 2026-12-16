@@ -1,0 +1,126 @@
+//! Unified monitor event surface (ruling D1: ONE stream, backend-tagged
+//! extension variants — no second FRB surface).
+
+use bitcoin::{BlockHash, OutPoint, Txid};
+
+use crate::monitor::error::ChainError;
+
+/// An owned silent-payment output discovery.
+///
+/// `block_hash` is `None` exactly for mempool (height-0) candidates; such
+/// events are candidates only — they never move the checkpoint and never
+/// count as confirmations (shared contract).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputEvent {
+    /// Discovered transaction id.
+    pub txid: Txid,
+    /// Output index within `txid`.
+    pub vout: u32,
+    /// Hash of the confirming block; `None` for mempool candidates.
+    pub block_hash: Option<BlockHash>,
+    /// Confirmation depth of the confirming block (informational; D5 schema
+    /// reservation, reorg handling deferred). `0` for mempool candidates.
+    pub confirmation_depth: u32,
+}
+
+/// A spend of a tracked outpoint observed by the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendEvent {
+    /// The outpoint consumed.
+    pub spent_outpoint: OutPoint,
+    /// Transaction doing the spending.
+    pub spent_by: Txid,
+    /// Hash of the block containing the spend; `None` for mempool candidates.
+    pub block_hash: Option<BlockHash>,
+    /// Confirmation depth of the containing block (informational; D5).
+    pub confirmation_depth: u32,
+}
+
+/// Backend-tagged extension variants riding on the unified surface (D1):
+/// one FRB surface carries backend-specific payloads instead of one event
+/// type per backend. Variants are facts about *how* data was obtained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendExtension {
+    /// Native pull backend (blindbit). `cut_through` marks that this delta
+    /// was served from a cut-through of the live tip rather than a full
+    /// tweak-index scan (full index is reserved for birth/recovery sweeps).
+    Blindbit { cut_through: bool },
+    /// Push stream adapted down from the frigate scanner. `via_push_stream`
+    /// is `false` when the item was served by the pull path (pull is truth).
+    Frigate { via_push_stream: bool },
+}
+
+/// One event on the unified monitor stream. Ordering and semantics are pinned
+/// by `spdk-core/src/monitor/CONTRACT.md` and mirrored as doc comments on
+/// [`crate::monitor::core::ChainMonitor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorEvent {
+    /// A mempool (height-0) discovery. Candidate only: never a checkpoint,
+    /// never a confirmation. Only emitted when the backend declares
+    /// [`crate::monitor::capability::Capability::MempoolLeg`].
+    Unconfirmed(OutputEvent),
+    /// An owned output reached confirmation depth in block `block_hash`.
+    /// Emitted strictly before any [`MonitorEvent::Spent`] of the same
+    /// output in the same block (Confirmed-before-Spent).
+    Confirmed(OutputEvent),
+    /// A tracked output was spent.
+    Spent(SpendEvent),
+    /// A reported fact of disconnection or terminal sweep/subscribe failure.
+    /// Terminality is consumer policy (D6): the monitor never decides
+    /// recovery; on reconnect the consumer re-sweeps from the checkpoint
+    /// (push is an optimization, pull is truth).
+    Disconnected(ChainError),
+}
+
+/// Emit the event sequence for one confirmed block, enforcing the
+/// **Confirmed-before-Spent** rule of the shared contract.
+///
+/// `unconfirmed` lists the (txid, vout) pairs currently tracked as mempool
+/// candidates. An output that is both confirmed and spent by `block` (a
+/// same-block spend of a previously-unconfirmed output) yields its
+/// `Confirmed` event immediately before its `Spent` event. Remaining
+/// confirmed discoveries follow; spends of already-confirmed outputs emit
+/// `Spent` only.
+pub fn events_for_block(
+    block: &crate::monitor::core::BlockDataBundle,
+    unconfirmed: &[(Txid, u32)],
+    spends_in_block: &[SpendEvent],
+) -> Vec<MonitorEvent> {
+    let mut events = Vec::new();
+    let mut confirmed_emitted: Vec<(Txid, u32)> = Vec::new();
+
+    for spend in spends_in_block {
+        let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
+        // Same-block spend of a previously-unconfirmed output: confirm first.
+        if unconfirmed.contains(&key)
+            && !confirmed_emitted.contains(&key)
+            && block
+                .matched_outputs
+                .iter()
+                .any(|m| (m.txid, m.vout) == key)
+        {
+            events.push(MonitorEvent::Confirmed(OutputEvent {
+                txid: key.0,
+                vout: key.1,
+                block_hash: Some(block.block_hash),
+                confirmation_depth: block.confirmation_depth,
+            }));
+            confirmed_emitted.push(key);
+        }
+        events.push(MonitorEvent::Spent(spend.clone()));
+    }
+
+    for matched in &block.matched_outputs {
+        let key = (matched.txid, matched.vout);
+        if !confirmed_emitted.contains(&key) {
+            events.push(MonitorEvent::Confirmed(OutputEvent {
+                txid: matched.txid,
+                vout: matched.vout,
+                block_hash: Some(block.block_hash),
+                confirmation_depth: block.confirmation_depth,
+            }));
+        }
+    }
+
+    events
+}
