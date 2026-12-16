@@ -28,8 +28,8 @@ use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
 use futures::{Stream, StreamExt as _, stream};
 use spdk_core::chain::{ChainBackend as _, UtxoData};
 use spdk_core::monitor::{
-    BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, MatchedInput, MatchedOutput,
-    MonitorSession,
+    BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer, MatchedInput,
+    MatchedOutput, MonitorSession,
 };
 
 use crate::{BlindbitBackend, BlindbitClient};
@@ -248,16 +248,41 @@ impl BlindbitMonitor {
     ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
         let start = range.start().to_consensus_u32();
         let end = range.end().to_consensus_u32();
-        Box::pin(stream::iter(start..=end).then(move |height| async move {
-            self.bundle(height, true).await
+        // D5 depth attribution: one tip fetch per stream, then every bundle
+        // carries its truthful confirmation count against that tip.
+        Box::pin(stream::once(self.depth_tip()).flat_map(move |tip| {
+            stream::iter(start..=end).then(move |height| async move {
+                self.bundle(height, true, tip).await
+            })
         }))
+    }
+
+    /// D5 tip for depth attribution: the backend-attested tip when reachable,
+    /// otherwise the connect-time self-reported height (logged — a degraded
+    /// but still data-path-sourced tip, never a silent guess).
+    async fn depth_tip(&self) -> u32 {
+        match self.verified_tip().await {
+            Ok((height, _)) => height.to_consensus_u32(),
+            Err(e) => {
+                log::warn!(
+                    "attested tip unavailable for D5 depth ({e}); using connect-time self-reported height {}",
+                    self.provisional_tip.to_consensus_u32()
+                );
+                self.provisional_tip.to_consensus_u32()
+            }
+        }
     }
 
     /// Pull one block through the existing backend and map it onto a
     /// [`BlockDataBundle`]. `cut_through` selects the tweak flavor: `false`
     /// is the full `/tweak-index` (truth leg, sweeps), `true` the
     /// cut-through (live deltas only).
-    async fn bundle(&self, height: u32, cut_through: bool) -> Result<BlockDataBundle, ChainError> {
+    async fn bundle(
+        &self,
+        height: u32,
+        cut_through: bool,
+        depth_tip: u32,
+    ) -> Result<BlockDataBundle, ChainError> {
         let block_height = Height::from_consensus(height).expect("range bounds are heights");
         let data = self
             .backend
@@ -287,10 +312,11 @@ impl BlindbitMonitor {
             tweaks,
             matched_outputs,
             matched_inputs,
-            // The blindbit wire does not attest confirmation depth; this D5
-            // reservation field stays 0 (informational — the block hash is
-            // always present, so this is never a mempool candidate).
-            confirmation_depth: 0,
+            // D5 depth attribution: the truthful confirmation count of this
+            // block against the backend's tip (attested per stream, connect-
+            // time self-report as the logged fallback). Height 0 stays 0 —
+            // the mempool sentinel never counts a confirmation.
+            confirmation_depth: DepthBuffer::new(depth_tip).confirmations(height),
         })
     }
 
@@ -404,9 +430,13 @@ impl ChainMonitorCore for BlindbitMonitor {
         let start = range.start().to_consensus_u32();
         let end = range.end().to_consensus_u32();
         // Full tweak index on every item: this is the truth leg the shared
-        // contract's one-shot startup sweep is synthesized from.
-        Box::pin(stream::iter(start..=end).then(move |height| async move {
-            self.bundle(height, false).await
+        // contract's one-shot startup sweep is synthesized from. D5 depth
+        // attribution: one tip fetch per stream, then every bundle carries
+        // its truthful confirmation count against that tip.
+        Box::pin(stream::once(self.depth_tip()).flat_map(move |tip| {
+            stream::iter(start..=end).then(move |height| async move {
+                self.bundle(height, false, tip).await
+            })
         }))
     }
 }

@@ -44,11 +44,13 @@ use log::{info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
     BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitor, ChainMonitorCore,
-    MatchedOutput, MonitorEvent, OutputEvent, SpendEvent, events_for_block, probe_chain_identity,
+    DepthBuffer, MatchedOutput, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
+    probe_chain_identity,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
 use chain_correctness::checkpoint::ChainCheckpoint;
+use chain_correctness::depth::CONFIRMATION_DEPTH;
 use chain_correctness::continuity::{BlockLink, validate_continuity};
 use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::identity::ObservedChainIdentity;
@@ -84,6 +86,16 @@ pub struct SweepDiscovery {
     pub outputs: Vec<(Txid, u32)>,
 }
 
+/// A hash-attested discovery held inside the depth buffer (D5): it confirms
+/// under its own hash once the observed tip makes it deep.
+#[derive(Debug, Clone)]
+struct PendingConfirm {
+    txid: Txid,
+    vout: u32,
+    block_hash: BlockHash,
+    height: u32,
+}
+
 /// Pure mapping core of the frigate adapter: folds backend facts into the
 /// unified event stream while enforcing the shared contract. Holds no I/O.
 #[derive(Debug, Clone)]
@@ -101,11 +113,27 @@ pub struct FrigateAdapter {
     /// derived spend with its `(block_hash, block_height)` anchor, so a hash
     /// discontinuity can purge exactly the dead rows.
     owned_rows: Vec<OwnedOutputRow>,
+    /// D5 confirm rule: required depth (default
+    /// `chain_correctness::depth::CONFIRMATION_DEPTH`, 6). Nothing confirms
+    /// until it is this deep below the observed tip.
+    depth: u32,
+    /// D5 depth-buffer tip: the highest block height observed in the
+    /// backend's own data path (history batches, headers, block bundles).
+    depth_tip: u32,
+    /// Hash-attested discoveries held inside the depth buffer, in discovery
+    /// order. They confirm — under their own hash — on a later observed-tip
+    /// advance or fold; nothing is committed for them while shallow.
+    pending_confirms: Vec<PendingConfirm>,
+    /// Shallow block bundles held whole (D5): their Confirmed and Spent
+    /// facts drain together in ascending height order, so
+    /// Confirmed-before-Spent survives the deferral.
+    pending_blocks: Vec<(BlockDataBundle, Vec<SpendEvent>)>,
 }
 
 impl FrigateAdapter {
     /// Bind the adapter to a checkpoint `(height, block_hash)` whose hash was
-    /// seen in the backend's own data path (D3/D4).
+    /// seen in the backend's own data path (D3/D4). The D5 confirm rule runs
+    /// at the default depth (6) over the observed tip.
     #[must_use]
     pub fn new(checkpoint: (Height, BlockHash)) -> Self {
         Self {
@@ -114,7 +142,98 @@ impl FrigateAdapter {
             confirmed_seen: HashSet::new(),
             observed_blocks: BTreeMap::new(),
             owned_rows: Vec::new(),
+            depth: CONFIRMATION_DEPTH,
+            depth_tip: checkpoint.0.to_consensus_u32(),
+            pending_confirms: Vec::new(),
+            pending_blocks: Vec::new(),
         }
+    }
+
+    /// Override the D5 confirm depth (regtest/fixtures). Depth 1 restores the
+    /// pre-D5 fold semantics (a hash-attested batch confirms on fold);
+    /// production paths keep the default of 6.
+    #[must_use]
+    pub const fn with_confirm_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// D5 gate: does the block at `height` confirm under the depth buffer?
+    /// Height 0 (mempool sentinel) never does.
+    const fn confirms(&self, height: u32) -> bool {
+        DepthBuffer::with_depth(self.depth_tip, self.depth).confirms(height)
+    }
+
+    /// Truthful confirmation count for a block at `height` against the
+    /// observed tip (0 for the mempool sentinel).
+    const fn depth_of(&self, height: u32) -> u32 {
+        DepthBuffer::with_depth(self.depth_tip, self.depth).confirmations(height)
+    }
+
+    /// Observe a data-path height as the depth-buffer tip candidate (D5).
+    /// Draining the held discoveries happens in the fold entry points, which
+    /// surface the drained events.
+    const fn note_height(&mut self, height: u32) {
+        if height > self.depth_tip {
+            self.depth_tip = height;
+        }
+    }
+
+    /// Drain everything the observed tip has made deep: held block bundles
+    /// first (ascending height), then held batch discoveries (ascending
+    /// height, each confirming under its OWN hash with the truthful depth).
+    fn drain_deep(&mut self) -> Vec<MonitorEvent> {
+        let mut events = Vec::new();
+
+        let mut drained_blocks = Vec::new();
+        let mut still_shallow = Vec::new();
+        for entry in std::mem::take(&mut self.pending_blocks) {
+            if self.confirms(entry.0.height.to_consensus_u32()) {
+                drained_blocks.push(entry);
+            } else {
+                still_shallow.push(entry);
+            }
+        }
+        self.pending_blocks = still_shallow;
+        drained_blocks.sort_by_key(|(block, _)| block.height);
+        for (block, spends) in drained_blocks {
+            events.extend(self.fold_block(&block, &spends));
+        }
+
+        let mut drained = std::mem::take(&mut self.pending_confirms);
+        drained.sort_by_key(|pending| pending.height);
+        for pending in drained {
+            if !self.confirms(pending.height) {
+                self.pending_confirms.push(pending);
+                continue;
+            }
+            let key = (pending.txid, pending.vout);
+            if !self.confirmed_seen.insert(key) {
+                continue; // already confirmed via another delivery
+            }
+            if let Some(pos) = self.unconfirmed.iter().position(|&k| k == key) {
+                self.unconfirmed.remove(pos);
+            }
+            events.push(MonitorEvent::Confirmed(OutputEvent {
+                txid: pending.txid,
+                vout: pending.vout,
+                block_hash: Some(pending.block_hash),
+                confirmation_depth: self.depth_of(pending.height),
+            }));
+            self.owned_rows.push(OwnedOutputRow {
+                txid: pending.txid,
+                vout: pending.vout,
+                block_hash: pending.block_hash,
+                block_height: pending.height,
+                state: OutputState::Confirmed,
+            });
+            if let Ok(confirmed_height) = Height::from_consensus(pending.height)
+                && confirmed_height > self.checkpoint.0
+            {
+                self.checkpoint = (confirmed_height, pending.block_hash);
+            }
+        }
+        events
     }
 
     /// Last committed checkpoint. Only confirmed blocks with a backend-attested
@@ -172,6 +291,9 @@ impl FrigateAdapter {
             }
         }
         self.observed_blocks.insert(link.height, link.hash);
+        // The header observation is also a depth-buffer tip candidate (D5):
+        // heights without matching outputs still advance the observed tip.
+        self.note_height(link.height);
         Ok(())
     }
 
@@ -207,6 +329,13 @@ impl FrigateAdapter {
         self.owned_rows = kept_rows;
         self.observed_blocks
             .retain(|&height, _| height < purge_from_height);
+        // Held (shallow) discoveries and bundles above the purge line die
+        // with the old chain: they re-derive from the new chain on a later
+        // fold and can only ever confirm under a post-fork hash (D5).
+        self.pending_confirms
+            .retain(|pending| pending.height < purge_from_height);
+        self.pending_blocks
+            .retain(|(block, _)| block.height.to_consensus_u32() < purge_from_height);
         Ok(())
     }
 
@@ -278,8 +407,47 @@ impl FrigateAdapter {
             return Vec::new();
         }
 
-        let mut events = Vec::with_capacity(discovery.outputs.len());
+        // The batch's block hash is a data-path attestation (D3/D4): the same
+        // height re-observed with a DIFFERENT hash forks the chain there —
+        // held pre-fork discoveries die with the old chain (D5) and a later
+        // re-sweep re-derives them under the post-fork hash only.
+        if let Some(&seen) = self.observed_blocks.get(&discovery.height)
+            && seen != block_hash
+            && let Err(e) = self.invalidate_from(discovery.height)
+        {
+            return vec![Self::disconnected(ChainError::Consistency {
+                detail: e.to_string(),
+            })];
+        }
+        self.observed_blocks.insert(discovery.height, block_hash);
+
+        // D5 depth buffer: this batch's height is a tip candidate; anything
+        // it makes deep drains first (older discoveries confirm before the
+        // current batch's, ascending height).
+        self.note_height(discovery.height);
+        let mut events = self.drain_deep();
+        let depth = self.depth_of(discovery.height);
         for &(txid, vout) in &discovery.outputs {
+            if !self.confirms(discovery.height) {
+                // D5: held inside the depth buffer — nothing is committed
+                // (no event, no row, no dedup memo, no checkpoint); a later
+                // fold or re-sweep confirms it under this same hash once it
+                // is deep.
+                if !self.confirmed_seen.contains(&(txid, vout))
+                    && !self
+                        .pending_confirms
+                        .iter()
+                        .any(|pending| (pending.txid, pending.vout) == (txid, vout))
+                {
+                    self.pending_confirms.push(PendingConfirm {
+                        txid,
+                        vout,
+                        block_hash,
+                        height: discovery.height,
+                    });
+                }
+                continue;
+            }
             if !self.confirmed_seen.insert((txid, vout)) {
                 continue;
             }
@@ -292,7 +460,7 @@ impl FrigateAdapter {
                 txid,
                 vout,
                 block_hash: Some(block_hash),
-                confirmation_depth: 1,
+                confirmation_depth: depth,
             }));
             // D5 reserved schema: anchor the row at its confirming block.
             self.owned_rows.push(OwnedOutputRow {
@@ -304,7 +472,10 @@ impl FrigateAdapter {
             });
         }
 
-        if height > self.checkpoint.0 {
+        // The checkpoint only ever commits onto a DEEP height (D5): a
+        // shallow tip block stays uncommitted so the re-sweep re-derives
+        // everything the depth buffer still holds.
+        if height > self.checkpoint.0 && self.confirms(discovery.height) {
             self.checkpoint = (height, block_hash);
         }
         events
@@ -317,6 +488,11 @@ impl FrigateAdapter {
     /// same-block spend of an unconfirmed output confirms first; the dual
     /// outpoints of a same-script sweep arrive as the COMPLETE outpoint set in
     /// `spends`).
+    ///
+    /// D5: a bundle inside the depth buffer of the observed tip is held
+    /// WHOLE (its Confirmed and Spent facts together, so the ordering
+    /// invariant survives the deferral) and folds once the observed tip makes
+    /// it deep — earlier-held bundles drain first, ascending height.
     pub fn on_confirmed_block(
         &mut self,
         block: &BlockDataBundle,
@@ -326,7 +502,32 @@ impl FrigateAdapter {
             return Vec::new();
         }
 
+        self.note_height(block.height.to_consensus_u32());
+        let mut events = self.drain_deep();
+        if self.confirms(block.height.to_consensus_u32()) {
+            events.extend(self.fold_block(block, spends));
+        } else {
+            self.pending_blocks.push((block.clone(), spends.to_vec()));
+        }
+        events
+    }
+
+    /// Fold one depth-passed block bundle + its confirmed spend facts onto
+    /// events and state. The emitted `Confirmed` events carry the adapter's
+    /// own truthful depth (the backend's bundle field is informational).
+    fn fold_block(&mut self, block: &BlockDataBundle, spends: &[SpendEvent]) -> Vec<MonitorEvent> {
         let events = events_for_block(block, &self.unconfirmed, spends);
+        let depth = self.depth_of(block.height.to_consensus_u32());
+        let events = events
+            .into_iter()
+            .map(|event| match event {
+                MonitorEvent::Confirmed(mut output) => {
+                    output.confirmation_depth = depth;
+                    MonitorEvent::Confirmed(output)
+                }
+                other => other,
+            })
+            .collect::<Vec<_>>();
         for event in &events {
             match event {
                 MonitorEvent::Confirmed(output) => {
@@ -361,6 +562,8 @@ impl FrigateAdapter {
                 _ => {}
             }
         }
+        // Deep fold only (the caller gates on the depth buffer): the
+        // checkpoint commits onto this height.
         if block.height > self.checkpoint.0 {
             self.checkpoint = (block.height, block.block_hash);
         }
@@ -504,6 +707,15 @@ impl FrigateMonitor {
             adapter: FrigateAdapter::new(checkpoint),
             swept: false,
         })
+    }
+
+    /// Override the adapter's D5 confirm depth (regtest/fixtures). Depth 1
+    /// restores the pre-D5 fold semantics; production paths keep the default
+    /// of 6.
+    #[must_use]
+    pub fn with_confirm_depth(mut self, depth: u32) -> Self {
+        self.adapter = self.adapter.with_confirm_depth(depth);
+        self
     }
 }
 
@@ -1315,7 +1527,7 @@ mod tests {
     /// regresses below itself, and repeated history deliveries are idempotent.
     #[test]
     fn sweep_mapping_confirms_and_advances_checkpoint_on_hash() {
-        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+        let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
 
         let events = adapter.on_sweep_discovery(&discovery(
             5,
@@ -1369,7 +1581,7 @@ mod tests {
     /// their hash.
     #[test]
     fn reconnect_resweep_from_checkpoint() {
-        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+        let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
 
         assert_eq!(
             adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0)])),
@@ -1397,7 +1609,7 @@ mod tests {
     /// sweep, in that order.
     #[test]
     fn height0_discoveries_are_candidates_only() {
-        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+        let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
 
         let events =
             adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0), (txid(1), 0)]));
@@ -1436,7 +1648,7 @@ mod tests {
     /// same-block spend of a previously-unconfirmed output confirms first.
     #[test]
     fn confirmed_before_spent_on_same_block_spend() {
-        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+        let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
         adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0)]));
 
         let blk = BlockDataBundle {
@@ -1476,7 +1688,7 @@ mod tests {
     /// one block, so every spend of the set is mapped.
     #[test]
     fn dual_outpoint_same_script_sweep_maps_complete_set() {
-        let mut adapter = FrigateAdapter::new((h(1), hash(1)));
+        let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
         let blk = BlockDataBundle {
             height: h(2),
             block_hash: hash(2),
@@ -1549,7 +1761,7 @@ mod tests {
     }
     #[test]
     fn invalidate_from_purges_rows_above_fork_and_keeps_below() {
-        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+        let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
         // Confirmed discovery at 6 (advances the checkpoint) + a derived
         // spend anchored at 7.
         let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0)]));
@@ -1574,7 +1786,7 @@ mod tests {
 
     #[test]
     fn observe_block_same_height_hash_change_purges_above_fork() {
-        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+        let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
         adapter
             .observe_block(BlockLink {
                 height: 6,
@@ -1636,7 +1848,10 @@ mod tests {
         // Block 100 folds with the observed tip at 100: 1 conf < 6 → held.
         let events =
             adapter.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0)]));
-        assert!(events.is_empty(), "shallow discovery must be held, got {events:?}");
+        assert!(
+            events.is_empty(),
+            "shallow discovery must be held, got {events:?}"
+        );
         assert_eq!(
             adapter.checkpoint(),
             (h(0), hash(0)),
@@ -1654,7 +1869,10 @@ mod tests {
                 Some(hash(u8::try_from(height).expect("fits"))),
                 vec![],
             ));
-            assert!(events.is_empty(), "tip {height}: still held, got {events:?}");
+            assert!(
+                events.is_empty(),
+                "tip {height}: still held, got {events:?}"
+            );
         }
 
         // The fifth subsequent block (tip 105) makes block 100 exactly 6
@@ -1662,7 +1880,8 @@ mod tests {
         let events =
             adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0)]));
         assert_eq!(
-            events.len(), 1,
+            events.len(),
+            1,
             "only the now-deep discovery confirms, got {events:?}"
         );
         match &events[0] {
@@ -1732,7 +1951,8 @@ mod tests {
         };
         let events = adapter.on_confirmed_block(&blk105, &[]);
         assert_eq!(
-            events.len(), 1,
+            events.len(),
+            1,
             "held bundle drains at the depth boundary, got {events:?}"
         );
         assert!(
@@ -1782,9 +2002,12 @@ mod tests {
 
         // ...and the re-delivered height-6 discovery (new chain's hash) is
         // now 6 deep: it confirms under the POST-reorg hash only.
-        let events =
-            adapter.on_sweep_discovery(&discovery(6, Some(hash(9)), vec![(txid(1), 0)]));
-        assert_eq!(events.len(), 1, "re-derived on the new chain, got {events:?}");
+        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(9)), vec![(txid(1), 0)]));
+        assert_eq!(
+            events.len(),
+            1,
+            "re-derived on the new chain, got {events:?}"
+        );
         assert!(
             matches!(
                 &events[0],
