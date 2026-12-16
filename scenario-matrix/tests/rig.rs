@@ -1,6 +1,7 @@
 //! RIG LEG (t_66c5e83d) — the scenario matrix wired to the REAL regtest
-//! services on the code host: frigate-regtest `127.0.0.1:50002` (LONG-LIVED —
-//! never restarted, judged by journal indexing lines), bitcoind-regtest
+//! services on the code host: frigate-regtest `127.0.0.1:50003` (LONG-LIVED —
+//! never restarted, judged by journal indexing lines; :50002 serves the
+//! same instance), bitcoind-regtest
 //! `127.0.0.1:18443` JSON-RPC (the ONLY tip authority), electrs-regtest
 //! `:60401` (frigate's upstream), blindbit-regtest `:8001`.
 //!
