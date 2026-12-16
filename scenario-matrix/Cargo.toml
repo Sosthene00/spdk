@@ -1,0 +1,25 @@
+[package]
+name = "scenario-matrix"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Wire-level regtest scenario matrix harness (D6): fake blindbit HTTP + fake electrum/frigate TCP fixtures driving the real wire clients; the executable contract spec."
+
+[dependencies]
+log = { workspace = true }
+bitcoin = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+futures = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+chain-correctness = { path = "../chain-correctness" }
+spdk-core = { workspace = true }
+backend-blindbit-v1 = { workspace = true }
+frigate = { path = "../scanners/remote/frigate" }
+silentpayments = { workspace = true }
+electrum_streaming_client = { workspace = true }
+
+[dev-dependencies]
+secp256k1 = { workspace = true }
