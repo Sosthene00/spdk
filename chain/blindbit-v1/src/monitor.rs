@@ -783,4 +783,80 @@ mod tests {
             "spender unattested by the blindbit wire"
         );
     }
+
+    // ---- D5 depth attribution (t_be59f872) ----
+
+    /// D5: the bundle's `confirmation_depth` is the truthful confirmation
+    /// count against the backend's verified tip — never the constant-0
+    /// reservation. Block 100 at verified tip 105 is exactly 6 deep (the
+    /// default D5 depth).
+    #[test]
+    fn bundle_depth_is_truthful_against_the_verified_tip() {
+        let server = spawn_mock(vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":105}"#.to_owned()),
+            ("/filter/new-utxos/105".to_owned(), 200, filter_json(HASH_A, 105)),
+            ("/filter/spent/105".to_owned(), 200, filter_json(HASH_A, 105)),
+            ("/tweak-index/100".to_owned(), 200, "[]".to_owned()),
+            ("/filter/new-utxos/100".to_owned(), 200, filter_json(HASH_A, 100)),
+            ("/filter/spent/100".to_owned(), 200, filter_json(HASH_A, 100)),
+            ("/utxos/100".to_owned(), 200, "[]".to_owned()),
+        ]);
+        let monitor = connect_monitor(server.port, Network::Bitcoin);
+
+        let bundles: Vec<_> =
+            block_on(monitor.block_data_stream(height(100)..=height(100)).collect::<Vec<_>>());
+        let bundle = bundles
+            .into_iter()
+            .next()
+            .expect("one bundle")
+            .expect("ok bundle");
+        assert_eq!(
+            bundle.confirmation_depth, 6,
+            "block 100 at tip 105 is 6 deep (D5), got {}",
+            bundle.confirmation_depth
+        );
+        assert!(
+            server
+                .requests
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|path| path == "/block-height"),
+            "depth comes from the attested tip surface"
+        );
+    }
+
+    /// A shallow block reports its PARTIAL depth (below the D5 default of 6
+    /// it is not confirmed), and height 0 stays the mempool sentinel (0).
+    #[test]
+    fn shallow_bundle_reports_partial_depth() {
+        // Verified tip 102: block 100 is 3 deep — not yet confirmed.
+        let server = spawn_mock(vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":102}"#.to_owned()),
+            ("/filter/new-utxos/102".to_owned(), 200, filter_json(HASH_A, 102)),
+            ("/filter/spent/102".to_owned(), 200, filter_json(HASH_A, 102)),
+            ("/tweak-index/100".to_owned(), 200, "[]".to_owned()),
+            ("/filter/new-utxos/100".to_owned(), 200, filter_json(HASH_A, 100)),
+            ("/filter/spent/100".to_owned(), 200, filter_json(HASH_A, 100)),
+            ("/utxos/100".to_owned(), 200, "[]".to_owned()),
+        ]);
+        let monitor = connect_monitor(server.port, Network::Bitcoin);
+
+        let bundles: Vec<_> =
+            block_on(monitor.block_data_stream(height(100)..=height(100)).collect::<Vec<_>>());
+        let bundle = bundles
+            .into_iter()
+            .next()
+            .expect("one bundle")
+            .expect("ok bundle");
+        assert_eq!(
+            bundle.confirmation_depth, 3,
+            "3 confirmations at tip 102, got {}",
+            bundle.confirmation_depth
+        );
+    }
 }

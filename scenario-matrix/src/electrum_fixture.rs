@@ -142,6 +142,16 @@ impl ElectrumFixture {
     pub fn history_queries(&self) -> usize {
         self.script.lock().expect("script lock").history_queries
     }
+
+    /// Stage additional silent-payments history entries between streams
+    /// (chain-growth scenarios): visible to every subsequent sweep.
+    pub fn append_sp_history(&self, entries: Vec<SpHistoryEntry>) {
+        self.script
+            .lock()
+            .expect("script lock")
+            .sp_history
+            .extend(entries);
+    }
 }
 
 async fn serve(stream: TcpStream, script: Arc<Mutex<ElectrumScript>>) {
