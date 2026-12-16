@@ -8,12 +8,12 @@ use std::sync::Mutex;
 use bitcoin::absolute::Height;
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, OutPoint, Txid};
-use futures::{Stream, StreamExt};
+use futures::Stream;
 
 use crate::monitor::capability::{Capability, CapabilitySet};
-use crate::monitor::core::{BlockDataBundle, ChainMonitor, ChainMonitorCore, MatchedInput, MatchedOutput, MonitorSession};
+use crate::monitor::core::{BlockDataBundle, ChainMonitor, ChainMonitorCore, LiveEventSource, MatchedInput, MatchedOutput, MonitorSession};
 use crate::monitor::error::ChainError;
-use crate::monitor::events::{events_for_block, MonitorEvent, SpendEvent};
+use crate::monitor::events::{BackendExtension, events_for_block, MonitorEvent, OutputEvent, SpendEvent};
 
 fn dummy_hash() -> BlockHash {
     BlockHash::from_byte_array([0u8; 32])
@@ -217,4 +217,141 @@ fn startup_sweep_is_mandatory_and_one_shot() {
         "second sweep must be refused (one-shot)"
     );
     session.events().expect("events allowed after sweep");
+}
+
+/// Push-shaped mock live source yielding the queued items in order.
+struct MockLiveSource {
+    items: Mutex<Vec<Result<MonitorEvent, ChainError>>>,
+}
+
+impl LiveEventSource for MockLiveSource {
+    fn live_events(
+        &mut self,
+    ) -> Pin<Box<dyn Stream<Item = Result<MonitorEvent, ChainError>> + Send + '_>> {
+        let items: Vec<_> = self.items.lock().expect("lock").drain(..).collect();
+        Box::pin(futures::stream::iter(items))
+    }
+}
+
+fn confirmed_out(byte: u8) -> MonitorEvent {
+    MonitorEvent::Confirmed(OutputEvent {
+        txid: dummy_txid(byte),
+        vout: 0,
+        block_hash: Some(dummy_hash()),
+        confirmation_depth: 1,
+    })
+}
+
+fn spent_out(byte: u8) -> MonitorEvent {
+    MonitorEvent::Spent(SpendEvent {
+        spent_outpoint: OutPoint::new(dummy_txid(byte), 0),
+        spent_by: dummy_txid(byte + 1),
+        block_hash: Some(dummy_hash()),
+        confirmation_depth: 1,
+    })
+}
+
+fn live_session(items: Vec<Result<MonitorEvent, ChainError>>) -> MonitorSession<MockCore> {
+    MonitorSession::new(
+        MockCore {
+            caps: CapabilitySet::none(),
+            facts: Mutex::new(Vec::new()),
+        },
+        (Height::from_consensus(1).expect("h1"), dummy_hash()),
+    )
+    .with_live_source(
+        Box::new(MockLiveSource {
+            items: Mutex::new(items),
+        }),
+        BackendExtension::Blindbit { cut_through: true },
+    )
+}
+
+fn collect(session: &mut MonitorSession<MockCore>) -> Vec<MonitorEvent> {
+    let stream = session.events().expect("events after the startup sweep");
+    futures::executor::block_on_stream(stream).collect()
+}
+
+/// The D1 fold point: a session with a live-event source opens its stream
+/// with the session's backend-tagged `Extension` fact, then forwards the
+/// source's events verbatim — ONE unified surface, no second event
+/// vocabulary.
+#[test]
+fn live_source_events_are_extension_tagged_then_forwarded() {
+    let mut session = live_session(vec![Ok(confirmed_out(1)), Ok(spent_out(1))]);
+    session.startup_sweep().expect("sweep");
+
+    let events = collect(&mut session);
+    assert_eq!(
+        events.len(),
+        3,
+        "Extension fact + two forwarded events, got {events:?}"
+    );
+    assert_eq!(
+        events[0],
+        MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+        "the stream must open with the backend-tagged extension fact"
+    );
+    assert_eq!(events[1], confirmed_out(1));
+    assert_eq!(events[2], spent_out(1));
+}
+
+/// A live-source failure is a reported fact (D6): it surfaces as
+/// `Disconnected`, ends the stream, and is never swallowed — later source
+/// items are not delivered after the terminal fact.
+#[test]
+fn live_source_error_is_a_terminal_disconnected_fact() {
+    let mut session = live_session(vec![
+        Ok(spent_out(2)),
+        Err(ChainError::ConnectionLost {
+            detail: "push leg EOF".to_owned(),
+        }),
+        Ok(spent_out(3)),
+    ]);
+    session.startup_sweep().expect("sweep");
+
+    let events = collect(&mut session);
+    assert_eq!(
+        events.len(),
+        3,
+        "Extension + event + terminal fact, got {events:?}"
+    );
+    assert!(matches!(&events[0], MonitorEvent::Extension(_)));
+    assert_eq!(events[1], spent_out(2));
+    assert!(
+        matches!(&events[2], MonitorEvent::Disconnected(ChainError::ConnectionLost { detail }) if detail.contains("EOF")),
+        "the failure must surface verbatim as a fact, got {:?}",
+        events[2]
+    );
+}
+
+/// A session without a live-event source keeps the G1 behavior: no live
+/// events (the D2 pull-is-truth sweep wiring is a separate card).
+#[test]
+fn session_without_live_source_yields_no_live_events() {
+    let mut session = MonitorSession::new(
+        MockCore {
+            caps: CapabilitySet::none(),
+            facts: Mutex::new(Vec::new()),
+        },
+        (Height::from_consensus(1).expect("h1"), dummy_hash()),
+    );
+    session.startup_sweep().expect("sweep");
+    assert!(collect(&mut session).is_empty());
+}
+
+/// The live source changes nothing about the mandatory-startup-sweep gate:
+/// events stay refused before it even with a source bound.
+#[test]
+fn live_source_still_refused_before_startup_sweep() {
+    let mut session = live_session(vec![Ok(spent_out(1))]);
+    match session.events() {
+        Err(ChainError::ContractViolation { detail }) => {
+            assert!(detail.contains("startup sweep"));
+        }
+        other => panic!(
+            "events before sweep must be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
 }

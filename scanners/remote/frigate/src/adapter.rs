@@ -247,6 +247,16 @@ pub const fn frigate_extension(via_push_stream: bool) -> BackendExtension {
     BackendExtension::Frigate { via_push_stream }
 }
 
+/// The extension fact opening each leg of the frigate event stream (D1
+/// stream-integration point): the pull sweep serves items with
+/// `via_push_stream = false` (pull is truth); the adapted push leg serves
+/// them with `via_push_stream = true`. Emitted on the unified surface so
+/// one FRB surface carries the provenance — no second event vocabulary.
+#[must_use]
+pub const fn leg_opening_fact(live_push_leg: bool) -> MonitorEvent {
+    MonitorEvent::Extension(frigate_extension(live_push_leg))
+}
+
 /// Unified-monitor front end over the frigate electrum backend (D1): ONE
 /// stream, adapted down from the push scanner. The electrum client is reused
 /// as-is; no task is spawned; cancellation is dropping the stream; no retry
@@ -1083,6 +1093,26 @@ mod tests {
         assert!(matches!(
             frigate_extension(false),
             BackendExtension::Frigate { via_push_stream: false }
+        ));
+    }
+
+    /// D1 stream-integration point: each leg of the frigate event stream
+    /// opens with a backend-tagged Extension fact — the pull sweep with
+    /// `via_push_stream = false` (pull is truth), the adapted push leg with
+    /// `via_push_stream = true` — so ONE unified surface carries the
+    /// provenance (no second FRB event surface).
+    #[test]
+    fn stream_legs_open_with_extension_facts() {
+        assert!(
+            matches!(
+                leg_opening_fact(false),
+                MonitorEvent::Extension(BackendExtension::Frigate { via_push_stream: false })
+            ),
+            "the pull leg must open with via_push_stream=false"
+        );
+        assert!(matches!(
+            leg_opening_fact(true),
+            MonitorEvent::Extension(BackendExtension::Frigate { via_push_stream: true })
         ));
     }
 }
