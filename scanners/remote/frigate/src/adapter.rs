@@ -487,6 +487,16 @@ async fn run_sweep(state: &mut EventStream<'_>) -> Result<(), MonitorEvent> {
             Some(Event::Notification(Notification::SpSubscribe(notification))) => {
                 fold_history(state, &notification.history).await?;
                 if notification.progress >= 1.0 {
+                    // Pull-is-truth (CONTRACT rule 5): the sweep inspects the
+                    // script-history pull surface itself instead of waiting
+                    // for a script-hash push to trigger the inspection — a
+                    // dropped push can never leave the consumer stale across
+                    // a re-sweep. Spends are folded AFTER the discoveries so
+                    // Confirmed-before-Spent ordering holds (CONTRACT rule 1).
+                    for script_hash in state.tracked_scripts.keys().copied().collect::<Vec<_>>() {
+                        let spends = confirmed_spends(state, script_hash).await?;
+                        state.pending.extend(FrigateAdapter::on_spends(spends));
+                    }
                     info!("pull sweep from checkpoint complete");
                     return Ok(());
                 }
