@@ -6,7 +6,7 @@
 //! fixture mutates its script only on explicit test action, never on a timer.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +50,7 @@ impl BitcoindFixture {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let served = served.clone();
-                std::thread::spawn(move || serve(stream, served));
+                std::thread::spawn(move || serve(stream, &served));
             }
         });
         Self { addr, script }
@@ -78,13 +78,16 @@ impl BitcoindFixture {
     }
 }
 
-fn serve(mut stream: TcpStream, script: Arc<Mutex<BitcoindScript>>) {
+fn serve(mut stream: TcpStream, script: &Arc<Mutex<BitcoindScript>>) {
     while let Some(request) = read_request(&mut stream) {
-        let height = request
-            .get("params")
-            .and_then(|p| p.get(0))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
+        let height = u32::try_from(
+            request
+                .get("params")
+                .and_then(|p| p.get(0))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
         let reply = match request.get("method").and_then(Value::as_str) {
             Some("getblockhash") => match script.lock().expect("script lock").hashes.get(&height) {
                 Some(hash) => {
@@ -116,14 +119,13 @@ fn read_request(stream: &mut TcpStream) -> Option<Value> {
     let mut byte = [0u8; 1];
     loop {
         match stream.read(&mut byte) {
-            Ok(0) => return None,
+            Ok(0) | Err(_) => return None,
             Ok(_) => {
                 head.push(byte[0]);
                 if head.ends_with(b"\r\n\r\n") {
                     break;
                 }
             }
-            Err(_) => return None,
         }
     }
     let head_text = String::from_utf8_lossy(&head);
