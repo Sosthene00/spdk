@@ -55,7 +55,8 @@ mod tests {
     use crate::error::ChainIntegrityError;
 
     fn hash(byte: u8) -> BlockHash {
-        (&format!("{byte:02x}").repeat(32))
+        format!("{byte:02x}")
+            .repeat(32)
             .parse::<BlockHash>()
             .expect("valid hex")
     }

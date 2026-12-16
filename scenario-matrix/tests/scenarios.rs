@@ -8,7 +8,7 @@
 //!
 //! See README.md for the scenario → clause → observable matrix.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -21,16 +21,16 @@ use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::identity::{probe_identity, ObservedChainIdentity};
 use chain_correctness::zero_match::ZeroMatchTracker;
 use futures::Stream;
-use spdk_core::chain::ChainBackend;
+use futures::StreamExt as _;
+use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::ChainMonitor as _;
 use spdk_core::monitor::MonitorEvent;
-use spdk_core::scanner::Scanner as _;
 use scenario_matrix::{
     chain_headers, BlindbitFixture, BlindbitScript, ElectrumFixture, ElectrumScript,
     HistoryEntry, SpHistoryEntry,
 };
 use bitcoin::blockdata::constants::genesis_block;
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::Hash as _;
 use bitcoin::Network;
 
 /// Minimal stderr logger so scanner behavior is observable under `--nocapture`.
@@ -78,15 +78,19 @@ async fn s1_repoint_above_committed_checkpoint_resumes_safely() {
     let backend = backend_blindbit_v1::BlindbitBackend::new(client.clone());
 
     // Consumer observes block 50 in the backend's own data path and commits.
-    let stream = backend.get_block_data_for_range(height(50)..=height(50), Amount::from_sat(0), false);
-    use futures::StreamExt as _;
+    let stream =
+        backend.get_block_data_for_range(height(50)..=height(50), Amount::from_sat(0), false);
     let mut stream = stream;
     let block = stream.next().await.expect("block data").expect("ok");
     let observed = ObservedBlock {
         height: block.blkheight().to_consensus_u32(),
         hash: block.blkhash(),
     };
-    assert_eq!(observed.hash, derived_hash(0xAA, 50), "hash comes from the data path");
+    assert_eq!(
+        observed.hash,
+        derived_hash(0xAA, 50),
+        "hash comes from the data path"
+    );
     let checkpoint = commit_checkpoint(50, observed.hash, &observed).expect("hash-backed commit");
 
     // The instance is re-pointed: new chain forks ABOVE the checkpoint at 61.
@@ -109,7 +113,8 @@ async fn s1_repoint_above_committed_checkpoint_resumes_safely() {
 
     // MANDATORY first step of every resume (D4): verify the checkpoint hash
     // against a block observed in the backend's own data path.
-    let stream = backend.get_block_data_for_range(height(50)..=height(50), Amount::from_sat(0), false);
+    let stream =
+        backend.get_block_data_for_range(height(50)..=height(50), Amount::from_sat(0), false);
     let mut stream = stream;
     let block = stream.next().await.expect("block data").expect("ok");
     let resumed = ObservedBlock {
@@ -119,7 +124,8 @@ async fn s1_repoint_above_committed_checkpoint_resumes_safely() {
     verify_resume(&checkpoint, &resumed).expect("shared prefix survives repoint above");
 
     // Continue the scan into the forked segment; continuity must hold.
-    let stream = backend.get_block_data_for_range(height(60)..=height(62), Amount::from_sat(0), false);
+    let stream =
+        backend.get_block_data_for_range(height(60)..=height(62), Amount::from_sat(0), false);
     let mut stream = stream;
     let mut collected: Vec<(u32, BlockHash)> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -221,8 +227,8 @@ async fn s3_stale_instance_old_chain_residue_refuses_resume() {
         backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client"),
     );
 
-    use futures::StreamExt as _;
-    let stream = backend.get_block_data_for_range(height(55)..=height(58), Amount::from_sat(0), false);
+    let stream =
+        backend.get_block_data_for_range(height(55)..=height(58), Amount::from_sat(0), false);
     let mut stream = stream;
     let mut collected: Vec<(u32, BlockHash)> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -269,9 +275,9 @@ async fn s4_flavor_misconfig_empty_but_valid_is_a_graded_zero_match() {
         backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client"),
     );
 
-    use futures::StreamExt as _;
     // First range: 10 blocks, all empty-but-valid.
-    let stream = backend.get_block_data_for_range(height(1)..=height(10), Amount::from_sat(0), false);
+    let stream =
+        backend.get_block_data_for_range(height(1)..=height(10), Amount::from_sat(0), false);
     let mut stream = stream;
     let mut zero_match = ZeroMatchTracker::new();
     let mut scanned = 0u32;
@@ -313,8 +319,14 @@ async fn s4_flavor_misconfig_empty_but_valid_is_a_graded_zero_match() {
 async fn s5_flavor_routing_full_vs_cut_through() {
     use bitcoin::secp256k1::PublicKey;
 
-    let tweak_a = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[1u8; 32]).expect("sk"));
-    let tweak_b = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[2u8; 32]).expect("sk"));
+    let tweak_a = PublicKey::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[1u8; 32]).expect("sk"),
+    );
+    let tweak_b = PublicKey::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[2u8; 32]).expect("sk"),
+    );
 
     let mut script = BlindbitScript::new_chain(10, 0xDD);
     let block = script.blocks.get_mut(&5).expect("block 5");
@@ -327,8 +339,8 @@ async fn s5_flavor_routing_full_vs_cut_through() {
     let backend = backend_blindbit_v1::BlindbitBackend::new(
         backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client"),
     );
-    use futures::StreamExt as _;
-    let stream = backend.get_block_data_for_range(height(5)..=height(5), Amount::from_sat(0), false);
+    let stream =
+        backend.get_block_data_for_range(height(5)..=height(5), Amount::from_sat(0), false);
     let mut stream = stream;
     let b = stream.next().await.expect("block data").expect("ok");
     assert_eq!(b.tweaks(), vec![tweak_a, tweak_b]);
@@ -419,7 +431,10 @@ async fn s6_identity_probe_refusal() {
     let fixture = BlindbitFixture::start(script);
     let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
     let filter = client.filter_new_utxos(height(1)).await.expect("filter");
-    assert_eq!(filter.block_hash, attested, "hash@1 attested in the data path");
+    assert_eq!(
+        filter.block_hash, attested,
+        "hash@1 attested in the data path"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +469,10 @@ fn wallet() -> Wallet {
 
 /// Fabricate a real silent payment to the wallet: returns
 /// (tweak secret key, payment tx, outpoint, output script).
-fn fabricate_payment(b_scan: &SecretKey, b_spend: &SecretKey) -> (SecretKey, Transaction, OutPoint, ScriptBuf) {
+fn fabricate_payment(
+    b_scan: &SecretKey,
+    b_spend: &SecretKey,
+) -> (SecretKey, Transaction, OutPoint, ScriptBuf) {
     let secp = Secp256k1::new();
     let tweak = SecretKey::from_slice(&[11u8; 32]).expect("sk");
     let partial = silentpayments::utils::sending::PartialSecret::from_slice(&tweak.secret_bytes())
@@ -510,12 +528,44 @@ fn spend_tx(spent: OutPoint) -> Transaction {
     }
 }
 
-async fn next_scan_result(
-    rx: &mut futures::channel::mpsc::Receiver<spdk_core::scanner::ScanResult>,
-) -> Option<spdk_core::scanner::ScanResult> {
-    tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
+async fn start_scan(addr: String, wallet: Wallet) -> frigate::FrigateStream {
+    frigate::FrigateScanner::new(
+        addr,
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+    )
+    .await
+    .expect("connect")
+    .start(height(1))
+}
+
+async fn next_frigate_event(stream: &mut frigate::FrigateStream) -> Option<frigate::FrigateEvent> {
+    tokio::time::timeout(LIVE, futures::StreamExt::next(stream))
         .await
         .expect("liveness timeout (fixture misbehaved)")
+}
+
+/// Read the historical phase: `CaughtUp` ends a finished sweep, `Disconnected`
+/// ends a failed one. The scanner stays open after catch-up, so this does not
+/// wait for the stream to close.
+async fn until_settled(stream: &mut frigate::FrigateStream) -> Vec<frigate::FrigateEvent> {
+    let mut events = Vec::new();
+    loop {
+        let Some(event) = next_frigate_event(stream).await else {
+            break;
+        };
+        let settled = matches!(
+            event,
+            frigate::FrigateEvent::CaughtUp | frigate::FrigateEvent::Disconnected(_)
+        );
+        events.push(event);
+        if settled {
+            break;
+        }
+    }
+    events
 }
 
 async fn next_monitor_event(
@@ -527,9 +577,9 @@ async fn next_monitor_event(
 }
 
 /// S7 — mandatory startup sweep delivers confirmed scan events with the
-/// block hash of the header path, and the scan stream closes at progress
-/// 1.0. Contract: D2 (one-shot mandatory startup sweep), D1 (single event
-/// stream shape).
+/// block hash of the header path, then [`frigate::FrigateEvent::CaughtUp`]
+/// at progress 1.0. The stream stays open after catch-up. Contract: D2
+/// (one-shot mandatory startup sweep), D1 (single event stream shape).
 #[tokio::test]
 async fn s7_startup_sweep_delivers_confirmed_events_then_closes() {
     let wallet = wallet();
@@ -540,44 +590,50 @@ async fn s7_startup_sweep_delivers_confirmed_events_then_closes() {
     let confirmed_height = 5u32;
 
     let mut script_map: HashMap<Txid, Vec<u8>> = HashMap::new();
-    script_map.insert(payment.compute_txid(), bitcoin::consensus::serialize(&payment));
+    script_map.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
     let sp_history = vec![SpHistoryEntry {
         height: confirmed_height,
         txid: payment.compute_txid(),
         tweak_key: tweak.public_key(&Secp256k1::new()),
     }];
-    let script = ElectrumScript::default()
-        .with_chain(10);
+    let script = ElectrumScript::default().with_chain(10);
     let mut script = script;
     script.sp_history = sp_history;
     script.progress = 1.0;
     script.txs = script_map;
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
-        fixture.addr.clone(),
-        wallet.b_scan,
-        wallet.sp_receiver,
-        None,
-        HashSet::new(),
-    )
-    .await
-    .expect("connect");
-    let mut scan_rx = scanner.scan_blocks(height(1)..=height(10));
+    let mut events = start_scan(fixture.addr.clone(), wallet).await;
+    let settled = until_settled(&mut events).await;
 
-    let result = next_scan_result(&mut scan_rx)
-        .await
-        .expect("consumer sees the discovered payment");
-    assert_eq!(result.blkheight, height(confirmed_height));
-    assert_eq!(result.blkhash, tip_hash, "block hash from the header path");
-    assert_eq!(result.discovered_inputs.len(), 0);
-    assert_eq!(result.discovered_outputs.len(), 1, "exactly our payment output");
-
-    // One-shot mandatory sweep: progress 1.0 closes the scan stream.
-    let next = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut scan_rx))
-        .await
-        .expect("liveness");
-    assert!(next.is_none(), "scan stream must close after the sweep");
+    let confirmed: Vec<_> = settled
+        .iter()
+        .filter_map(|event| match event {
+            frigate::FrigateEvent::Confirmed(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(confirmed.len(), 1, "exactly one confirmed payment");
+    assert_eq!(confirmed[0].blkheight, height(confirmed_height));
+    assert_eq!(
+        confirmed[0].blkhash, tip_hash,
+        "block hash from the header path"
+    );
+    assert_eq!(confirmed[0].discovered_inputs.len(), 0);
+    assert_eq!(
+        confirmed[0].discovered_outputs.len(),
+        1,
+        "exactly our payment output"
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|event| matches!(event, frigate::FrigateEvent::CaughtUp)),
+        "progress 1.0 ends the historical phase with CaughtUp, got {settled:?}"
+    );
 }
 
 /// S8 — height-0 (mempool) rows in the subscription history are confined to
@@ -586,8 +642,7 @@ async fn s7_startup_sweep_delivers_confirmed_events_then_closes() {
 async fn s8_height_0_mempool_rows_never_confirm() {
     let wallet = wallet();
     let secp = Secp256k1::new();
-    let (tweak, payment, _outpoint, _script) =
-        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let (tweak, payment, _outpoint, _script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
     let mempool_entry = SpHistoryEntry {
         height: 0,
         txid: payment.compute_txid(),
@@ -599,27 +654,35 @@ async fn s8_height_0_mempool_rows_never_confirm() {
     script.sp_history = vec![mempool_entry];
     script.progress = 1.0;
     let mut txs = HashMap::new();
-    txs.insert(payment.compute_txid(), bitcoin::consensus::serialize(&payment));
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
     script.txs = txs;
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
-        fixture.addr.clone(),
-        wallet.b_scan,
-        wallet.sp_receiver,
-        None,
-        HashSet::new(),
-    )
-    .await
-    .expect("connect");
-    let mut scan_rx = scanner.scan_blocks(height(1)..=height(10));
+    let mut events = start_scan(fixture.addr.clone(), wallet).await;
+    let settled = until_settled(&mut events).await;
 
-    // Consumer-visible: no event at all — a mempool row is not a
-    // confirmation, and it is not silently promoted to one.
-    match tokio::time::timeout(LIVE, futures::StreamExt::next(&mut scan_rx)).await {
-        Err(_) | Ok(None) => {} // no event (or stream closed without one)
-        Ok(Some(_)) => panic!("height-0 mempool rows must not produce scan events"),
-    }
+    // A mempool row is a candidate (`Unconfirmed`), never a confirmation.
+    assert!(
+        settled
+            .iter()
+            .all(|event| !matches!(event, frigate::FrigateEvent::Confirmed(_))),
+        "height-0 mempool rows must not produce confirmed events, got {settled:?}"
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|event| matches!(event, frigate::FrigateEvent::Unconfirmed { .. })),
+        "the mempool row is still reported as a candidate, got {settled:?}"
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|event| matches!(event, frigate::FrigateEvent::CaughtUp)),
+        "the sweep still finishes, got {settled:?}"
+    );
 }
 
 /// S9 — subscribe-time sweep failure is terminal: the consumer sees the
@@ -633,21 +696,28 @@ async fn s9_subscribe_time_sweep_failure_is_terminal() {
     script.fail_subscribe = true;
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
-        fixture.addr.clone(),
-        wallet.b_scan,
-        wallet.sp_receiver,
-        None,
-        HashSet::new(),
-    )
-    .await
-    .expect("connect");
-    let mut scan_rx = scanner.scan_blocks(height(1)..=height(10));
+    let mut events = start_scan(fixture.addr.clone(), wallet).await;
+    let settled = until_settled(&mut events).await;
 
-    let next = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut scan_rx))
-        .await
-        .expect("liveness: stream must close after a failed sweep");
-    assert!(next.is_none(), "failed sweep is terminal: stream closed, no events");
+    assert!(
+        settled.iter().all(|event| {
+            matches!(
+                event,
+                frigate::FrigateEvent::Tip { .. } | frigate::FrigateEvent::Disconnected(_)
+            )
+        }),
+        "a refused subscribe delivers no scan data, got {settled:?}"
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|event| matches!(event, frigate::FrigateEvent::Disconnected(_))),
+        "the refusal is a terminal Disconnected fact, got {settled:?}"
+    );
+    assert!(
+        next_frigate_event(&mut events).await.is_none(),
+        "no events follow Disconnected"
+    );
 }
 
 /// S10 — mid-sweep connection loss surfaces as a closed event stream (the
@@ -656,8 +726,7 @@ async fn s9_subscribe_time_sweep_failure_is_terminal() {
 async fn s10_connection_loss_surfaces_as_closed_stream() {
     let wallet = wallet();
     let secp = Secp256k1::new();
-    let (tweak, payment, _outpoint, _script) =
-        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let (tweak, payment, _outpoint, _script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
     let script = ElectrumScript::default().with_chain(10);
     let mut script = script;
     // Two confirmed payments, one in each of blocks 5 and 6; the fixture
@@ -677,31 +746,38 @@ async fn s10_connection_loss_surfaces_as_closed_stream() {
     ];
     script.progress = 1.0;
     let mut txs = HashMap::new();
-    txs.insert(payment.compute_txid(), bitcoin::consensus::serialize(&payment));
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
     script.txs = txs;
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
-        fixture.addr.clone(),
-        wallet.b_scan,
-        wallet.sp_receiver,
-        None,
-        HashSet::new(),
-    )
-    .await
-    .expect("connect");
-    let mut scan_rx = scanner.scan_blocks(height(1)..=height(10));
+    let mut events = start_scan(fixture.addr.clone(), wallet).await;
+    let settled = until_settled(&mut events).await;
 
-    // The block-5 event is delivered before the drop.
-    let result = next_scan_result(&mut scan_rx).await.expect("first event");
-    assert_eq!(result.blkheight, height(5));
-
-    // Then the connection loss ends the stream: a FACT the consumer must
-    // act on (reconnect + re-sweep from checkpoint), not a silent hang.
-    let next = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut scan_rx))
-        .await
-        .expect("liveness: connection loss must close the stream");
-    assert!(next.is_none(), "connection loss must close the stream");
+    let confirmed: Vec<_> = settled
+        .iter()
+        .filter_map(|event| match event {
+            frigate::FrigateEvent::Confirmed(result) => Some(result.blkheight),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        confirmed,
+        [height(5)],
+        "block 5 is delivered before the drop, got {settled:?}"
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|event| matches!(event, frigate::FrigateEvent::Disconnected(_))),
+        "connection loss is a Disconnected fact, got {settled:?}"
+    );
+    assert!(
+        next_frigate_event(&mut events).await.is_none(),
+        "no events follow Disconnected"
+    );
 }
 
 /// S11 — history rewrite/reorg on a script hash: when the server's history
@@ -713,13 +789,12 @@ async fn s11_history_rewrite_recomputed_on_resweep() {
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Debug));
     let wallet = wallet();
     let secp = Secp256k1::new();
-    let (tweak, payment, outpoint, out_script) =
-        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
     let spender = spend_tx(outpoint);
     let spender_txid = spender.compute_txid();
 
-    let script_hash = electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script())
-        .to_string();
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
 
     // First query: the spender is in the mempool (height 0) → NOT a spend.
     // Second query (staged rewrite after the reorg resolved): confirmed.
@@ -732,10 +807,15 @@ async fn s11_history_rewrite_recomputed_on_resweep() {
     }];
     script.progress = 1.0;
     let mut txs = HashMap::new();
-    txs.insert(payment.compute_txid(), bitcoin::consensus::serialize(&payment));
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
     txs.insert(spender_txid, bitcoin::consensus::serialize(&spender));
     script.txs = txs;
-    script.script_status.insert(script_hash.clone(), "11".repeat(32));
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
     script.script_history.insert(
         script_hash.clone(),
         vec![HistoryEntry {
@@ -752,30 +832,30 @@ async fn s11_history_rewrite_recomputed_on_resweep() {
     );
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
-        fixture.addr.clone(),
-        wallet.b_scan,
-        wallet.sp_receiver,
-        None,
-        HashSet::new(),
-    )
-    .await
-    .expect("connect");
-    let (mut scan_rx, mut spent_rx) = scanner.scan_blocks_with_spent_outputs(height(1)..=height(10));
+    let mut events = start_scan(fixture.addr.clone(), wallet).await;
+    // Stop at catch-up. A later poll would consume the scripthash notification
+    // and the staged second history (the confirmed rewrite); that re-query is
+    // S13. This scenario only pins the first, mempool, history.
+    let settled = until_settled(&mut events).await;
 
-    // Sweep discovers our payment; the script-hash subscription resolves;
-    // the FIRST history shows the spender still in the mempool → no spend.
-    let result = next_scan_result(&mut scan_rx).await.expect("payment event");
-    assert_eq!(result.blkheight, height(5));
-
-    match tokio::time::timeout(LIVE, futures::StreamExt::next(&mut spent_rx)).await {
-        Err(_) | Ok(None) => {} // no spent event
-        Ok(Some(spent)) => assert!(spent.is_empty(), "mempool spend must not be reported as confirmed"),
-    }
-
-    // Consumer-visible: the consumer MUST NOT treat the mempool row as a
-    // confirmation. Current scanner behavior satisfies this (skips height-0
-    // history rows), so this scenario passes today.
+    let confirmed: Vec<_> = settled
+        .iter()
+        .filter_map(|event| match event {
+            frigate::FrigateEvent::Confirmed(result) => Some(result.blkheight),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        confirmed,
+        [height(5)],
+        "the payment confirms, got {settled:?}"
+    );
+    assert!(
+        settled
+            .iter()
+            .all(|event| !matches!(event, frigate::FrigateEvent::Spent(_))),
+        "a height-0 history row is not a confirmed spend, got {settled:?}"
+    );
     assert_eq!(fixture.history_queries(), 1);
 }
 
@@ -790,12 +870,11 @@ async fn s11_history_rewrite_recomputed_on_resweep() {
 async fn s12_dropped_push_is_recovered_by_pull_truth() {
     let wallet = wallet();
     let secp = Secp256k1::new();
-    let (tweak, payment, outpoint, out_script) =
-        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
     let spender = spend_tx(outpoint);
 
-    let script_hash = electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script())
-        .to_string();
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
     let mut script = ElectrumScript::default().with_chain(10);
     script.sp_history = vec![SpHistoryEntry {
         height: 5,
@@ -804,17 +883,27 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     }];
     script.progress = 1.0;
     let mut txs = HashMap::new();
-    txs.insert(payment.compute_txid(), bitcoin::consensus::serialize(&payment));
-    txs.insert(spender.compute_txid(), bitcoin::consensus::serialize(&spender));
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    txs.insert(
+        spender.compute_txid(),
+        bitcoin::consensus::serialize(&spender),
+    );
     script.txs = txs;
-    script.script_status.insert(script_hash.clone(), "11".repeat(32));
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
     // The truth already includes the confirmed spend, but the push is dropped.
     script.suppress_script_notification = true;
     let spend_history = vec![HistoryEntry {
         txid: spender.compute_txid(),
         height: 6,
     }];
-    script.script_history.insert(script_hash.clone(), spend_history.clone());
+    script
+        .script_history
+        .insert(script_hash.clone(), spend_history.clone());
     // No rewrite staged: the truth is unchanged, so the reconnect re-sweep
     // must re-derive the same spend from the second history query.
     script.rewritten_history.insert(script_hash, spend_history);
@@ -829,7 +918,9 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     )
     .await
     .expect("connect");
-    monitor.startup_sweep().expect("one-shot startup sweep gate");
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
     let mut events = monitor.events().expect("events stream after startup sweep");
 
     // The pull sweep confirms the payment from the silent-payments history
@@ -842,7 +933,10 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     };
     assert_eq!(confirmed.txid, outpoint.txid);
     assert_eq!(confirmed.vout, outpoint.vout);
-    assert!(confirmed.block_hash.is_some(), "hash-attested confirmation (D3/D4)");
+    assert!(
+        confirmed.block_hash.is_some(),
+        "hash-attested confirmation (D3/D4)"
+    );
 
     // CONTRACT: even with the push dropped, the consumer must learn the
     // spend — the sweep itself inspects script history (pull-is-truth).
@@ -854,7 +948,10 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     };
     assert_eq!(spent.spent_outpoint, outpoint);
     assert_eq!(spent.spent_by, spender.compute_txid());
-    assert!(spent.block_hash.is_some(), "spend carries the confirming block hash");
+    assert!(
+        spent.block_hash.is_some(),
+        "spend carries the confirming block hash"
+    );
     assert!(
         fixture.history_queries() >= 1,
         "the sweep must inspect script history itself (pull, not push)"
@@ -878,26 +975,26 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     );
 }
 
-/// S13 — EXPECTED FAILURE. A reorg that moves a confirmed transaction
-/// between blocks (same txid, new height) is never re-processed by the
-/// current scanner: the `inspected_txids` memo skips already-seen txids, so
-/// the consumer keeps the pre-reorg view. No reorg handling exists anywhere
-/// in the current stack. Clause violated: D5 (reorg reserved schema +
-/// invalidation path); D4 (hash verification of confirmed events).
-/// Integration checklist item.
+/// S13 — reorg reprocessing on the unified monitor (D5). A confirmed
+/// transaction that a reorg moves between blocks (same txid, new height,
+/// new anchor) must be RE-PROCESSED: the inspected-txid memo must not
+/// freeze the pre-reorg view. Wiring proven: parent-hash continuity per
+/// history batch (`chain_correctness::continuity::BlockLink`) and a
+/// purge/invalidation pass over owned-output rows on hash discontinuity —
+/// the consumer re-derives the (txid, vout, `block_hash`, state) row rather
+/// than trusting the memo. Clauses: D5 (reorg reserved schema +
+/// invalidation path), D4 (hash verification of confirmed events).
 #[tokio::test]
-#[ignore = "violates D5: current scanner has no reorg handling; inspected-txid memo freezes the pre-reorg view"]
 async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Debug));
     let wallet = wallet();
     let secp = Secp256k1::new();
-    let (tweak, payment, outpoint, out_script) =
-        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
     let spender = spend_tx(outpoint);
-    let script_hash = electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script())
-        .to_string();
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
 
-    let script = ElectrumScript::default().with_chain(10);
-    let mut script = script;
+    let mut script = ElectrumScript::default().with_chain(10);
     script.sp_history = vec![SpHistoryEntry {
         height: 5,
         txid: payment.compute_txid(),
@@ -905,10 +1002,18 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
     }];
     script.progress = 1.0;
     let mut txs = HashMap::new();
-    txs.insert(payment.compute_txid(), bitcoin::consensus::serialize(&payment));
-    txs.insert(spender.compute_txid(), bitcoin::consensus::serialize(&spender));
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    txs.insert(
+        spender.compute_txid(),
+        bitcoin::consensus::serialize(&spender),
+    );
     script.txs = txs;
-    script.script_status.insert(script_hash.clone(), "11".repeat(32));
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
     script.script_history.insert(
         script_hash.clone(),
         vec![HistoryEntry {
@@ -917,8 +1022,10 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
         }],
     );
     // Staged reorg: the spender re-lands in block 8 with a different block
-    // hash; the consumer must re-derive the (txid, vout, block_hash, state)
-    // row (D5) rather than trust the memo.
+    // hash. The SECOND `get_history` (the in-stream re-inspection on the
+    // live leg) serves the rewritten truth, so the reorg lands INSIDE one
+    // stream — exactly where the inspected-txid memo used to freeze the
+    // pre-reorg view.
     script.rewritten_history.insert(
         script_hash,
         vec![HistoryEntry {
@@ -926,24 +1033,70 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
             height: 8,
         }],
     );
+    // The expected anchors come from the fixture's own header chain, so the
+    // hash assertions stay honest (D4).
+    let headers = script.headers.clone();
+    let hash_at = move |h: u32| headers[&h].block_hash();
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
+    let mut monitor = frigate::FrigateMonitor::connect(
         fixture.addr.clone(),
         wallet.b_scan,
         wallet.sp_receiver,
         None,
-        HashSet::new(),
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
     )
     .await
     .expect("connect");
-    let (mut scan_rx, mut spent_rx) = scanner.scan_blocks_with_spent_outputs(height(1)..=height(10));
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
 
-    let _payment_event = next_scan_result(&mut scan_rx).await.expect("payment event");
-    let spent = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut spent_rx))
+    // Pull sweep confirms the payment at height 5 with its backend-attested
+    // hash (D3/D4).
+    let confirmed = next_monitor_event(&mut events)
         .await
-        .expect("liveness");
-    let spent = spent.expect("reorg-aware consumer recomputes");
-    assert!(spent.contains(&outpoint));
-    assert!(fixture.history_queries() >= 2);
+        .expect("sweep emits the payment confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the payment, got {confirmed:?}");
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(confirmed.block_hash, Some(hash_at(5)));
+
+    // First inspection (the sweep's script-history spend pass): the spender
+    // sits at height 6 — the pre-reorg view.
+    let spent_pre = next_monitor_event(&mut events)
+        .await
+        .expect("contract: the sweep derives the spend from script history");
+    let MonitorEvent::Spent(spent_pre) = spent_pre else {
+        panic!("expected Spent for the payment, got {spent_pre:?}");
+    };
+    assert_eq!(spent_pre.spent_outpoint, outpoint);
+    assert_eq!(spent_pre.spent_by, spender.compute_txid());
+    assert_eq!(spent_pre.block_hash, Some(hash_at(6)), "pre-reorg anchor");
+
+    // Live leg: the script-hash notification triggers a re-inspection, which
+    // now sees the spender re-landed at height 8. D5: the owned row is
+    // purged and the spend re-derived with the NEW anchor — the memo must
+    // not freeze the pre-reorg view.
+    let spent_post = tokio::time::timeout(LIVE, next_monitor_event(&mut events))
+        .await
+        .expect("liveness: the reorg must be re-processed, not memoized away")
+        .expect("reorg-aware monitor re-derives the spend");
+    let MonitorEvent::Spent(spent_post) = spent_post else {
+        panic!("expected the re-derived Spent fact, got {spent_post:?}");
+    };
+    assert_eq!(spent_post.spent_outpoint, outpoint);
+    assert_eq!(spent_post.spent_by, spender.compute_txid());
+    assert_eq!(
+        spent_post.block_hash,
+        Some(hash_at(8)),
+        "D5: the (txid, vout, block_hash, state) row is re-derived with the new anchor"
+    );
+    assert!(
+        fixture.history_queries() >= 2,
+        "the reorg was observed through a re-inspection of script history"
+    );
 }

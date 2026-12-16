@@ -115,14 +115,16 @@ mod tests {
     use crate::error::ChainIntegrityError;
 
     fn hash(byte: u8) -> BlockHash {
-        (&format!("{byte:02x}").repeat(32))
+        format!("{byte:02x}")
+            .repeat(32)
             .parse::<BlockHash>()
             .expect("valid hex")
     }
 
     fn row(height: u32, vout: u32) -> OwnedOutputRow {
         OwnedOutputRow {
-            txid: (&format!("{height:08x}").repeat(8))
+            txid: format!("{height:08x}")
+                .repeat(8)
                 .parse::<Txid>()
                 .expect("valid hex"),
             vout,

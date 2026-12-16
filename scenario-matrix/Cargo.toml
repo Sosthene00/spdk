@@ -16,10 +16,13 @@ futures = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 chain-correctness = { path = "../chain-correctness" }
 spdk-core = { workspace = true }
-backend-blindbit-v1 = { workspace = true }
-frigate = { path = "../scanners/remote/frigate" }
 silentpayments = { workspace = true }
 electrum_streaming_client = { workspace = true }
 
 [dev-dependencies]
 secp256k1 = { workspace = true }
+backend-blindbit-v1 = { workspace = true }
+frigate = { path = "../scanners/remote/frigate" }
+
+[lints]
+workspace = true

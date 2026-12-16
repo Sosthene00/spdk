@@ -48,6 +48,13 @@ use spdk_core::monitor::{
 };
 use spdk_core::scanner::DiscoveredOutput;
 
+use chain_correctness::checkpoint::ChainCheckpoint;
+use chain_correctness::continuity::{BlockLink, validate_continuity};
+use chain_correctness::error::ChainIntegrityError;
+use chain_correctness::owned::{
+    OutputState, OwnedOutputRow, PurgePlan, partition_for_purge, plan_reorg_invalidation,
+};
+
 use crate::scanner::process_outputs;
 
 /// Capabilities declared by the frigate backend (D2): the mempool leg is real
@@ -84,6 +91,13 @@ pub struct FrigateAdapter {
     /// Already-confirmed discoveries (dedup across repeated history
     /// notifications: idempotent re-sweeps, no duplicate `Confirmed` events).
     confirmed_seen: HashSet<(Txid, u32)>,
+    /// Block hashes observed per height from the backend's data path (D5):
+    /// the continuity view every history batch is validated against.
+    observed_blocks: BTreeMap<u32, BlockHash>,
+    /// Owned output rows (D5 reserved schema): every confirmed discovery and
+    /// derived spend with its `(block_hash, block_height)` anchor, so a hash
+    /// discontinuity can purge exactly the dead rows.
+    owned_rows: Vec<OwnedOutputRow>,
 }
 
 impl FrigateAdapter {
@@ -95,6 +109,8 @@ impl FrigateAdapter {
             checkpoint,
             unconfirmed: Vec::new(),
             confirmed_seen: HashSet::new(),
+            observed_blocks: BTreeMap::new(),
+            owned_rows: Vec::new(),
         }
     }
 
@@ -117,6 +133,87 @@ impl FrigateAdapter {
     #[must_use]
     pub fn unconfirmed(&self) -> &[(Txid, u32)] {
         &self.unconfirmed
+    }
+
+    /// D5: validate one history batch's block against the observed chain and
+    /// record it. The parent-hash continuity check runs per history batch
+    /// ([`chain_correctness::continuity`]): a block whose parent is not the
+    /// observed hash at `height - 1`, or a height re-observed with a
+    /// DIFFERENT hash, forks the observed view there — the owned rows at and
+    /// above the fork are purged ([`Self::invalidate_from`]) so the re-scan
+    /// re-derives them. A fork at or below the checkpoint is a loud
+    /// [`ChainIntegrityError::ReorgAcrossCheckpoint`] (the checkpoint itself
+    /// is on the dead fork; recovery is consumer policy, never a silent
+    /// rescan from 0 — D4).
+    pub fn observe_block(&mut self, link: BlockLink) -> Result<(), ChainIntegrityError> {
+        if let Some(&seen) = self.observed_blocks.get(&link.height) {
+            if seen != link.hash {
+                self.invalidate_from(link.height)?;
+            }
+        } else if link.height > 0
+            && let Some(&prev_hash) = self.observed_blocks.get(&(link.height - 1))
+        {
+            let prev = BlockLink {
+                height: link.height - 1,
+                hash: prev_hash,
+                parent_hash: prev_hash,
+            };
+            if validate_continuity(&prev, &link).is_err() {
+                self.invalidate_from(link.height - 1)?;
+            }
+        }
+        self.observed_blocks.insert(link.height, link.hash);
+        Ok(())
+    }
+
+    /// D5: purge/invalidation pass over the owned-output rows from a fork
+    /// height. Rows anchored at heights `>= fork_height` are purged
+    /// ([`chain_correctness::owned::partition_for_purge`]) together with
+    /// their stale block anchors (and the confirmed-seen memo entries of keys
+    /// with no surviving row) so the re-scan re-derives them; the checkpoint
+    /// survives
+    /// ([`chain_correctness::owned::plan_reorg_invalidation`]). Purging only
+    /// removes rows, so exactly-once dedupe on `(txid, vout)` stays intact.
+    pub fn invalidate_from(&mut self, fork_height: u32) -> Result<(), ChainIntegrityError> {
+        let checkpoint = ChainCheckpoint {
+            height: self.checkpoint.0.to_consensus_u32(),
+            block_hash: self.checkpoint.1,
+        };
+        let PurgePlan::PurgeAboveCheckpoint {
+            purge_from_height, ..
+        } = plan_reorg_invalidation(&checkpoint, fork_height)?;
+        let (kept, purged) = partition_for_purge(&self.owned_rows, purge_from_height);
+        let purged_keys: Vec<(Txid, u32)> = purged.iter().map(|r| (r.txid, r.vout)).collect();
+        let kept_keys: HashSet<(Txid, u32)> = kept.iter().map(|r| (r.txid, r.vout)).collect();
+        let kept_rows: Vec<OwnedOutputRow> = kept.into_iter().copied().collect();
+        // Only a key with NO surviving row lost its confirmation anchor; the
+        // re-scan then re-derives it. A key that still has a surviving row
+        // (e.g. a purged Spent row above a surviving Confirmed row) keeps its
+        // memo entry — its confirmation was never invalidated.
+        for key in purged_keys {
+            if !kept_keys.contains(&key) {
+                self.confirmed_seen.remove(&key);
+            }
+        }
+        self.owned_rows = kept_rows;
+        self.observed_blocks
+            .retain(|&height, _| height < purge_from_height);
+        Ok(())
+    }
+
+    /// D5: record a derived confirmed spend as an owned row anchored at the
+    /// spend's confirming block, so a reorg of that block purges it.
+    pub fn record_spend(&mut self, spend: &SpendEvent, spend_height: u32) {
+        let Some(block_hash) = spend.block_hash else {
+            return;
+        };
+        self.owned_rows.push(OwnedOutputRow {
+            txid: spend.spent_outpoint.txid,
+            vout: spend.spent_outpoint.vout,
+            block_hash,
+            block_height: spend_height,
+            state: OutputState::Spent,
+        });
     }
 
     /// Fold one history-sweep discovery batch (the startup sweep, a reconnect
@@ -188,6 +285,14 @@ impl FrigateAdapter {
                 block_hash: Some(block_hash),
                 confirmation_depth: 1,
             }));
+            // D5 reserved schema: anchor the row at its confirming block.
+            self.owned_rows.push(OwnedOutputRow {
+                txid,
+                vout,
+                block_hash,
+                block_height: discovery.height,
+                state: OutputState::Confirmed,
+            });
         }
 
         if height > self.checkpoint.0 {
@@ -214,15 +319,37 @@ impl FrigateAdapter {
 
         let events = events_for_block(block, &self.unconfirmed, spends);
         for event in &events {
-            if let MonitorEvent::Confirmed(output) = event {
-                self.confirmed_seen.insert((output.txid, output.vout));
-                if let Some(pos) = self
-                    .unconfirmed
-                    .iter()
-                    .position(|&key| key == (output.txid, output.vout))
-                {
-                    self.unconfirmed.remove(pos);
+            match event {
+                MonitorEvent::Confirmed(output) => {
+                    self.confirmed_seen.insert((output.txid, output.vout));
+                    if let Some(pos) = self
+                        .unconfirmed
+                        .iter()
+                        .position(|&key| key == (output.txid, output.vout))
+                    {
+                        self.unconfirmed.remove(pos);
+                    }
+                    // D5 reserved schema: anchor the row at its block.
+                    self.owned_rows.push(OwnedOutputRow {
+                        txid: output.txid,
+                        vout: output.vout,
+                        block_hash: block.block_hash,
+                        block_height: block.height.to_consensus_u32(),
+                        state: OutputState::Confirmed,
+                    });
                 }
+                MonitorEvent::Spent(spent) => {
+                    // D5: the spend row anchors at the spend's block, so a
+                    // reorg of that block purges and re-derives it.
+                    self.owned_rows.push(OwnedOutputRow {
+                        txid: spent.spent_outpoint.txid,
+                        vout: spent.spent_outpoint.vout,
+                        block_hash: block.block_hash,
+                        block_height: block.height.to_consensus_u32(),
+                        state: OutputState::Spent,
+                    });
+                }
+                _ => {}
             }
         }
         if block.height > self.checkpoint.0 {
@@ -365,8 +492,11 @@ struct EventStream<'a> {
     tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
     /// Fresh per stream BY DESIGN (CONTRACT rule 5): every reconnect re-sweep
     /// re-derives spend facts from pull; cross-stream dedup is consumer
-    /// policy (rule 8). Do not hoist this into the monitor.
-    inspected_txids: HashMap<ElectrumScriptHash, HashSet<Txid>>,
+    /// policy (rule 8). Do not hoist this into the monitor. The value is the
+    /// confirmation height the txid was inspected AT (D5 reorg anchor): a
+    /// re-inspection that observes the same txid at a DIFFERENT height is a
+    /// reorg and must re-derive, never memo-skip.
+    inspected_txids: HashMap<ElectrumScriptHash, HashMap<Txid, u32>>,
     pending: VecDeque<MonitorEvent>,
     phase: Phase,
 }
@@ -429,9 +559,8 @@ async fn fold_history(
         let block_hash = if height == 0 {
             None
         } else {
-            match drive(driver, state.client.get_block_header(height)).await {
+            let header = match drive(driver, state.client.get_block_header(height)).await {
                 Err(e) => return Err(io_lost(&e)),
-                Ok(Ok(header)) => Some(header.header.block_hash()),
                 Ok(Err(e)) => {
                     // Fail the sweep as a fact (D6): a confirmed height without
                     // a backend-attested hash can never confirm.
@@ -439,7 +568,22 @@ async fn fold_history(
                         detail: format!("block header fetch at height {height} failed: {e}"),
                     }));
                 }
+                Ok(Ok(header)) => header,
+            };
+            // D5: parent-hash continuity check per history batch. A
+            // discontinuity purges the owned rows above the fork (or fails
+            // loudly when it crosses the checkpoint) BEFORE the batch folds,
+            // so re-discoveries re-derive against the new chain.
+            if let Err(e) = state.adapter.observe_block(BlockLink {
+                height,
+                hash: header.header.block_hash(),
+                parent_hash: header.header.prev_blockhash,
+            }) {
+                return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+                    detail: format!("D5 chain-continuity check failed at height {height}: {e}"),
+                }));
             }
+            Some(header.header.block_hash())
         };
 
         for entry in entries {
@@ -541,7 +685,7 @@ async fn run_sweep(
                     // folded AFTER the discoveries so Confirmed-before-Spent
                     // ordering holds (CONTRACT rule 1).
                     for script_hash in state.tracked_scripts.keys().copied().collect::<Vec<_>>() {
-                        let spends = confirmed_spends(state, script_hash).await?;
+                        let spends = confirmed_spends(state, driver, script_hash).await?;
                         state.pending.extend(FrigateAdapter::on_spends(spends));
                     }
                     info!("pull sweep from checkpoint complete");
@@ -627,13 +771,24 @@ async fn confirmed_spends(
             continue;
         };
         let txid = entry.txid();
-        if state
+        let confirmed_at = confirmation_height.to_consensus_u32();
+        if let Some(&recorded_at) = state
             .inspected_txids
-            .entry(script_hash)
-            .or_default()
-            .contains(&txid)
+            .get(&script_hash)
+            .and_then(|memo| memo.get(&txid))
         {
-            continue;
+            if recorded_at == confirmed_at {
+                continue;
+            }
+            // D5: the txid re-landed in a DIFFERENT block (a reorg moved it).
+            // The memo must not freeze the pre-reorg view: purge the owned
+            // rows from the stale anchor and re-inspect this txid below.
+            let fork = recorded_at.min(confirmed_at);
+            if let Err(e) = state.adapter.invalidate_from(fork) {
+                return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+                    detail: format!("reorg invalidation from height {fork} failed: {e}"),
+                }));
+            }
         }
 
         let full_tx = drive(driver, state.client.get_transaction(txid))
@@ -668,18 +823,22 @@ async fn confirmed_spends(
                     }));
                 }
             };
-            spends.push(SpendEvent {
+            let spend = SpendEvent {
                 spent_outpoint: input.previous_output,
                 spent_by: txid,
                 block_hash,
                 confirmation_depth: 1,
-            });
+            };
+            // D5: anchor the spend row at its block so a reorg of that
+            // block purges and re-derives it.
+            state.adapter.record_spend(&spend, confirmed_at);
+            spends.push(spend);
         }
         state
             .inspected_txids
             .entry(script_hash)
             .or_default()
-            .insert(txid);
+            .insert(txid, confirmed_at);
     }
 
     Ok(spends)
@@ -884,7 +1043,10 @@ async fn enqueue_core_history(
                 Ok(Err(e)) => {
                     // Existing scanner fixture semantics: skip the transaction,
                     // keep the sweep moving.
-                    warn!("Skipping transaction {} after fetch failure: {e}", entry.tx_hash);
+                    warn!(
+                        "Skipping transaction {} after fetch failure: {e}",
+                        entry.tx_hash
+                    );
                     continue;
                 }
             };
@@ -1072,16 +1234,14 @@ mod tests {
 
         // Below the checkpoint: already reflected in it, never re-emitted.
         assert_eq!(
-            adapter
-                .on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(2), 0)])),
+            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(2), 0)])),
             []
         );
         assert_eq!(adapter.checkpoint(), (h(5), hash(5)), "no regression");
 
         // Re-delivered history is idempotent (no duplicate Confirmed).
         assert_eq!(
-            adapter
-                .on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0)])),
+            adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0)])),
             []
         );
 
@@ -1109,8 +1269,7 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(5), hash(5)));
 
         assert_eq!(
-            adapter
-                .on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0)])),
+            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0)])),
             []
         );
         assert_eq!(adapter.checkpoint(), (h(5), hash(5)));
@@ -1284,5 +1443,56 @@ mod tests {
                 via_push_stream: false
             }
         ));
+    }
+    #[test]
+    fn invalidate_from_purges_rows_above_fork_and_keeps_below() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+        // Confirmed discovery at 6 (advances the checkpoint) + a derived
+        // spend anchored at 7.
+        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0)]));
+        assert_eq!(events.len(), 1);
+        adapter.record_spend(&spend(1, 0, 2, 7), 7);
+        assert_eq!(adapter.owned_rows.len(), 2);
+
+        // Fork at 7: the spend row is purged, the confirmed row survives.
+        adapter
+            .invalidate_from(7)
+            .expect("fork above checkpoint purges");
+        assert_eq!(adapter.owned_rows.len(), 1);
+        assert_eq!(adapter.owned_rows[0].state, OutputState::Confirmed);
+        assert!(adapter.confirmed_seen.contains(&(txid(1), 0)));
+
+        // Fork at the checkpoint itself: loud across-checkpoint error (D5).
+        assert!(matches!(
+            adapter.invalidate_from(6),
+            Err(ChainIntegrityError::ReorgAcrossCheckpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn observe_block_same_height_hash_change_purges_above_fork() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+        adapter
+            .observe_block(BlockLink {
+                height: 6,
+                hash: hash(6),
+                parent_hash: hash(5),
+            })
+            .expect("fresh height records");
+        adapter.record_spend(&spend(1, 0, 2, 6), 6);
+        adapter.record_spend(&spend(2, 0, 3, 7), 7);
+
+        // Block 6 re-observed with a DIFFERENT hash: the reorg forked at 6.
+        adapter
+            .observe_block(BlockLink {
+                height: 6,
+                hash: hash(9),
+                parent_hash: hash(5),
+            })
+            .expect("reorg above checkpoint purges");
+        assert_eq!(adapter.owned_rows, []);
+        assert_eq!(adapter.observed_blocks.get(&6), Some(&hash(9)));
+        // The stale anchor above the fork is gone with the old chain.
+        assert!(!adapter.observed_blocks.contains_key(&7));
     }
 }
