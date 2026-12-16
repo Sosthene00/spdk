@@ -50,8 +50,8 @@ use spdk_core::monitor::{
 use spdk_core::scanner::DiscoveredOutput;
 
 use chain_correctness::checkpoint::ChainCheckpoint;
-use chain_correctness::depth::CONFIRMATION_DEPTH;
 use chain_correctness::continuity::{BlockLink, validate_continuity};
+use chain_correctness::depth::CONFIRMATION_DEPTH;
 use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::identity::ObservedChainIdentity;
 use chain_correctness::owned::{
@@ -336,6 +336,11 @@ impl FrigateAdapter {
             .retain(|pending| pending.height < purge_from_height);
         self.pending_blocks
             .retain(|(block, _)| block.height.to_consensus_u32() < purge_from_height);
+        // D5: the dead chain's tip dies with it — depth is measured against
+        // the surviving chain (everything below the fork) until the new
+        // chain grows past it. Without this clamp a shallow post-fork
+        // re-delivery confirms prematurely against the pre-fork tip.
+        self.depth_tip = self.depth_tip.min(purge_from_height.saturating_sub(1));
         Ok(())
     }
 
@@ -2016,5 +2021,54 @@ mod tests {
             "confirms under the post-reorg hash, got {:?}",
             events[0]
         );
+    }
+
+    /// D5 (dsh review finding): a reorg must roll the depth-buffer tip back
+    /// to the surviving chain — depth is never measured against the dead
+    /// chain's tip, or a shallow post-fork discovery confirms prematurely
+    /// under the new hash.
+    #[test]
+    fn reorg_rolls_back_the_depth_tip_no_confirms_against_a_dead_tip() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5)));
+        // Held at the live tip (1 conf < 6).
+        assert!(
+            adapter
+                .on_sweep_discovery(&discovery(11, Some(hash(11)), vec![(txid(1), 0)]))
+                .is_empty()
+        );
+        // Tip candidates record the observed chain (12 becomes the fork anchor).
+        assert!(
+            adapter
+                .on_sweep_discovery(&discovery(12, Some(hash(12)), vec![]))
+                .is_empty()
+        );
+        // Tip 17: the held discovery drains deep and commits its checkpoint.
+        let events = adapter.on_sweep_discovery(&discovery(17, Some(hash(17)), vec![]));
+        assert_eq!(events.len(), 1, "held discovery drains at 6+ deep");
+        assert!(matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(1)));
+        assert_eq!(adapter.checkpoint().0, h(11));
+        // Tip 18, still the old chain.
+        assert!(
+            adapter
+                .on_sweep_discovery(&discovery(18, Some(hash(18)), vec![]))
+                .is_empty()
+        );
+        // FORK: height 12 re-delivered under a different hash. The dead tip
+        // (18) must die with the chain: against the surviving chain (<= 11)
+        // the re-delivered discovery at 12 is only 2 deep — HELD, never
+        // confirmed against the dead tip's 7.
+        let events = adapter.on_sweep_discovery(&discovery(12, Some(hash(52)), vec![(txid(2), 0)]));
+        assert!(
+            events.is_empty(),
+            "post-fork discovery is held against the surviving chain, got {events:?}"
+        );
+        // It confirms only once the NEW chain makes it deep.
+        let events = adapter.on_sweep_discovery(&discovery(17, Some(hash(57)), vec![]));
+        assert_eq!(
+            events.len(),
+            1,
+            "held post-fork discovery drains on the new chain, got {events:?}"
+        );
+        assert!(matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(2)));
     }
 }
