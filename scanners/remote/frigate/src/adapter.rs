@@ -446,6 +446,21 @@ impl FrigateMonitor {
                     })?
                     .header
                     .block_hash();
+                // The probe cross-checks the two attestation surfaces only
+                // on regtest (public networks prove identity via the
+                // genesis); enforce the wire-vs-bitcoind hash agreement
+                // directly so the attested connect is fail-fast on EVERY
+                // network, not just regtest (dsh N1).
+                if wire_hash_at_1 != bitcoind_hash_at_1 {
+                    return Err(ChainError::Consistency {
+                        detail: format!(
+                            "chain identity cross-check mismatch at height 1: wire attests {wire_hash_at_1}, bitcoind attests {bitcoind_hash_at_1}"
+                        ),
+                    });
+                }
+                // `network` is the CALLER-DECLARED expected network (the
+                // friglet wire has no network self-report); the probe checks
+                // it against the bitcoind-attested genesis (dsh N3).
                 let observed = ObservedChainIdentity {
                     network: expected_network,
                     genesis_hash: bitcoind_genesis,

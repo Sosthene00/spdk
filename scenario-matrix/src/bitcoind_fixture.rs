@@ -130,5 +130,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Value> {
     if len > 0 {
         stream.read_exact(&mut body).ok()?;
     }
-    serde_json::from_slice(&body).ok()
+    let request: Value = serde_json::from_slice(&body)
+        .expect("bitcoind fixture: client sent a valid JSON-RPC body");
+    Some(request)
 }
