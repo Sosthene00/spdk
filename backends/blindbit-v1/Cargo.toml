@@ -19,6 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 hex.workspace = true
+log.workspace = true
 
 [lints]
 workspace = true
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "net", "time"] }
