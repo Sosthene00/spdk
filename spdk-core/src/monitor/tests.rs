@@ -216,7 +216,7 @@ fn startup_sweep_is_mandatory_and_one_shot() {
         matches!(session.startup_sweep(), Err(ChainError::Consistency { .. })),
         "second sweep must be refused (one-shot)"
     );
-    session.events().expect("events allowed after sweep");
+    let _ = session.events().expect("events allowed after sweep");
 }
 
 /// Push-shaped mock live source yielding the queued items in order.
