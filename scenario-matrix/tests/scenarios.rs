@@ -878,16 +878,18 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     );
 }
 
-/// S13 — EXPECTED FAILURE. A reorg that moves a confirmed transaction
-/// between blocks (same txid, new height) is never re-processed by the
-/// current scanner: the `inspected_txids` memo skips already-seen txids, so
-/// the consumer keeps the pre-reorg view. No reorg handling exists anywhere
-/// in the current stack. Clause violated: D5 (reorg reserved schema +
-/// invalidation path); D4 (hash verification of confirmed events).
-/// Integration checklist item.
+/// S13 — reorg reprocessing on the unified monitor (D5). A confirmed
+/// transaction that a reorg moves between blocks (same txid, new height,
+/// new anchor) must be RE-PROCESSED: the inspected-txid memo must not
+/// freeze the pre-reorg view. Wiring proven: parent-hash continuity per
+/// history batch (`chain_correctness::continuity::BlockLink`) and a
+/// purge/invalidation pass over owned-output rows on hash discontinuity —
+/// the consumer re-derives the (txid, vout, block_hash, state) row rather
+/// than trusting the memo. Clauses: D5 (reorg reserved schema +
+/// invalidation path), D4 (hash verification of confirmed events).
 #[tokio::test]
-#[ignore = "violates D5: current scanner has no reorg handling; inspected-txid memo freezes the pre-reorg view"]
 async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Debug));
     let wallet = wallet();
     let secp = Secp256k1::new();
     let (tweak, payment, outpoint, out_script) =
@@ -896,8 +898,7 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
     let script_hash = electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script())
         .to_string();
 
-    let script = ElectrumScript::default().with_chain(10);
-    let mut script = script;
+    let mut script = ElectrumScript::default().with_chain(10);
     script.sp_history = vec![SpHistoryEntry {
         height: 5,
         txid: payment.compute_txid(),
@@ -917,8 +918,10 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
         }],
     );
     // Staged reorg: the spender re-lands in block 8 with a different block
-    // hash; the consumer must re-derive the (txid, vout, block_hash, state)
-    // row (D5) rather than trust the memo.
+    // hash. The SECOND `get_history` (the in-stream re-inspection on the
+    // live leg) serves the rewritten truth, so the reorg lands INSIDE one
+    // stream — exactly where the inspected-txid memo used to freeze the
+    // pre-reorg view.
     script.rewritten_history.insert(
         script_hash,
         vec![HistoryEntry {
@@ -926,24 +929,68 @@ async fn s13_history_reorg_same_txid_new_height_is_reprocessed() {
             height: 8,
         }],
     );
+    // The expected anchors come from the fixture's own header chain, so the
+    // hash assertions stay honest (D4).
+    let headers = script.headers.clone();
+    let hash_at = move |h: u32| headers[&h].block_hash();
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
+    let mut monitor = frigate::FrigateMonitor::connect(
         fixture.addr.clone(),
         wallet.b_scan,
         wallet.sp_receiver,
         None,
-        HashSet::new(),
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
     )
     .await
     .expect("connect");
-    let (mut scan_rx, mut spent_rx) = scanner.scan_blocks_with_spent_outputs(height(1)..=height(10));
+    monitor.startup_sweep().expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
 
-    let _payment_event = next_scan_result(&mut scan_rx).await.expect("payment event");
-    let spent = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut spent_rx))
+    // Pull sweep confirms the payment at height 5 with its backend-attested
+    // hash (D3/D4).
+    let confirmed = next_monitor_event(&mut events)
         .await
-        .expect("liveness");
-    let spent = spent.expect("reorg-aware consumer recomputes");
-    assert!(spent.contains(&outpoint));
-    assert!(fixture.history_queries() >= 2);
+        .expect("sweep emits the payment confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the payment, got {confirmed:?}");
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(confirmed.block_hash, Some(hash_at(5)));
+
+    // First inspection (the sweep's script-history spend pass): the spender
+    // sits at height 6 — the pre-reorg view.
+    let spent_pre = next_monitor_event(&mut events)
+        .await
+        .expect("contract: the sweep derives the spend from script history");
+    let MonitorEvent::Spent(spent_pre) = spent_pre else {
+        panic!("expected Spent for the payment, got {spent_pre:?}");
+    };
+    assert_eq!(spent_pre.spent_outpoint, outpoint);
+    assert_eq!(spent_pre.spent_by, spender.compute_txid());
+    assert_eq!(spent_pre.block_hash, Some(hash_at(6)), "pre-reorg anchor");
+
+    // Live leg: the script-hash notification triggers a re-inspection, which
+    // now sees the spender re-landed at height 8. D5: the owned row is
+    // purged and the spend re-derived with the NEW anchor — the memo must
+    // not freeze the pre-reorg view.
+    let spent_post = tokio::time::timeout(LIVE, next_monitor_event(&mut events))
+        .await
+        .expect("liveness: the reorg must be re-processed, not memoized away")
+        .expect("reorg-aware monitor re-derives the spend");
+    let MonitorEvent::Spent(spent_post) = spent_post else {
+        panic!("expected the re-derived Spent fact, got {spent_post:?}");
+    };
+    assert_eq!(spent_post.spent_outpoint, outpoint);
+    assert_eq!(spent_post.spent_by, spender.compute_txid());
+    assert_eq!(
+        spent_post.block_hash,
+        Some(hash_at(8)),
+        "D5: the (txid, vout, block_hash, state) row is re-derived with the new anchor"
+    );
+    assert!(
+        fixture.history_queries() >= 2,
+        "the reorg was observed through a re-inspection of script history"
+    );
 }
