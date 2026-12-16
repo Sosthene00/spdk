@@ -1,5 +1,8 @@
+pub mod attest;
 mod adapter;
 mod scanner;
+
+pub use attest::BitcoindRpc;
 
 pub use adapter::{
     FrigateAdapter, FrigateCore, FrigateMonitor, SweepDiscovery, frigate_capabilities,

@@ -33,7 +33,7 @@ use std::pin::Pin;
 use backend_frigate::{FrigateClient, FrigateWorker};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
-use bitcoin::{BlockHash, OutPoint, Txid};
+use bitcoin::{BlockHash, Network, OutPoint, Txid};
 use electrum_streaming_client::notification::{Notification, SpNotification};
 use electrum_streaming_client::response::TxTweak;
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
@@ -44,25 +44,28 @@ use log::{info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
     BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitor, ChainMonitorCore,
-    MatchedOutput, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
+    MatchedOutput, MonitorEvent, OutputEvent, SpendEvent, events_for_block, probe_chain_identity,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
 use chain_correctness::checkpoint::ChainCheckpoint;
+use chain_correctness::identity::ObservedChainIdentity;
 use chain_correctness::continuity::{BlockLink, validate_continuity};
 use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::owned::{
     OutputState, OwnedOutputRow, PurgePlan, partition_for_purge, plan_reorg_invalidation,
 };
 
+use crate::attest::BitcoindRpc;
 use crate::scanner::process_outputs;
 
 /// Capabilities declared by the frigate backend (D2): the mempool leg is real
 /// (height-0 discoveries exist and are emitted as candidates only) and the
 /// electrum push stream is adapted down as an accelerator. Consumers branch on
-/// these flags, never on backend identity. `verified_tip_with_hash` stays
-/// undeclared until the D4 checkpoint card adds hash self-attestation on
-/// resume.
+/// these flags, never on backend identity. `verified_tip_with_hash` is NOT in
+/// the base set: the electrum/friglet wire cannot self-attest a block hash
+/// for a height, so [`FrigateMonitor::connect`] only adds it when a bitcoind
+/// cross-check ([`crate::attest::BitcoindRpc`]) is supplied and agrees (D4).
 #[must_use]
 pub const fn frigate_capabilities() -> CapabilitySet {
     CapabilitySet::none().with_mempool_leg().with_push_stream()
@@ -416,21 +419,61 @@ pub struct FrigateMonitor {
 impl FrigateMonitor {
     /// Connect to the frigate electrum backend and bind the adapter to
     /// `checkpoint (height, block_hash)`.
+    ///
+    /// D4 hash attestation: the electrum/friglet wire cannot self-attest a
+    /// block hash for a height, so the sanctioned cross-check is the
+    /// configured bitcoind. When `cross_check` is supplied, connect runs the
+    /// chain-identity probe: the wire's own data path attests the
+    /// hash-at-height-1 (`get_block_header(1)`), the bitcoind attests the
+    /// genesis and the height-1 hash, and any disagreement (or an attesting
+    /// surface that cannot produce its hash) is a loud [`ChainError`] --
+    /// refuse to scan, never scan on a mis-attested chain. Only a passed
+    /// probe declares
+    /// [`spdk_core::monitor::Capability::VerifiedTipWithHash`]; without a
+    /// cross-check the capability stays undeclared. A resume from a committed
+    /// checkpoint is this same connect path (the consumer re-connects and
+    /// re-sweeps from [`ChainMonitor::checkpoint`], D6).
     pub async fn connect(
         host_url: String,
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
         labels: Option<Vec<u32>>,
         checkpoint: (Height, BlockHash),
+        expected_network: Network,
+        cross_check: Option<&BitcoindRpc>,
     ) -> Result<Self, ChainError> {
         let (client, driver) = connect_client(&host_url).await?;
+        let caps = match cross_check {
+            Some(rpc) => {
+                let bitcoind_genesis = rpc.block_hash(0).await?;
+                let bitcoind_hash_at_1 = rpc.block_hash(1).await?;
+                let wire_hash_at_1 = client
+                    .get_block_header(1)
+                    .await
+                    .map_err(|e| ChainError::Consistency {
+                        detail: format!(
+                            "frigate wire cannot attest hash-at-height-1 (attested connect): {e}"
+                        ),
+                    })?
+                    .header
+                    .block_hash();
+                let observed = ObservedChainIdentity {
+                    network: expected_network,
+                    genesis_hash: bitcoind_genesis,
+                    hash_at_height_1: Some(wire_hash_at_1),
+                };
+                probe_chain_identity(expected_network, &observed, Some(bitcoind_hash_at_1))?;
+                frigate_capabilities().with_verified_tip_with_hash()
+            }
+            None => frigate_capabilities(),
+        };
         Ok(Self {
             client,
             driver: AsyncMutex::new(driver),
             b_scan,
             sp_receiver,
             labels,
-            caps: frigate_capabilities(),
+            caps,
             adapter: FrigateAdapter::new(checkpoint),
             swept: false,
         })
