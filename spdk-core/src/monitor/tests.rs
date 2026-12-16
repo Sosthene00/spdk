@@ -355,3 +355,21 @@ fn live_source_still_refused_before_startup_sweep() {
         ),
     }
 }
+
+/// Each `events()` call re-opens its stream with the session's extension
+/// fact: a fresh stream is a fresh provenance scope (and a reconnect is a
+/// fresh stream, D2).
+#[test]
+fn events_reopens_with_the_extension_fact() {
+    let mut session = live_session(vec![Ok(spent_out(1)), Ok(spent_out(2))]);
+    session.startup_sweep().expect("sweep");
+
+    assert!(
+        matches!(collect(&mut session)[0], MonitorEvent::Extension(_)),
+        "the first stream opens with the extension fact"
+    );
+    assert!(
+        matches!(collect(&mut session)[0], MonitorEvent::Extension(_)),
+        "a re-opened stream opens with the extension fact again"
+    );
+}
