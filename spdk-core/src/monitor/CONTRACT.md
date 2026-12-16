@@ -43,6 +43,8 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    `MonitorSession::with_live_source` is the fold point: it opens its live
    stream with the session's declared extension fact and folds a
    `LiveEventSource` under it; a source failure surfaces as `Disconnected`
-   and ends the stream. A frigate-style backend re-tags when its leg
+   and ends the stream. The session owns the stream's opening fact; a source
+   that re-tags emits `Extension` only when its provenance changes, never a
+   duplicate opening fact. A frigate-style backend re-tags when its leg
    switches (pull sweep → `via_push_stream = false`, push leg →
    `via_push_stream = true`).
