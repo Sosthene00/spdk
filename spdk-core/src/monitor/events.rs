@@ -70,6 +70,12 @@ pub enum MonitorEvent {
     /// recovery; on reconnect the consumer re-sweeps from the checkpoint
     /// (push is an optimization, pull is truth).
     Disconnected(ChainError),
+    /// Backend-tagged extension fact (D1 stream-integration point): the
+    /// events that follow on the stream — until the next `Extension` fact —
+    /// were obtained as described (push leg vs pull path, cut-through vs
+    /// full index). One unified surface carries backend-specific payloads;
+    /// no second FRB event surface exists.
+    Extension(BackendExtension),
 }
 
 /// Emit the event sequence for one confirmed block, enforcing the
