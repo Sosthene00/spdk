@@ -1,0 +1,22 @@
+//! Unified chain-monitor trait layer (grill rulings D1/D2, card G1).
+//!
+//! One pull-shaped block-data core ([`ChainMonitorCore`]), one unified event
+//! surface ([`ChainMonitor`] + [`MonitorEvent`]), explicit capabilities
+//! ([`CapabilitySet`]), and a closed facts-only error enum ([`ChainError`]).
+//! The binding event contract lives in `CONTRACT.md` next to this module and
+//! is mirrored as doc comments on [`ChainMonitor`]. Terminality and recovery
+//! are consumer policy (D6); reorg handling is deferred with schema reserved
+//! on every event (D5). Backends conform in later cards (G2/G3).
+
+pub mod capability;
+pub mod core;
+pub mod error;
+pub mod events;
+
+#[cfg(test)]
+mod tests;
+
+pub use capability::{Capability, CapabilitySet};
+pub use core::{BlockDataBundle, ChainMonitor, ChainMonitorCore, MatchedInput, MatchedOutput, MonitorSession};
+pub use error::ChainError;
+pub use events::{events_for_block, BackendExtension, MonitorEvent, OutputEvent, SpendEvent};
