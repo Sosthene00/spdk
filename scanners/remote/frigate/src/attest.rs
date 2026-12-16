@@ -7,9 +7,14 @@
 //! attestation agrees with the wire's own data path — fail-fast on mismatch
 //! via [`spdk_core::monitor::probe_chain_identity`].
 
+use std::time::Duration;
+
 use bitcoin::BlockHash;
 use spdk_core::monitor::ChainError;
 
+// Bound on the bitcoind attestation leg (dsh N2): the electrum wire path
+// this cross-check guards has a 10 s request timeout; the attesting surface
+// must not be able to stall fail-fast either.
 /// Minimal JSON-RPC client over HTTP basic-auth (the standard bitcoind
 /// RPC surface). Only the calls the D4 attestation needs are exposed:
 /// `getblockhash`.
@@ -26,7 +31,11 @@ impl BitcoindRpc {
         Self {
             url: url.into(),
             auth: Some((user.into(), password.into())),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client builder with only timeouts cannot fail"),
         }
     }
 
