@@ -130,7 +130,24 @@ fn read_request(stream: &mut TcpStream) -> Option<Value> {
     if len > 0 {
         stream.read_exact(&mut body).ok()?;
     }
-    let request: Value = serde_json::from_slice(&body)
-        .expect("bitcoind fixture: client sent a valid JSON-RPC body");
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            // Reply with a JSON-RPC parse error instead of panicking (dsh
+            // N5): a panic here kills the per-connection thread and the
+            // client hangs on its timeout — the loud failure must surface
+            // through the client's typed error instead.
+            let reply = json!({"result": Value::Null, "error": {"code": -32700, "message": format!("parse error: {e}")}, "id": Value::Null});
+            let body_text = serde_json::to_string(&reply).expect("serialize reply");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_text.len(),
+                body_text
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            return None;
+        }
+    };
     Some(request)
 }

@@ -66,9 +66,15 @@ impl BitcoindRpc {
             }
         })?;
         if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
-            return Err(ChainError::ConnectionLost {
-                detail: format!("bitcoind RPC getblockhash({height}) error: {err}"),
-            });
+            // A bitcoind that is up and healthy yet denies the height
+            // (e.g. -8 "Block height out of range" on a short or pruned
+            // chain) is a consistency fact, not a connection loss (dsh
+            // N6); transport failures stay ConnectionLost.
+            let detail = format!("bitcoind RPC getblockhash({height}) error: {err}");
+            if err.get("code").and_then(serde_json::Value::as_i64) == Some(-8) {
+                return Err(ChainError::Consistency { detail });
+            }
+            return Err(ChainError::ConnectionLost { detail });
         }
         let hex = value
             .get("result")

@@ -470,8 +470,12 @@ impl FrigateMonitor {
                     });
                 }
                 // `network` is the CALLER-DECLARED expected network (the
-                // friglet wire has no network self-report); the probe checks
-                // it against the bitcoind-attested genesis (dsh N3).
+                // friglet wire has no network self-report). On public
+                // networks the probe proves identity by genesis only —
+                // caller-declared network vs the bitcoind-attested genesis —
+                // so hash@1 agreement here is belt-and-braces, not the
+                // identity proof (dsh N3 + dsh review N2); on regtest the
+                // hash@1 attestation is the mandatory surface.
                 let observed = ObservedChainIdentity {
                     network: expected_network,
                     genesis_hash: bitcoind_genesis,
