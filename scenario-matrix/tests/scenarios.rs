@@ -9,6 +9,7 @@
 //! See README.md for the scenario → clause → observable matrix.
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::time::Duration;
 
 use bitcoin::absolute::Height;
@@ -19,7 +20,10 @@ use chain_correctness::continuity::{validate_chain, BlockLink};
 use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::identity::{probe_identity, ObservedChainIdentity};
 use chain_correctness::zero_match::ZeroMatchTracker;
+use futures::Stream;
 use spdk_core::chain::ChainBackend;
+use spdk_core::monitor::ChainMonitor as _;
+use spdk_core::monitor::MonitorEvent;
 use spdk_core::scanner::Scanner as _;
 use scenario_matrix::{
     chain_headers, BlindbitFixture, BlindbitScript, ElectrumFixture, ElectrumScript,
@@ -514,6 +518,14 @@ async fn next_scan_result(
         .expect("liveness timeout (fixture misbehaved)")
 }
 
+async fn next_monitor_event(
+    rx: &mut Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>,
+) -> Option<MonitorEvent> {
+    tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
+        .await
+        .expect("liveness timeout (fixture misbehaved)")
+}
+
 /// S7 — mandatory startup sweep delivers confirmed scan events with the
 /// block hash of the header path, and the scan stream closes at progress
 /// 1.0. Contract: D2 (one-shot mandatory startup sweep), D1 (single event
@@ -767,14 +779,14 @@ async fn s11_history_rewrite_recomputed_on_resweep() {
     assert_eq!(fixture.history_queries(), 1);
 }
 
-/// S12 — EXPECTED FAILURE. A dropped push (the scripthash.subscribe
-/// notification is swallowed) leaves the consumer stale FOREVER: the
-/// current scanner never re-queries history without a push, violating
-/// "push is an optimization, pull is truth: every reconnect re-sweeps from
-/// checkpoint" and "unconfirmed→confirmed only in history sweep".
-/// Clause violated: D2 (pull-is-truth). Integration checklist item.
+/// S12 — dropped push recovered by pull truth, on the unified monitor. A
+/// dropped push (the scripthash.subscribe notification is swallowed) must
+/// not leave the consumer stale: [`frigate::FrigateMonitor`] re-sweeps from
+/// the checkpoint on every `events()` call/reconnect, and the sweep inspects
+/// the script-history pull surface itself instead of waiting for a push to
+/// trigger the inspection (push is an optimization, pull is truth —
+/// CONTRACT rule 5). Clause proven: D2 (pull-is-truth), unified backend.
 #[tokio::test]
-#[ignore = "violates D2: current scanner never re-sweeps history without a push (pull is not truth)"]
 async fn s12_dropped_push_is_recovered_by_pull_truth() {
     let wallet = wallet();
     let secp = Secp256k1::new();
@@ -784,8 +796,7 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
 
     let script_hash = electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script())
         .to_string();
-    let script = ElectrumScript::default().with_chain(10);
-    let mut script = script;
+    let mut script = ElectrumScript::default().with_chain(10);
     script.sp_history = vec![SpHistoryEntry {
         height: 5,
         txid: payment.compute_txid(),
@@ -799,34 +810,72 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
     script.script_status.insert(script_hash.clone(), "11".repeat(32));
     // The truth already includes the confirmed spend, but the push is dropped.
     script.suppress_script_notification = true;
-    script.script_history.insert(
-        script_hash,
-        vec![HistoryEntry {
-            txid: spender.compute_txid(),
-            height: 6,
-        }],
-    );
+    let spend_history = vec![HistoryEntry {
+        txid: spender.compute_txid(),
+        height: 6,
+    }];
+    script.script_history.insert(script_hash.clone(), spend_history.clone());
+    // No rewrite staged: the truth is unchanged, so the reconnect re-sweep
+    // must re-derive the same spend from the second history query.
+    script.rewritten_history.insert(script_hash, spend_history);
 
     let fixture = ElectrumFixture::start(script).await;
-    let scanner = frigate::Scanner::new(
+    let mut monitor = frigate::FrigateMonitor::connect(
         fixture.addr.clone(),
         wallet.b_scan,
         wallet.sp_receiver,
         None,
-        HashSet::new(),
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
     )
     .await
     .expect("connect");
-    let (_scan_rx, mut spent_rx) = scanner.scan_blocks_with_spent_outputs(height(1)..=height(10));
+    monitor.startup_sweep().expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // The pull sweep confirms the payment from the silent-payments history
+    // (the push leg is not involved in confirmations).
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("sweep emits the payment confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the payment, got {confirmed:?}");
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert!(confirmed.block_hash.is_some(), "hash-attested confirmation (D3/D4)");
 
     // CONTRACT: even with the push dropped, the consumer must learn the
-    // spend (pull-is-truth re-sweep). Current behavior: it never does.
-    let spent = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut spent_rx))
+    // spend — the sweep itself inspects script history (pull-is-truth).
+    let spent = next_monitor_event(&mut events)
         .await
-        .expect("liveness");
-    let spent = spent.expect("contract: pull-is-truth must surface the spend");
-    assert!(spent.contains(&outpoint));
-    assert!(fixture.history_queries() >= 2, "consumer must re-query history");
+        .expect("contract: pull-is-truth must surface the spend");
+    let MonitorEvent::Spent(spent) = spent else {
+        panic!("expected Spent for the payment, got {spent:?}");
+    };
+    assert_eq!(spent.spent_outpoint, outpoint);
+    assert_eq!(spent.spent_by, spender.compute_txid());
+    assert!(spent.block_hash.is_some(), "spend carries the confirming block hash");
+    assert!(
+        fixture.history_queries() >= 1,
+        "the sweep must inspect script history itself (pull, not push)"
+    );
+    drop(events);
+
+    // Reconnect (consumer policy, D6): a fresh events() re-sweeps from the
+    // checkpoint — history is re-queried and the spend is re-derived from
+    // pull alone, with no push ever delivered.
+    let mut events = monitor.events().expect("reconnect events stream");
+    let reswept = next_monitor_event(&mut events)
+        .await
+        .expect("re-sweep re-derives the spend");
+    let MonitorEvent::Spent(reswept) = reswept else {
+        panic!("expected the re-sweep to re-derive the Spent fact, got {reswept:?}");
+    };
+    assert_eq!(reswept.spent_outpoint, outpoint);
+    assert!(
+        fixture.history_queries() >= 2,
+        "consumer must re-query history on reconnect"
+    );
 }
 
 /// S13 — EXPECTED FAILURE. A reorg that moves a confirmed transaction
