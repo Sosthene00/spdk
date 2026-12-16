@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scan_sk = SecretKey::from_slice(&SCAN_SK_BYTES)?;
     let spend_sk = SecretKey::from_slice(&SPEND_SK_BYTES)?;
 
-    let backend = BlindbitBackend::new(BLINDBIT_BACKEND_URL)?;
+    let backend = BlindbitBackend::new_from_url(BLINDBIT_BACKEND_URL)?;
 
     let client = SpClient::new(scan_sk, SpendKey::Secret(spend_sk), NETWORK)?;
     let sp_receiver = client.receiver();
