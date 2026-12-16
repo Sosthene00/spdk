@@ -10,11 +10,11 @@ use std::pin::Pin;
 
 use bitcoin::absolute::Height;
 use bitcoin::{BlockHash, OutPoint, Txid};
-use futures::Stream;
+use futures::{Stream, StreamExt as _};
 
 use crate::monitor::capability::CapabilitySet;
 use crate::monitor::error::ChainError;
-use crate::monitor::events::MonitorEvent;
+use crate::monitor::events::{BackendExtension, MonitorEvent};
 
 /// Evidence of a silent-payment output matched in a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +112,22 @@ pub trait ChainMonitor: Send + Sync {
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError>;
 }
 
+/// Push-shaped live-event source folded into the unified surface by
+/// [`MonitorSession`] — the D1 fold point: a backend's push leg adapted down
+/// to unified [`MonitorEvent`]s. Items are provenance-tagged on the stream
+/// itself ([`MonitorEvent::Extension`]); failures are reported as
+/// [`ChainError`] facts — never swallowed (D6). The source owns its own
+/// shared-contract leg semantics (a frigate-style source re-sweeps from the
+/// checkpoint before its push leg; push is an optimization, pull is truth).
+pub trait LiveEventSource: Send + Sync {
+    /// Stream of live unified events. Ends after a terminal [`ChainError`]
+    /// fact is reported (the consumer re-sweeps; terminality is consumer
+    /// policy, D6).
+    fn live_events(
+        &mut self,
+    ) -> Pin<Box<dyn Stream<Item = Result<MonitorEvent, ChainError>> + Send + '_>>;
+}
+
 /// Reference front-end wiring a [`ChainMonitorCore`] to the unified
 /// [`ChainMonitor`] surface, enforcing the shared contract. Backends conform
 /// via this type in later cards (G2/G3); it exists so the contract is
@@ -120,6 +136,8 @@ pub struct MonitorSession<C: ChainMonitorCore> {
     core: C,
     checkpoint: (Height, BlockHash),
     swept: bool,
+    live: Option<Box<dyn LiveEventSource>>,
+    extension: Option<BackendExtension>,
 }
 
 impl<C: ChainMonitorCore> MonitorSession<C> {
@@ -129,7 +147,24 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
             core,
             checkpoint,
             swept: false,
+            live: None,
+            extension: None,
         }
+    }
+
+    /// Bind a live-event source (the backend's push leg) and declare the
+    /// backend extension fact that tags the events it serves. This is the D1
+    /// fold point: ONE unified surface, backend-tagged extension variants —
+    /// no second FRB event surface.
+    #[must_use]
+    pub fn with_live_source(
+        mut self,
+        source: Box<dyn LiveEventSource>,
+        extension: BackendExtension,
+    ) -> Self {
+        self.live = Some(source);
+        self.extension = Some(extension);
+        self
     }
 }
 
