@@ -34,7 +34,6 @@ use scenario_matrix::{
 };
 use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{Capability, ChainError, ChainMonitor as _, MonitorEvent};
-use spdk_core::scanner::Scanner as _;
 
 /// Minimal stderr logger so scanner behavior is observable under `--nocapture`.
 struct StderrLogger;
@@ -1185,7 +1184,7 @@ async fn s14b_frigate_crosscheck_mismatch_refuses_to_scan() {
     );
     let rpc = BitcoindRpc::new(bitcoind.url(), "user", "pass");
 
-    let err = match frigate::FrigateMonitor::connect(
+    let Err(err) = frigate::FrigateMonitor::connect(
         fixture.addr.clone(),
         wallet.b_scan,
         wallet.sp_receiver,
@@ -1195,9 +1194,8 @@ async fn s14b_frigate_crosscheck_mismatch_refuses_to_scan() {
         Some(&rpc),
     )
     .await
-    {
-        Ok(_) => panic!("a disagreeing cross-check must refuse to scan"),
-        Err(err) => err,
+    else {
+        panic!("a disagreeing cross-check must refuse to scan")
     };
     assert!(
         matches!(err, ChainError::Consistency { .. }),
