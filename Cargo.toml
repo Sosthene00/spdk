@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "chain-correctness",
+  "scenario-matrix",
   "spdk-core",
   "chain/blindbit-v1",
   "spdk-wallet",
