@@ -114,11 +114,14 @@ pub trait ChainMonitor: Send + Sync {
 
 /// Push-shaped live-event source folded into the unified surface by
 /// [`MonitorSession`] — the D1 fold point: a backend's push leg adapted down
-/// to unified [`MonitorEvent`]s. Items are provenance-tagged on the stream
-/// itself ([`MonitorEvent::Extension`]); failures are reported as
-/// [`ChainError`] facts — never swallowed (D6). The source owns its own
-/// shared-contract leg semantics (a frigate-style source re-sweeps from the
-/// checkpoint before its push leg; push is an optimization, pull is truth).
+/// to unified [`MonitorEvent`]s. When folded through
+/// [`MonitorSession::with_live_source`], the session owns the stream's
+/// opening [`MonitorEvent::Extension`] fact; the source only re-tags when
+/// its provenance changes (never a duplicate opening fact). Failures are
+/// reported as [`ChainError`] facts — never swallowed (D6). The source owns
+/// its own shared-contract leg semantics (a frigate-style source re-sweeps
+/// from the checkpoint before its push leg; push is an optimization, pull is
+/// truth).
 pub trait LiveEventSource: Send + Sync {
     /// Stream of live unified events. Ends after a terminal [`ChainError`]
     /// fact is reported (the consumer re-sweeps; terminality is consumer
@@ -136,8 +139,7 @@ pub struct MonitorSession<C: ChainMonitorCore> {
     core: C,
     checkpoint: (Height, BlockHash),
     swept: bool,
-    live: Option<Box<dyn LiveEventSource>>,
-    extension: Option<BackendExtension>,
+    live: Option<(Box<dyn LiveEventSource>, BackendExtension)>,
 }
 
 impl<C: ChainMonitorCore> MonitorSession<C> {
@@ -148,7 +150,6 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
             checkpoint,
             swept: false,
             live: None,
-            extension: None,
         }
     }
 
@@ -162,8 +163,7 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
         source: Box<dyn LiveEventSource>,
         extension: BackendExtension,
     ) -> Self {
-        self.live = Some(source);
-        self.extension = Some(extension);
+        self.live = Some((source, extension));
         self
     }
 }
@@ -195,17 +195,13 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
                 detail: "startup sweep is mandatory before live events".to_owned(),
             });
         }
-        if self.live.is_none() || self.extension.is_none() {
+        let Some((source, extension)) = self.live.as_mut() else {
             // No live leg bound: no live events (the pull-is-truth sweep
             // wiring over the core is a separate concern; D2).
             return Ok(Box::pin(futures::stream::empty()));
-        }
-        let items = self
-            .live
-            .as_mut()
-            .expect("live source checked above")
-            .live_events();
-        let extension = self.extension.clone().expect("extension checked above");
+        };
+        let items = source.live_events();
+        let extension = extension.clone();
         Ok(Box::pin(live_stream(items, extension)))
     }
 }
