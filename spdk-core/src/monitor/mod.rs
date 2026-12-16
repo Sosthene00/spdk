@@ -12,6 +12,7 @@ pub mod capability;
 pub mod core;
 pub mod error;
 pub mod events;
+pub mod integrity;
 
 #[cfg(test)]
 mod tests;
@@ -19,4 +20,5 @@ mod tests;
 pub use capability::{Capability, CapabilitySet};
 pub use core::{BlockDataBundle, ChainMonitor, ChainMonitorCore, MatchedInput, MatchedOutput, MonitorSession};
 pub use error::ChainError;
+pub use integrity::{DepthBuffer, VerifiedCheckpoint, ZeroMatchGate, commit_on_observed, integrity_fact, probe_chain_identity};
 pub use events::{events_for_block, BackendExtension, MonitorEvent, OutputEvent, SpendEvent};
