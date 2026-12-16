@@ -27,7 +27,11 @@ pub struct BitcoindRpc {
 impl BitcoindRpc {
     /// Client for a bitcoind JSON-RPC endpoint (`http://host:port`).
     #[must_use]
-    pub fn new(url: impl Into<String>, user: impl Into<String>, password: impl Into<String>) -> Self {
+    pub fn new(
+        url: impl Into<String>,
+        user: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
         Self {
             url: url.into(),
             auth: Some((user.into(), password.into())),
@@ -60,11 +64,12 @@ impl BitcoindRpc {
             detail: format!("bitcoind RPC getblockhash({height}) failed: {e}"),
         })?;
         let status = resp.status();
-        let value: serde_json::Value = resp.json().await.map_err(|e| {
-            ChainError::ConnectionLost {
-                detail: format!("bitcoind RPC getblockhash({height}) returned non-JSON (HTTP {status}): {e}"),
-            }
-        })?;
+        let value: serde_json::Value =
+            resp.json().await.map_err(|e| ChainError::ConnectionLost {
+                detail: format!(
+                    "bitcoind RPC getblockhash({height}) returned non-JSON (HTTP {status}): {e}"
+                ),
+            })?;
         if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
             // A bitcoind that is up and healthy yet denies the height
             // (e.g. -8 "Block height out of range" on a short or pruned
@@ -82,8 +87,11 @@ impl BitcoindRpc {
             .ok_or_else(|| ChainError::Consistency {
                 detail: format!("bitcoind RPC getblockhash({height}) returned no hash"),
             })?;
-        hex.parse::<BlockHash>().map_err(|e| ChainError::Consistency {
-            detail: format!("bitcoind RPC getblockhash({height}) returned a malformed hash: {e}"),
-        })
+        hex.parse::<BlockHash>()
+            .map_err(|e| ChainError::Consistency {
+                detail: format!(
+                    "bitcoind RPC getblockhash({height}) returned a malformed hash: {e}"
+                ),
+            })
     }
 }

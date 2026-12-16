@@ -70,7 +70,11 @@ impl BitcoindFixture {
 
     /// Restage a height's attested hash (explicit test action only).
     pub fn set_hash(&self, height: u32, hash: BlockHash) {
-        self.script.lock().expect("script lock").hashes.insert(height, hash);
+        self.script
+            .lock()
+            .expect("script lock")
+            .hashes
+            .insert(height, hash);
     }
 }
 
@@ -83,10 +87,16 @@ fn serve(mut stream: TcpStream, script: Arc<Mutex<BitcoindScript>>) {
             .unwrap_or(0) as u32;
         let reply = match request.get("method").and_then(Value::as_str) {
             Some("getblockhash") => match script.lock().expect("script lock").hashes.get(&height) {
-                Some(hash) => json!({"result": hash.to_string(), "error": Value::Null, "id": request.get("id").cloned().unwrap_or(Value::Null)}),
-                None => json!({"result": Value::Null, "error": {"code": -8, "message": format!("Block height out of range: {height}")}, "id": request.get("id").cloned().unwrap_or(Value::Null)}),
+                Some(hash) => {
+                    json!({"result": hash.to_string(), "error": Value::Null, "id": request.get("id").cloned().unwrap_or(Value::Null)})
+                }
+                None => {
+                    json!({"result": Value::Null, "error": {"code": -8, "message": format!("Block height out of range: {height}")}, "id": request.get("id").cloned().unwrap_or(Value::Null)})
+                }
             },
-            other => json!({"result": Value::Null, "error": {"code": -32601, "message": format!("Method not found: {:?}", other)}, "id": request.get("id").cloned().unwrap_or(Value::Null)}),
+            other => {
+                json!({"result": Value::Null, "error": {"code": -32601, "message": format!("Method not found: {:?}", other)}, "id": request.get("id").cloned().unwrap_or(Value::Null)})
+            }
         };
         let body = serde_json::to_string(&reply).expect("serialize reply");
         let response = format!(
