@@ -11,6 +11,7 @@ backend-frigate.workspace = true
 
 electrum_streaming_client.workspace = true
 spdk-core.workspace = true
+chain-correctness = { path = "../../../chain-correctness" }
 silentpayments.workspace = true
 
 bitcoin.workspace = true

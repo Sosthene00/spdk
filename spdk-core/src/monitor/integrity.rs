@@ -197,7 +197,7 @@ impl ZeroMatchGate {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::hashes::Hash;
+    use bitcoin::hashes::Hash as _;
 
     use super::*;
 

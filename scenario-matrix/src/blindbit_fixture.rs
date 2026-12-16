@@ -7,11 +7,11 @@
 //! fixture mutates its script only on explicit test action, never on a timer.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::Hash as _;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::BlockHash;
 use serde_json::{json, Value};
@@ -93,7 +93,7 @@ impl BlindbitFixture {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || handle_connection(stream, shared));
+                std::thread::spawn(move || handle_connection(stream, &shared));
             }
         });
         Self {
@@ -124,7 +124,7 @@ impl BlindbitFixture {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, script: Arc<Mutex<BlindbitScript>>) {
+fn handle_connection(mut stream: TcpStream, script: &Arc<Mutex<BlindbitScript>>) {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -144,8 +144,8 @@ fn handle_connection(mut stream: TcpStream, script: Arc<Mutex<BlindbitScript>>) 
         .split_whitespace()
         .nth(1)
         .unwrap_or("/")
-        .to_string();
-    let (status, body) = route(&path, &script);
+        .to_owned();
+    let (status, body) = route(&path, script);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -160,10 +160,10 @@ fn route(path: &str, script: &Arc<Mutex<BlindbitScript>>) -> (String, String) {
     let path = path.split('?').next().unwrap_or(path);
 
     if path == "/block-height" {
-        return reply(json!({ "block_height": s.tip }));
+        return reply(&json!({ "block_height": s.tip }));
     }
     if path == "/info" {
-        return reply(json!({
+        return reply(&json!({
             "network": "regtest",
             "height": s.tip,
             "tweaks_only": false,
@@ -188,14 +188,14 @@ fn route(path: &str, script: &Arc<Mutex<BlindbitScript>>) -> (String, String) {
     if let Some(height) = path.strip_prefix("/spent-index/") {
         return match parse_height(height) {
             Some(h) => match block_hash(&s, h) {
-                Some(hash) => reply(json!({ "block_hash": hash.to_string(), "data": [] })),
+                Some(hash) => reply(&json!({ "block_hash": hash.to_string(), "data": [] })),
                 None => not_found(),
             },
             None => not_found(),
         };
     }
     if path.starts_with("/utxos/") {
-        return reply(json!([]));
+        return reply(&json!([]));
     }
 
     not_found()
@@ -215,7 +215,7 @@ fn tweak_reply(
         s.tweak_index_hits.push_back(h);
     }
     if s.empty_but_valid {
-        return reply(json!([]));
+        return reply(&json!([]));
     }
     match s.blocks.get(&h) {
         Some(block) => {
@@ -225,7 +225,7 @@ fn tweak_reply(
                 block.full_tweaks.clone()
             };
             let encoded: Vec<String> = tweaks.iter().map(ToString::to_string).collect();
-            reply(json!(encoded))
+            reply(&json!(encoded))
         }
         None => not_found(),
     }
@@ -241,11 +241,11 @@ fn filter_reply(s: &BlindbitScript, height: &str, kind: &str) -> (String, String
         block_hash(s, h)
     };
     match hash {
-        Some(hash) => reply(json!({
+        Some(hash) => reply(&json!({
             "block_hash": hash.to_string(),
             "block_height": h,
             "data": "00",
-            "filter_type": if kind == "spent" { 1 } else { 0 },
+            "filter_type": i32::from(kind == "spent"),
         })),
         None => not_found(),
     }
@@ -259,13 +259,13 @@ fn parse_height(raw: &str) -> Option<u32> {
     raw.parse().ok()
 }
 
-fn reply(value: Value) -> (String, String) {
-    ("200 OK".to_string(), value.to_string())
+fn reply(value: &Value) -> (String, String) {
+    ("200 OK".to_owned(), value.to_string())
 }
 
 fn not_found() -> (String, String) {
     (
-        "404 Not Found".to_string(),
+        "404 Not Found".to_owned(),
         json!({ "error": "unmocked endpoint" }).to_string(),
     )
 }
