@@ -262,7 +262,7 @@ impl Scanner for FrigateScanner {
     }
 }
 
-async fn subscribe_outputs(
+pub(crate) async fn subscribe_outputs(
     client: &mut FrigateClient,
     tracked_scripts: &mut HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
     discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
@@ -320,7 +320,7 @@ async fn confirmed_spent_outpoints(
     Ok(spent)
 }
 
-fn process_outputs(
+pub(crate) fn process_outputs(
     tx: &Transaction,
     b_scan: &SecretKey,
     sp_receiver: &SpReceiver,
