@@ -195,6 +195,48 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
                 detail: "startup sweep is mandatory before live events".to_owned(),
             });
         }
-        Ok(Box::pin(futures::stream::empty()))
+        if self.live.is_none() || self.extension.is_none() {
+            // No live leg bound: no live events (the pull-is-truth sweep
+            // wiring over the core is a separate concern; D2).
+            return Ok(Box::pin(futures::stream::empty()));
+        }
+        let items = self
+            .live
+            .as_mut()
+            .expect("live source checked above")
+            .live_events();
+        let extension = self.extension.clone().expect("extension checked above");
+        Ok(Box::pin(live_stream(items, extension)))
     }
+}
+
+/// Fold a live-event source into the unified surface (the D1 fold point):
+/// the stream opens with the session's backend-tagged
+/// [`MonitorEvent::Extension`] fact, then forwards the source's events
+/// verbatim; a reported [`ChainError`] fact surfaces as
+/// [`MonitorEvent::Disconnected`] and ends the stream (D6 — terminality is
+/// consumer policy, later source items are not delivered after it).
+fn live_stream<'a>(
+    items: Pin<Box<dyn Stream<Item = Result<MonitorEvent, ChainError>> + Send + 'a>>,
+    extension: BackendExtension,
+) -> impl Stream<Item = MonitorEvent> + Send + 'a {
+    futures::stream::unfold(
+        (items, Some(MonitorEvent::Extension(extension)), false),
+        |(mut items, mut opening, mut done)| async move {
+            if let Some(opening) = opening.take() {
+                return Some((opening, (items, None, done)));
+            }
+            if done {
+                return None;
+            }
+            match items.next().await {
+                Some(Ok(event)) => Some((event, (items, None, done))),
+                Some(Err(fact)) => {
+                    done = true;
+                    Some((MonitorEvent::Disconnected(fact), (items, None, done)))
+                }
+                None => None,
+            }
+        },
+    )
 }

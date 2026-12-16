@@ -35,3 +35,14 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    `BlockDataBundle` carries `(block_hash, confirmation_depth)`; nothing is
    confirmed until N deep is a consumer-side rule. Purge/invalidation paths
    for owned-output rows are defined before data accumulates (G2/G3).
+10. **Extension facts ride the unified surface (D1).** `MonitorEvent::Extension`
+   tags the provenance of the events that follow it — until the next
+   `Extension` fact — with a backend-tagged `BackendExtension` variant
+   (push leg vs pull path, cut-through vs full index). One FRB surface
+   carries backend-specific payloads; a second event surface is forbidden.
+   `MonitorSession::with_live_source` is the fold point: it opens its live
+   stream with the session's declared extension fact and folds a
+   `LiveEventSource` under it; a source failure surfaces as `Disconnected`
+   and ends the stream. A frigate-style backend re-tags when its leg
+   switches (pull sweep → `via_push_stream = false`, push leg →
+   `via_push_stream = true`).

@@ -8,3 +8,4 @@
 - Deliverable 6 (mock tests): executable proof of D2 ordering rules and D6 facts-only errors.
 - Deliverable 7 (this file): traceability.
 - Schema reservation: `(block_hash, confirmation_depth)` on every event/bundle = **D5** (reorg deferred, purge path before data accumulates).
+- Fold point (follow-up t_cc55a304): `MonitorEvent::Extension` + `MonitorSession::with_live_source`/`LiveEventSource` = **D1** — the stream-integration point backend-tagged extension variants ride; the session folds a live-event source under its declared extension fact, and FrigateMonitor's legs are tagged on the unified surface (pull sweep `via_push_stream = false`, push leg `true`).
