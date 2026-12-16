@@ -12,6 +12,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 anyhow.workspace = true
 async-trait.workspace = true
 bitcoin.workspace = true
+chain-correctness = { path = "../chain-correctness" }
 futures.workspace = true
 serde.workspace = true
 silentpayments.workspace = true
