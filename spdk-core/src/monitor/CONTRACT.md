@@ -1,0 +1,37 @@
+# Shared Event Contract — spdk-core/src/monitor
+
+Binding rules for every backend implementing `ChainMonitor` / `ChainMonitorCore`.
+Mirrored as doc comments on the traits. Sources: grill rulings D1, D2 (D5/D6
+where noted). Backends conform in cards G2/G3; this layer pins the contract.
+
+1. **Confirmed-before-Spent.** A same-block spend of a previously-unconfirmed
+   output emits `MonitorEvent::Confirmed` immediately before its
+   `MonitorEvent::Spent`. Enforced by `events::events_for_block`.
+2. **Unconfirmed→Confirmed only in a history sweep.** Conversion of a mempool
+   candidate to a confirmation happens exclusively while sweeping history;
+   live events never confirm retroactively.
+3. **One-shot mandatory startup sweep.** `ChainMonitor::startup_sweep` runs
+   exactly once, before any live event flows. Consuming `events` earlier is
+   refused with `ChainError::ContractViolation`; a second sweep is refused
+   with `ChainError::Consistency`. On pull-shaped backends the sweep is
+   synthesized from the full tweak index.
+4. **Failures are facts, never swallowed.** Any sweep/subscribe/pull failure
+   surfaces as `MonitorEvent::Disconnected(ChainError)` or an `Err` item on
+   the stream. The monitor never silently retries.
+5. **Push is an optimization, pull is truth.** Every reconnect re-sweeps from
+   the last `checkpoint()`; a push stream (when declared, `push_stream`
+   capability) only accelerates delivery.
+6. **Mempool (height-0) discoveries are candidates only.** They never move the
+   checkpoint, never confirm, and are only emitted when the backend declares
+   `mempool_leg`. Consumers branch on that capability, never on backend
+   identity (D2).
+7. **Checkpoints commit on hash.** `checkpoint()` is `(height, block_hash)`;
+   the hash must have been seen in the active backend's own data path — never
+   a bare height from an external URL (D3/D4).
+8. **Facts only; terminality is consumer policy (D6).** `ChainError` and
+   `Disconnected` report facts. Deciding that a failure is terminal, and any
+   recovery/retry policy, belongs to the consumer (Dana).
+9. **Reorg: deferred handling, reserved schema (D5).** Every event and every
+   `BlockDataBundle` carries `(block_hash, confirmation_depth)`; nothing is
+   confirmed until N deep is a consumer-side rule. Purge/invalidation paths
+   for owned-output rows are defined before data accumulates (G2/G3).
