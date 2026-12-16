@@ -144,6 +144,12 @@ impl FrigateAdapter {
     /// [`ChainIntegrityError::ReorgAcrossCheckpoint`] (the checkpoint itself
     /// is on the dead fork; recovery is consumer policy, never a silent
     /// rescan from 0 — D4).
+    ///
+    /// Scope limit: a height GAP between batches is not detectable from
+    /// headers alone — the parent check runs only when `height - 1` was
+    /// itself observed (a header at `h` honestly references a block the
+    /// backend never surfaced); validation is exactly as strong as the
+    /// backend's own data path allows.
     pub fn observe_block(&mut self, link: BlockLink) -> Result<(), ChainIntegrityError> {
         if let Some(&seen) = self.observed_blocks.get(&link.height) {
             if seen != link.hash {
@@ -747,6 +753,14 @@ async fn confirmed_spends(
                 return Err(FrigateAdapter::disconnected(ChainError::Consistency {
                     detail: format!("reorg invalidation from height {fork} failed: {e}"),
                 }));
+            }
+            // D5 (dsh finding 2): the inspected-txid memo is purged
+            // symmetrically with the owned rows — entries recorded at
+            // heights >= fork were anchored on the dead fork, so a txid
+            // re-landing at its OLD height (same height, new block)
+            // re-inspects instead of memo-skipping.
+            for memo in state.inspected_txids.values_mut() {
+                memo.retain(|_, recorded| *recorded < fork);
             }
         }
 
