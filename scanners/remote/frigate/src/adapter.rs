@@ -484,7 +484,10 @@ impl ChainMonitor for FrigateMonitor {
             labels: self.labels.clone(),
             tracked_scripts: HashMap::new(),
             inspected_txids: HashMap::new(),
-            pending: VecDeque::new(),
+            // D1 provenance: the stream opens on the pull sweep, so the
+            // first item is the extension fact with `via_push_stream = false`
+            // (pull is truth); the leg switch to the push stream re-tags.
+            pending: VecDeque::from([leg_opening_fact(false)]),
             phase: Phase::Sweep,
         };
         Ok(Box::pin(unfold(state, |mut state| async move {
@@ -540,7 +543,13 @@ async fn next_event(
         match state.phase {
             Phase::Done => return None,
             Phase::Sweep => match run_sweep(state, driver).await {
-                Ok(()) => state.phase = Phase::Live,
+                Ok(()) => {
+                    // Tag the leg switch on the unified surface (D1):
+                    // everything from here on is served by the adapted push
+                    // leg — `via_push_stream = true`.
+                    state.pending.push_back(leg_opening_fact(true));
+                    state.phase = Phase::Live;
+                }
                 Err(fact) => {
                     state.pending.push_back(fact);
                     state.phase = Phase::Done;
