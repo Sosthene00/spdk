@@ -1,0 +1,23 @@
+[package]
+name = "sp-v1"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SP v1: Silent Payments on P-521 P2MR outputs (reference implementation of sp-v1/spec/spec.md)"
+
+[lib]
+name = "sp_v1"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# P-521 field/group arithmetic only; all protocol logic is in this crate.
+p521 = { version = "0.13", default-features = false, features = ["arithmetic", "std"] }
+sha2 = "0.10"
+hex = "0.4"
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
+
+[features]
+default = ["python"]
+# The python feature builds the cdylib `sp_v1` module for the card-04 vector
+# runner; the rlib core stays python-free when the feature is off.
+python = ["dep:pyo3"]

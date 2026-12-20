@@ -6,6 +6,7 @@ members = [
   "silentpayments",
   "scanners/local",
   "bip392",
+  "sp-v1",
 ]
 resolver = "3"
 
