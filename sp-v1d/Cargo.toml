@@ -1,0 +1,22 @@
+[package]
+name = "sp-v1d"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SP v1d: Silent Payments on Decaf448 P2ST outputs (reference implementation of sp-v1-decaf/spec/spec.md)"
+
+[lib]
+name = "sp_v1d"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# Decaf448 group + scalar arithmetic; the RFC 9496 §5.3.4 MAP lives in field448.rs.
+ed448-goldilocks = "0.9"
+sha2 = "0.10"
+sha3 = "0.10"
+hex = "0.4"
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
+
+[features]
+default = ["python"]
+python = ["dep:pyo3"]

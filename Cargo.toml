@@ -7,6 +7,7 @@ members = [
   "scanners/local",
   "bip392",
   "sp-v1",
+  "sp-v1d",
 ]
 resolver = "3"
 
