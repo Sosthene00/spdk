@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use bitcoin::block::{Header, Version};
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
-use bitcoin::{Network, Txid, TxMerkleNode};
-use serde_json::{json, Value};
+use bitcoin::{Network, TxMerkleNode, Txid};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -68,6 +68,9 @@ pub struct ElectrumScript {
     pub suppress_script_notification: bool,
     /// Number of `get_history` calls observed (used by expected-failure pins).
     pub history_queries: usize,
+    /// `start` heights of the silent-payments subscribe requests observed so
+    /// far, in request order — the re-sweep-from-checkpoint pin (S17).
+    pub sp_starts: Vec<u32>,
     /// Server-initiated notifications delivered after the next response.
     pub pending_pushes: VecDeque<Value>,
 }
@@ -143,6 +146,43 @@ impl ElectrumFixture {
         self.script.lock().expect("script lock").history_queries
     }
 
+    /// The `start` heights of every silent-payments subscribe request served
+    /// so far, in request order — pins where each sweep began (S17: the
+    /// reconnect re-sweep must start from the header-committed checkpoint,
+    /// not from the birth height).
+    #[must_use]
+    pub fn sp_starts(&self) -> Vec<u32> {
+        self.script.lock().expect("script lock").sp_starts.clone()
+    }
+
+    /// Stage `blockchain.headers.subscribe` notifications (the WI-3 header
+    /// leg): delivered in order after the next response, like every staged
+    /// push. Each push carries the header at `height` of the scripted chain.
+    pub fn stage_header_pushes(&self, pushes: &[(u32, Header)]) {
+        let mut script = self.script.lock().expect("script lock");
+        for (height, header) in pushes {
+            script.pending_pushes.push_back(notification(
+                "blockchain.headers.subscribe",
+                json!([{
+                    "hex": bitcoin::consensus::encode::serialize_hex(header),
+                    "height": height,
+                }]),
+            ));
+        }
+    }
+
+    /// Override scripted headers between streams (staged reorg): every
+    /// subsequent `blockchain.block.header` / `blockchain.headers.subscribe`
+    /// answer uses the given `(height, header)` pairs; other heights keep the
+    /// scripted chain. This is how a same-height different-hash reorg is
+    /// staged without timing (S18).
+    pub fn rewrite_headers(&self, headers: &[(u32, Header)]) {
+        let mut script = self.script.lock().expect("script lock");
+        for (height, header) in headers {
+            script.headers.insert(*height, *header);
+        }
+    }
+
     /// Stage additional silent-payments history entries between streams
     /// (chain-growth scenarios): visible to every subsequent sweep.
     pub fn append_sp_history(&self, entries: Vec<SpHistoryEntry>) {
@@ -162,7 +202,10 @@ async fn serve(stream: TcpStream, script: Arc<Mutex<ElectrumScript>>) {
             continue;
         };
         let id = req.get("id").and_then(Value::as_i64).unwrap_or(0);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let Some(out) = dispatch(id, method, &req, &mut script.lock().expect("script lock")) else {
             return;
         };
@@ -181,101 +224,118 @@ async fn serve(stream: TcpStream, script: Arc<Mutex<ElectrumScript>>) {
 fn dispatch(id: i64, method: &str, req: &Value, s: &mut ElectrumScript) -> Option<Vec<Value>> {
     let mut out = Vec::new();
     match method {
-                "server.version" => {
-                    out.push(ok(id, json!(["scenario-fixture", "1.4"])));
-                }
-                "blockchain.headers.subscribe" => {
-                    let (height, header) = s.headers.iter().max_by_key(|(height, _)| *height).map_or_else(
-                        || (0, genesis_block(Network::Regtest).header),
-                        |(height, header)| (*height, *header),
-                    );
+        "server.version" => {
+            out.push(ok(id, json!(["scenario-fixture", "1.4"])));
+        }
+        "blockchain.headers.subscribe" => {
+            let (height, header) = s
+                .headers
+                .iter()
+                .max_by_key(|(height, _)| *height)
+                .map_or_else(
+                    || (0, genesis_block(Network::Regtest).header),
+                    |(height, header)| (*height, *header),
+                );
+            out.push(ok(
+                id,
+                json!({
+                    "hex": bitcoin::consensus::encode::serialize_hex(&header),
+                    "height": height,
+                }),
+            ));
+        }
+        "blockchain.silentpayments.subscribe" => {
+            if s.fail_subscribe {
+                out.push(err(id, json!({"code": -1, "message": "subscribe refused"})));
+            } else {
+                let start_height = param_u32(&req["params"], 2);
+                s.sp_starts.push(start_height);
+                let subscription =
+                    json!({"address": "fixture", "labels": [0], "start_height": start_height});
+                out.push(ok(id, subscription.clone()));
+                let history: Vec<Value> = s
+                    .sp_history
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "height": e.height,
+                            "tx_hash": e.txid.to_string(),
+                            "tweak_key": e.tweak_key.to_string(),
+                        })
+                    })
+                    .collect();
+                out.push(notification(
+                    "blockchain.silentpayments.subscribe",
+                    json!({
+                        "subscription": subscription,
+                        "progress": s.progress,
+                        "history": history,
+                    }),
+                ));
+            }
+        }
+        "blockchain.block.header" => {
+            let height = param_u32(&req["params"], 0);
+            if s.drop_header_at == Some(height) {
+                // Staged connection loss: vanish without answering.
+                return None;
+            }
+            match s.headers.get(&height) {
+                Some(header) => {
                     out.push(ok(
                         id,
-                        json!({
-                            "hex": bitcoin::consensus::encode::serialize_hex(&header),
-                            "height": height,
-                        }),
+                        Value::String(bitcoin::consensus::encode::serialize_hex(header)),
                     ));
                 }
-                "blockchain.silentpayments.subscribe" => {
-                    if s.fail_subscribe {
-                        out.push(err(id, json!({"code": -1, "message": "subscribe refused"})));
-                    } else {
-                        let start_height = param_u32(&req["params"], 2);
-                        let subscription = json!({"address": "fixture", "labels": [0], "start_height": start_height});
-                        out.push(ok(id, subscription.clone()));
-                        let history: Vec<Value> = s
-                            .sp_history
-                            .iter()
-                            .map(|e| {
-                                json!({
-                                    "height": e.height,
-                                    "tx_hash": e.txid.to_string(),
-                                    "tweak_key": e.tweak_key.to_string(),
-                                })
-                            })
-                            .collect();
-                        out.push(notification(
-                            "blockchain.silentpayments.subscribe",
-                            json!({
-                                "subscription": subscription,
-                                "progress": s.progress,
-                                "history": history,
-                            }),
-                        ));
-                    }
-                }
-                "blockchain.block.header" => {
-                    let height = param_u32(&req["params"], 0);
-                    if s.drop_header_at == Some(height) {
-                        // Staged connection loss: vanish without answering.
-                        return None;
-                    }
-                    match s.headers.get(&height) {
-                        Some(header) => {
-                            out.push(ok(
-                                id,
-                                Value::String(bitcoin::consensus::encode::serialize_hex(header)),
-                            ));
-                        }
-                        None => {
-                            out.push(err(id, json!({"code": -2, "message": "unknown height"})));
-                        }
-                    }
-                }
-                "blockchain.transaction.get" => {
-                    let txid = req["params"]
-                        .get(0)
-                        .and_then(Value::as_str)
-                        .and_then(|raw| raw.parse::<Txid>().ok());
-                    match txid.and_then(|t| s.txs.get(&t)) {
-                        Some(raw) => out.push(ok(id, Value::String(hex::encode(raw)))),
-                        None => out.push(err(id, json!({"code": -3, "message": "no such tx"}))),
-                    }
-                }
-                "blockchain.scripthash.subscribe" => out.extend(script_hash_subscribe(id, req, s)),
-                "blockchain.scripthash.get_history" => out.extend(script_hash_history(id, req, s)),
-                _ => {
-                    out.push(err(
-                        id,
-                        json!({"code": -32601, "message": "method not found"}),
-                    ));
+                None => {
+                    out.push(err(id, json!({"code": -2, "message": "unknown height"})));
                 }
             }
+        }
+        "blockchain.transaction.get" => {
+            let txid = req["params"]
+                .get(0)
+                .and_then(Value::as_str)
+                .and_then(|raw| raw.parse::<Txid>().ok());
+            match txid.and_then(|t| s.txs.get(&t)) {
+                Some(raw) => out.push(ok(id, Value::String(hex::encode(raw)))),
+                None => out.push(err(id, json!({"code": -3, "message": "no such tx"}))),
+            }
+        }
+        "blockchain.scripthash.subscribe" => out.extend(script_hash_subscribe(id, req, s)),
+        "blockchain.scripthash.get_history" => out.extend(script_hash_history(id, req, s)),
+        _ => {
+            out.push(err(
+                id,
+                json!({"code": -32601, "message": "method not found"}),
+            ));
+        }
+    }
     out.extend(s.pending_pushes.drain(..));
     Some(out)
 }
 
 fn script_param(req: &Value) -> String {
-    req["params"].get(0).and_then(Value::as_str).unwrap_or_default().to_owned()
+    req["params"]
+        .get(0)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn script_hash_subscribe(id: i64, req: &Value, s: &ElectrumScript) -> Vec<Value> {
     let sh = script_param(req);
-    let status = s.script_status.get(&sh).cloned().unwrap_or_else(|| "0".repeat(64));
+    let status = s
+        .script_status
+        .get(&sh)
+        .cloned()
+        .unwrap_or_else(|| "0".repeat(64));
     let mut out = vec![ok(id, json!(status))];
     if !s.suppress_script_notification {
-        out.push(notification("blockchain.scripthash.subscribe", json!([sh, status])));
+        out.push(notification(
+            "blockchain.scripthash.subscribe",
+            json!([sh, status]),
+        ));
     }
     out
 }
@@ -313,11 +373,19 @@ fn param_u32(params: &Value, index: usize) -> u32 {
 }
 
 fn ok(id: i64, result: Value) -> Value {
-    rpc([("jsonrpc", json!("2.0")), ("id", json!(id)), ("result", result)])
+    rpc([
+        ("jsonrpc", json!("2.0")),
+        ("id", json!(id)),
+        ("result", result),
+    ])
 }
 
 fn err(id: i64, error: Value) -> Value {
-    rpc([("jsonrpc", json!("2.0")), ("id", json!(id)), ("error", error)])
+    rpc([
+        ("jsonrpc", json!("2.0")),
+        ("id", json!(id)),
+        ("error", error),
+    ])
 }
 
 fn notification(method: &str, params: Value) -> Value {
@@ -329,5 +397,10 @@ fn notification(method: &str, params: Value) -> Value {
 }
 
 fn rpc<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
 }

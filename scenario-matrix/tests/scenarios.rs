@@ -15,8 +15,10 @@ use std::time::Duration;
 use bitcoin::Network;
 use bitcoin::absolute::Height;
 use bitcoin::blockdata::constants::genesis_block;
+use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash as _;
 use bitcoin::secp256k1::{Secp256k1, SecretKey};
+use bitcoin::TxMerkleNode;
 use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness};
 use chain_correctness::checkpoint::{
     ChainCheckpoint, ObservedBlock, commit_checkpoint, verify_resume,
@@ -574,15 +576,46 @@ async fn next_monitor_event(
 ) -> Option<MonitorEvent> {
     // D1 provenance (replay reconciliation): the unified surface opens with —
     // and re-tags on pull→push leg switches with — backend `Extension` facts.
-    // Scenario assertions target the behavioral events, so provenance facts
-    // are skipped here rather than assumed away.
+    // D-E (WI-3): `Tip` and `CaughtUp` are stream FACTS, not output behavior.
+    // Scenario assertions target the behavioral events, so stream facts are
+    // skipped here rather than assumed away.
     loop {
         let event = tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
             .await
             .expect("liveness timeout (fixture misbehaved)")?;
-        if !matches!(event, MonitorEvent::Extension(_)) {
+        if !matches!(
+            event,
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+        ) {
             return Some(event);
         }
+    }
+}
+
+/// Read one raw stream item (no fact skipping) with the liveness bound — for
+/// scenarios that assert the D-E `Tip`/`CaughtUp` facts themselves.
+async fn next_stream_event(
+    rx: &mut Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>,
+) -> MonitorEvent {
+    tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
+        .await
+        .expect("liveness timeout (fixture misbehaved)")
+        .expect("stream ended unexpectedly")
+}
+
+/// A regtest header extending `prev` (deterministic per `(height, salt)`) —
+/// builds fork chains `chain_headers` cannot express (S18).
+fn extend_header(prev: BlockHash, height: u32, salt: u32) -> Header {
+    let genesis = genesis_block(Network::Regtest).header;
+    let mut merkle_bytes = [0u8; 32];
+    merkle_bytes[..4].copy_from_slice(&(height * 1_000 + salt).to_be_bytes());
+    Header {
+        version: Version::from_consensus(1),
+        prev_blockhash: prev,
+        merkle_root: TxMerkleNode::from_byte_array(merkle_bytes),
+        time: genesis.time + height,
+        bits: genesis.bits,
+        nonce: 0,
     }
 }
 
@@ -1235,16 +1268,24 @@ async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
     ));
 }
 
-/// S15 — D5 depth buffer is ENFORCED on the unified confirm path: a
-/// hash-attested discovery within the default depth (6) of the observed tip
-/// is HELD — no Confirmed event, no checkpoint commit — until the observed
-/// chain advances past the depth boundary, where the reconnect re-sweep
-/// (pull is truth) confirms it under its OWN block hash with the truthful
-/// depth. Contract: D5 (depth-buffer confirm rule), D2 (re-sweep
-/// re-derivation), D3/D4 (hash-attested anchors).
-// One coherent scenario in four phases (hold, grow, confirm, still-held);
-// splitting it would obscure the depth-buffer narrative.
-#[expect(clippy::too_many_lines, reason = "one coherent depth-buffer narrative; splitting would obscure it")]
+/// S15 — depth-buffer confirmation driven by the header leg (N3, N7; plan
+/// WI-3). The payment sits at height 5 with the connect-time tip at 6: 2
+/// confs, inside the DEFAULT depth-6 buffer — HELD: no Confirmed event, no
+/// checkpoint commit. The chain then grows by FIVE PUSHED HEADER
+/// notifications (no reconnect-time history re-injection — the fake
+/// height-12 history entry of the pre-WI-3 scenario is gone, and a real
+/// chain never re-reports the same txid at a new height): each header
+/// observation advances the D5 depth tip and drains what becomes deep, so
+/// the payment confirms ON THE LIVE STREAM once the pushed headers make it
+/// deep — under its OWN block hash with the truthful count. The header leg
+/// also commits the checkpoint onto the deepest OBSERVED height the tip
+/// makes deep (N7, D3: a header notification is a data-path observation).
+/// Contract: D5 (depth-buffer confirm rule), D-E (Tip/CaughtUp facts), N7
+/// (checkpoint progress on headers), D3/D4 (hash-attested anchors).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent scenario: hold, grow by pushed headers, confirm on the live stream, checkpoint on deep observed headers; splitting would obscure the header-leg narrative"
+)]
 #[tokio::test]
 async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     let wallet = wallet();
@@ -1252,7 +1293,7 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     let (tweak, payment, outpoint, _out_script) =
         fabricate_payment(&wallet.b_scan, &wallet.b_spend);
 
-    let mut script = ElectrumScript::default().with_chain(12);
+    let mut script = ElectrumScript::default().with_chain(6);
     script.sp_history = vec![SpHistoryEntry {
         height: 5,
         txid: payment.compute_txid(),
@@ -1283,16 +1324,20 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
         .expect("one-shot startup sweep gate");
     let mut events = monitor.events().expect("events stream after startup sweep");
 
-    // The payment sits in block 5 with the observed tip at 5 — 1 conf,
-    // inside the depth buffer: HELD. Nothing confirms, nothing checkpoints.
-    // D1 provenance: the stream opens with backend `Extension` facts — skip
-    // them; the hold window must deliver no BEHAVIORAL event.
+    // Hold window: the payment is 2 confs shallow at the connect tip (6).
+    // The stream's open facts — pull-leg Extension, connect-tip `Tip`,
+    // `CaughtUp` at progress 1.0, push-leg Extension — are stream facts, not
+    // output behavior; within this window no BEHAVIORAL event may flow and
+    // nothing checkpoints.
     let nothing = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
             let event = futures::StreamExt::next(&mut events)
                 .await
                 .expect("stream ended while holding");
-            if !matches!(event, MonitorEvent::Extension(_)) {
+            if !matches!(
+                event,
+                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+            ) {
                 break event;
             }
         }
@@ -1300,7 +1345,7 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     .await;
     assert!(
         nothing.is_err(),
-        "D5: a 1-conf discovery must be held, got {nothing:?}"
+        "D5: a 2-conf discovery must be held, got {nothing:?}"
     );
     drop(events);
     assert_eq!(
@@ -1309,63 +1354,82 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
         "the checkpoint never commits onto a shallow height"
     );
 
-    // The chain grows: the payment's history now also reaches height 12.
-    fixture.append_sp_history(vec![SpHistoryEntry {
-        height: 12,
-        txid: payment.compute_txid(),
-        tweak_key: tweak.public_key(&secp),
-    }]);
+    // The chain grows by pushed headers (7..=11), staged before the
+    // reconnect so the fixture delivers them on the live leg. NO history is
+    // re-injected: the confirmation must come from the header leg alone
+    // (N3 fixed — header notifications are no longer dropped).
+    let headers = chain_headers(11);
+    let pushed: Vec<(u32, Header)> = (7..=11).map(|h| (h, headers[h as usize - 1])).collect();
+    fixture.stage_header_pushes(&pushed);
 
-    // Reconnect (consumer policy, D6): the re-sweep observes tip 12, block 5
-    // is 8 deep (12 - 5 + 1), and the held discovery confirms under its own
-    // hash with the TRUTHFUL count — the 6 boundary is the hold/confirm
-    // threshold, not the reported depth (the ==6 boundary case is covered by
-    // the adapter unit tests).
     let mut events = monitor.events().expect("reconnect events stream");
-    let confirmed = next_monitor_event(&mut events)
-        .await
-        .expect("deep-enough discovery must confirm on the re-sweep");
-    let MonitorEvent::Confirmed(confirmed) = confirmed else {
-        panic!("expected Confirmed for the now-deep payment, got {confirmed:?}");
+    // Skip the stream's opening facts: pull-leg Extension, connect-tip Tip,
+    // CaughtUp, then the pull→push leg-switch Extension ends the sweep.
+    let mut caught_up = false;
+    loop {
+        let event = next_stream_event(&mut events).await;
+        match event {
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } if !caught_up => {}
+            MonitorEvent::CaughtUp => caught_up = true,
+            MonitorEvent::Extension(_) => break,
+            other => panic!(
+                "the held discovery must not confirm before pushed headers, got {other:?}"
+            ),
+        }
+    }
+    assert!(caught_up, "CaughtUp must precede the live leg");
+
+    // Live header leg: tips 7, 8, 9 flow as Tip facts; on header 10 the
+    // payment at height 5 becomes 6-deep and drains under its OWN hash —
+    // on the SAME stream, with no reconnect in between.
+    let mut tips = Vec::new();
+    let confirmed = loop {
+        let event = next_stream_event(&mut events).await;
+        match event {
+            MonitorEvent::Tip { height, .. } => tips.push(height.to_consensus_u32()),
+            MonitorEvent::Confirmed(confirmed) => break confirmed,
+            other => panic!("expected held tips then the drained Confirmed, got {other:?}"),
+        }
     };
+    assert_eq!(
+        tips,
+        vec![7, 8, 9],
+        "each pushed header reports its Tip fact before the drain"
+    );
     assert_eq!(confirmed.txid, outpoint.txid);
     assert_eq!(confirmed.vout, outpoint.vout);
     assert_eq!(
-        confirmed.confirmation_depth, 8,
-        "truthful D5 depth: block 5 at tip 12 is 8 deep"
+        confirmed.confirmation_depth, 6,
+        "truthful D5 depth: block 5 at tip 10 is 6 deep"
     );
-    let headers = chain_headers(12);
     assert_eq!(
         confirmed.block_hash,
         Some(headers[4].block_hash()),
-        "confirms under its own block hash, never the tip block"
+        "confirms under its own block hash, never a tip block"
     );
 
-    // The height-12 copy is itself shallow at tip 12: still held.
-    let nothing = tokio::time::timeout(Duration::from_millis(500), async {
-        loop {
-            let event = futures::StreamExt::next(&mut events)
-                .await
-                .expect("stream ended while holding");
-            if !matches!(event, MonitorEvent::Extension(_)) {
-                break event;
+    // The remaining pushed headers flow; the deepest OBSERVED height the
+    // final tip (11) makes deep is height 6 — the header leg commits it
+    // (N7: a quiet stretch still advances the checkpoint, D3).
+    let mut last_tip = None;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), futures::StreamExt::next(&mut events))
+            .await
+        {
+            Ok(Some(MonitorEvent::Tip { height, .. })) => {
+                last_tip = Some(height.to_consensus_u32());
             }
+            Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+            Ok(Some(other)) => panic!("unexpected event after the drain: {other:?}"),
+            Ok(None) | Err(_) => break, // stream quiet: every push processed
         }
-    })
-    .await;
-    assert!(
-        nothing.is_err(),
-        "the tip-block discovery stays held, got {nothing:?}"
-    );
-    assert!(
-        fixture.history_queries() >= 2,
-        "the re-sweep re-queried history (pull is truth)"
-    );
+    }
+    assert_eq!(last_tip, Some(11), "every staged header push was observed");
     drop(events);
     assert_eq!(
-        monitor.checkpoint().0,
-        height(5),
-        "checkpoint = deepest deep block, never the shallow tip"
+        monitor.checkpoint(),
+        (height(6), headers[5].block_hash()),
+        "N7: the header leg commits the deep OBSERVED height 6 under its own hash"
     );
 }
 
@@ -1440,13 +1504,17 @@ async fn s16_shallow_output_spend_never_precedes_confirmed() {
     let mut events = monitor.events().expect("events stream after startup sweep");
 
     // Hold window: the payment is 1-conf shallow and its spend is held with
-    // it. No behavioral event may flow (only the leg-opening Extension fact).
+    // it. No behavioral event may flow — stream facts (leg-opening
+    // Extension, D-E Tip/CaughtUp) are not output behavior.
     let nothing = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
             let event = futures::StreamExt::next(&mut events)
                 .await
                 .expect("stream ended while holding");
-            if !matches!(event, MonitorEvent::Extension(_)) {
+            if !matches!(
+                event,
+                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+            ) {
                 break event;
             }
         }
@@ -1472,7 +1540,8 @@ async fn s16_shallow_output_spend_never_precedes_confirmed() {
     }]);
     let mut events = monitor.events().expect("reconnect events stream");
     // Skip the pull-leg opening fact, then collect behaviorals until the
-    // pull→push leg-switch fact ends the sweep.
+    // pull→push leg-switch fact ends the sweep. D-E Tip/CaughtUp facts are
+    // stream facts, not output behavior.
     let opening = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
         .await
         .expect("liveness timeout (fixture misbehaved)")
@@ -1487,8 +1556,16 @@ async fn s16_shallow_output_spend_never_precedes_confirmed() {
             .await
             .expect("liveness timeout (fixture misbehaved)")
             .expect("stream ended before the leg switch");
-        if matches!(event, MonitorEvent::Extension(_)) {
-            break;
+        if matches!(
+            event,
+            MonitorEvent::Extension(_)
+                | MonitorEvent::Tip { .. }
+                | MonitorEvent::CaughtUp
+        ) {
+            if matches!(event, MonitorEvent::Extension(_)) {
+                break;
+            }
+            continue;
         }
         behavioral.push(event);
     }
@@ -1534,5 +1611,313 @@ async fn s16_shallow_output_spend_never_precedes_confirmed() {
         last.block_hash,
         Some(chain_headers(12)[5].block_hash()),
         "the spend anchors under its own block hash"
+    );
+}
+
+/// S17 — the quiet wallet's checkpoint advances on the header leg (N7; plan
+/// WI-3). NO silent-payment history at all: the sweep finds nothing, yet the
+/// connect-time tip observation and the pushed headers are data-path
+/// observations (D3), so once the observed tip makes an OBSERVED height
+/// deep, the checkpoint commits onto that height and hash (D-K: empty
+/// heights commit — that is the quiet-wallet case). The reconnect re-sweep
+/// then subscribes from that checkpoint — near the tip, never from the
+/// birth height. The D-E `Tip` and `CaughtUp` facts are asserted explicitly.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent scenario: connect facts, header-driven checkpoint commit, reconnect resweep pinned near the tip; splitting would obscure the quiet-wallet narrative"
+)]
+#[tokio::test]
+async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_near_tip() {
+    let wallet = wallet();
+    // A quiet wallet: no sp_history entries at all.
+    let script = ElectrumScript::default().with_chain(12);
+    let script = ElectrumScript {
+        progress: 1.0,
+        ..script
+    };
+    let fixture = ElectrumFixture::start(script).await;
+
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect");
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+
+    // Stage the header growth 13..=17 up front: the fixture delivers staged
+    // pushes after the next response (the sweep's silent-payments subscribe).
+    let headers = chain_headers(17);
+    let pushed: Vec<(u32, Header)> =
+        (13..=17).map(|h| (h, headers[h as usize - 1])).collect();
+    fixture.stage_header_pushes(&pushed);
+
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // Stream open: pull-leg Extension fact, then the D-E connect-tip `Tip`
+    // fact, then `CaughtUp` at progress 1.0 (the sweep found nothing).
+    let opening = next_stream_event(&mut events).await;
+    assert!(
+        matches!(opening, MonitorEvent::Extension(_)),
+        "the stream opens with the pull-leg fact, got {opening:?}"
+    );
+    let MonitorEvent::Tip {
+        height: tip_height,
+        block_hash: tip_hash,
+    } = next_stream_event(&mut events).await
+    else {
+        panic!("expected the D-E connect-tip Tip fact");
+    };
+    assert_eq!(tip_height.to_consensus_u32(), 12, "connect-time tip");
+    assert_eq!(
+        tip_hash,
+        headers[11].block_hash(),
+        "the tip hash is the backend-observed header"
+    );
+    let caught = next_stream_event(&mut events).await;
+    assert!(
+        matches!(caught, MonitorEvent::CaughtUp),
+        "the sweep ends with CaughtUp at progress 1.0, got {caught:?}"
+    );
+    let leg_switch = next_stream_event(&mut events).await;
+    assert!(
+        matches!(leg_switch, MonitorEvent::Extension(_)),
+        "the pull→push leg switch ends the sweep, got {leg_switch:?}"
+    );
+
+    // Live header leg: one Tip fact per pushed header. The checkpoint may
+    // only commit onto an OBSERVED height the tip makes deep — height 12
+    // (the connect tip) becomes 6-deep at header 17.
+    for expected in 13..=17 {
+        let MonitorEvent::Tip {
+            height: tip_height,
+            block_hash: tip_hash,
+        } = next_stream_event(&mut events).await
+        else {
+            panic!("expected a Tip fact for pushed header {expected}");
+        };
+        assert_eq!(tip_height.to_consensus_u32(), expected);
+        assert_eq!(tip_hash, headers[expected as usize - 1].block_hash());
+    }
+    drop(events);
+    assert_eq!(
+        monitor.checkpoint(),
+        (height(12), headers[11].block_hash()),
+        "N7/D3: the header leg commits the deep OBSERVED height 12"
+    );
+
+    // Reconnect (consumer policy, D6): the re-sweep subscribes from the
+    // header-committed checkpoint — near the tip, NOT from the birth height.
+    // `events()` is lazy: the subscribe is served on the first poll, so the
+    // pin is asserted after the re-sweep's facts have been consumed.
+    let mut events = monitor.events().expect("reconnect events stream");
+    // The re-sweep finds nothing (quiet) and still reports CaughtUp; no
+    // behavioral output event ever flows for a quiet wallet.
+    let mut caught_up = false;
+    loop {
+        let event = next_stream_event(&mut events).await;
+        match event {
+            MonitorEvent::Extension(_) if !caught_up => {}
+            MonitorEvent::CaughtUp => caught_up = true,
+            MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) => break,
+            other => panic!("a quiet wallet must emit no output events, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        fixture.sp_starts(),
+        vec![0, 12],
+        "the re-sweep starts from the committed checkpoint 12, never from birth"
+    );
+    // Drain the remaining live leg quietly (already-observed heights commit
+    // nothing new); the stream stays open.
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let event = futures::StreamExt::next(&mut events)
+                .await
+                .expect("stream ended");
+            if !matches!(
+                event,
+                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+            ) {
+                break event;
+            }
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_err(),
+        "a quiet wallet's live leg emits no output events, got {quiet:?}"
+    );
+}
+
+/// S18 — a header reorg (same height, different hash) invalidates and
+/// re-derives (N3, D5; plan WI-3). The payment sits at height 13 with the
+/// connect-time tip at 14 — 2 confs, HELD inside the depth buffer anchored
+/// on canonical block A13. The server then reorgs height 13 (same height,
+/// different hash B13): the re-sweep's header observation at 13 no longer
+/// matches the observed A13, so the continuity check invalidates from the
+/// fork — the held discovery anchored on the DEAD block is purged (it can
+/// never confirm under A13) — and the re-derived discovery confirms under
+/// the LIVE block B13 once the pushed headers make it deep. Consumer
+/// visible: no Confirmed ever carries the dead hash; the re-derivation
+/// carries B13 and the checkpoint commits onto it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent scenario: hold on chain A, same-height reorg, re-derive on chain B, confirm under the live hash; splitting would obscure the reorg narrative"
+)]
+#[tokio::test]
+async fn s18_header_reorg_same_height_different_hash_invalidates_and_rederives() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, outpoint, _out_script) =
+        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+
+    // Chain A: 1..=12 base, 13 = A13, 14 = A14 (tip). Chain B replaces
+    // height 13 with B13 and grows 14..=18 above it.
+    let base = chain_headers(12);
+    let a13 = extend_header(base[11].block_hash(), 13, 0xDEAD);
+    let a14 = extend_header(a13.block_hash(), 14, 0xBEEF);
+    let b13 = extend_header(base[11].block_hash(), 13, 0xFACE);
+    assert_ne!(
+        a13.block_hash(),
+        b13.block_hash(),
+        "same height, different hash — the staged reorg"
+    );
+    let mut headers: HashMap<u32, Header> = HashMap::new();
+    for (idx, header) in base.iter().enumerate() {
+        headers.insert(u32::try_from(idx + 1).expect("fits"), *header);
+    }
+    headers.insert(13, a13);
+    headers.insert(14, a14);
+
+    let mut script = ElectrumScript {
+        headers,
+        progress: 1.0,
+        sp_history: vec![SpHistoryEntry {
+            height: 13,
+            txid: payment.compute_txid(),
+            tweak_key: tweak.public_key(&secp),
+        }],
+        ..ElectrumScript::default()
+    };
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    script.txs = txs;
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect");
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // Phase 1 (chain A): the sweep holds the 2-conf discovery anchored on
+    // A13; nothing behavioral flows and nothing checkpoints.
+    let nothing = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let event = futures::StreamExt::next(&mut events)
+                .await
+                .expect("stream ended while holding");
+            if !matches!(
+                event,
+                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+            ) {
+                break event;
+            }
+        }
+    })
+    .await;
+    assert!(
+        nothing.is_err(),
+        "the 2-conf discovery must stay held on chain A, got {nothing:?}"
+    );
+    drop(events);
+    assert_eq!(
+        monitor.checkpoint().0,
+        height(0),
+        "nothing deep was observed on chain A"
+    );
+
+    // Stage the reorg: the server's heights 13..=18 become chain B, and the
+    // header pushes B14..B18 (delivered on the reconnect's live leg) grow
+    // the new chain past the depth buffer.
+    let mut b_chain = vec![(13u32, b13)];
+    let mut prev = b13.block_hash();
+    for h in 14..=18u32 {
+        let header = extend_header(prev, h, h);
+        prev = header.block_hash();
+        b_chain.push((h, header));
+    }
+    fixture.rewrite_headers(&b_chain);
+    let pushes: Vec<(u32, Header)> = b_chain[1..].to_vec();
+    fixture.stage_header_pushes(&pushes);
+
+    // Phase 2 (chain B): the re-sweep re-observes height 13 — the header
+    // fetch now returns B13, which differs from the observed A13 at the SAME
+    // height → invalidate_from(13): the held A13-anchored discovery is
+    // purged and re-derived under B13.
+    let mut events = monitor.events().expect("reconnect events stream");
+    let mut caught_up = false;
+    loop {
+        let event = next_stream_event(&mut events).await;
+        match event {
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } if !caught_up => {}
+            MonitorEvent::CaughtUp => caught_up = true,
+            MonitorEvent::Extension(_) => break,
+            other => panic!(
+                "the re-derived discovery must not confirm before pushed headers, got {other:?}"
+            ),
+        }
+    }
+    assert!(caught_up, "CaughtUp must precede the live leg");
+
+    // The pushed headers grow chain B; on B18 the re-derived discovery at 13
+    // becomes 6-deep and confirms under the LIVE hash B13 — never under the
+    // dead A13.
+    let confirmed = loop {
+        let event = next_stream_event(&mut events).await;
+        match event {
+            MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Confirmed(confirmed) => break confirmed,
+            other => panic!("expected tips then the re-derived Confirmed, got {other:?}"),
+        }
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(
+        confirmed.block_hash,
+        Some(b13.block_hash()),
+        "the re-derivation confirms under the LIVE block B13, never the dead A13"
+    );
+    assert_eq!(
+        confirmed.confirmation_depth, 6,
+        "truthful D5 depth: block 13 at tip 18 is 6 deep"
+    );
+    drop(events);
+    assert_eq!(
+        monitor.checkpoint(),
+        (height(13), b13.block_hash()),
+        "the checkpoint commits onto the re-derived height under the live hash"
     );
 }

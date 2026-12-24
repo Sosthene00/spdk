@@ -11,10 +11,10 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+use bitcoin::BlockHash;
 use bitcoin::hashes::Hash as _;
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::BlockHash;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Scripted per-block data.
 #[derive(Debug, Clone)]
@@ -140,11 +140,7 @@ fn handle_connection(mut stream: TcpStream, script: &Arc<Mutex<BlindbitScript>>)
         }
     }
     let head = String::from_utf8_lossy(&buf);
-    let path = head
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/")
-        .to_owned();
+    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
     let (status, body) = route(&path, script);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -201,11 +197,7 @@ fn route(path: &str, script: &Arc<Mutex<BlindbitScript>>) -> (String, String) {
     not_found()
 }
 
-fn tweak_reply(
-    s: &mut BlindbitScript,
-    height: &str,
-    cut_through: bool,
-) -> (String, String) {
+fn tweak_reply(s: &mut BlindbitScript, height: &str, cut_through: bool) -> (String, String) {
     let Some(h) = parse_height(height) else {
         return not_found();
     };

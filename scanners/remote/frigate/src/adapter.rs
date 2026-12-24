@@ -327,6 +327,52 @@ impl FrigateAdapter {
         Ok(())
     }
 
+    /// Record the backend's reported connect tip (WI-3 header leg): a D3
+    /// data-path observation of `(height, hash)` that anchors later
+    /// header-leg checkpoint commits. Unlike [`Self::observe_block`] it does
+    /// NOT advance the depth tip: a tip that jumps the observed view (the
+    /// monitor was offline) is re-derived by the sweep that follows it, and
+    /// advancing depth on the jump would confirm un-re-derived heights
+    /// prematurely (D5). A height re-reported with a DIFFERENT hash forks
+    /// the observed view there ([`Self::invalidate_from`]).
+    pub fn observe_tip(&mut self, height: u32, hash: BlockHash) -> Result<(), ChainIntegrityError> {
+        if let Some(&seen) = self.observed_blocks.get(&height)
+            && seen != hash
+        {
+            self.invalidate_from(height)?;
+        }
+        self.observed_blocks.insert(height, hash);
+        Ok(())
+    }
+
+    /// N7/D-K header-leg checkpoint progress: commit the checkpoint onto the
+    /// deepest OBSERVED height the current depth tip makes deep. The
+    /// committed hash was observed in the backend's own data path (D3) — a
+    /// header notification or the connect tip — and heights without this
+    /// wallet's outputs commit too (D-K, the quiet-wallet case). Never
+    /// regresses the checkpoint.
+    fn commit_deep_observed(&mut self) {
+        // confirms(h) ⟺ tip - h + 1 ≥ depth ⟺ h ≤ tip - (depth - 1): scan
+        // the deep window downward for the deepest observed height that is
+        // still ahead of the committed checkpoint.
+        let Some(mut candidate) = self
+            .depth_tip
+            .checked_sub(self.depth.saturating_sub(1))
+        else {
+            return;
+        };
+        let committed = self.checkpoint.0.to_consensus_u32();
+        while candidate > committed {
+            if let Some(&hash) = self.observed_blocks.get(&candidate)
+                && let Ok(height) = Height::from_consensus(candidate)
+            {
+                self.checkpoint = (height, hash);
+                return;
+            }
+            candidate -= 1;
+        }
+    }
+
     /// D5: purge/invalidation pass over the owned-output rows from a fork
     /// height. Rows anchored at heights `>= fork_height` are purged
     /// ([`chain_correctness::owned::partition_for_purge`]) together with
@@ -867,6 +913,7 @@ impl ChainMonitor for FrigateMonitor {
             tracked_scripts: HashMap::new(),
             inspected_txids: HashMap::new(),
             retry_fetches: HashMap::new(),
+            deferred_headers: Vec::new(),
             // D1 provenance: the stream opens on the pull sweep, so the
             // first item is the extension fact with `via_push_stream = false`
             // (pull is truth); the leg switch to the push stream re-tags.
@@ -904,6 +951,10 @@ struct EventStream<'a> {
     /// txid; `PendingFetch::height` is the entry's confirming block (0 =
     /// mempool leg).
     retry_fetches: HashMap<Txid, PendingFetch>,
+    /// WI-3: header notifications that raced the pull sweep, deferred to the
+    /// live leg — the sweep's facts (and `CaughtUp`) precede them, and the
+    /// sweep's folds are not interleaved with tip advances it re-derives.
+    deferred_headers: Vec<(u32, bitcoin::block::Header)>,
     pending: VecDeque<MonitorEvent>,
     phase: Phase,
 }
@@ -936,6 +987,15 @@ async fn next_event(
                     // everything from here on is served by the adapted push
                     // leg — `via_push_stream = true`.
                     state.pending.push_back(leg_opening_fact(true));
+                    // WI-3: headers that raced the sweep fold now, after the
+                    // leg-switch fact — the stream's facts open with the
+                    // sweep, then the live header leg takes over.
+                    let raced = std::mem::take(&mut state.deferred_headers);
+                    if let Err(fact) = fold_headers(state, raced) {
+                        state.pending.push_back(fact);
+                        state.phase = Phase::Done;
+                        continue;
+                    }
                     state.phase = Phase::Live;
                 }
                 Err(fact) => {
@@ -1174,6 +1234,37 @@ async fn run_sweep(
     state: &mut EventStream<'_>,
     driver: &mut FrigateWorker,
 ) -> Result<(), MonitorEvent> {
+    // WI-3 header leg: subscribe to headers at every stream open. The tip
+    // report is a D3 data-path observation — its hash anchors later
+    // header-leg checkpoint commits — and the `Tip` fact (D-E) opens the
+    // stream's facts. The reported tip does NOT advance the depth tip: a
+    // tip that jumps the observed view (the monitor was offline) is
+    // re-derived by this very sweep, and advancing depth on the jump would
+    // confirm un-re-derived heights prematurely (D5).
+    let tip = drive(driver, state.client.subscribe_header())
+        .await
+        .map_err(|err| io_lost(&err))?
+        .map_err(|e| {
+            FrigateAdapter::disconnected(ChainError::SubscribeFailed {
+                detail: format!("headers subscribe failed: {e}"),
+            })
+        })?;
+    let tip_height = Height::from_consensus(tip.height).map_err(|e| {
+        FrigateAdapter::disconnected(ChainError::Consistency {
+            detail: format!("invalid connect-tip height {}: {e}", tip.height),
+        })
+    })?;
+    let tip_hash = tip.header.block_hash();
+    if let Err(e) = state.adapter.observe_tip(tip.height, tip_hash) {
+        return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+            detail: format!("connect-tip continuity check failed at height {}: {e}", tip.height),
+        }));
+    }
+    state.pending.push_back(MonitorEvent::Tip {
+        height: tip_height,
+        block_hash: tip_hash,
+    });
+
     let subscribe_params = request::SpSubscribe {
         scan_priv_key: state.b_scan,
         spend_pub_key: state.sp_receiver.receiving_code().m_pubkey(),
@@ -1214,8 +1305,24 @@ async fn run_sweep(
                         state.pending.extend(events);
                     }
                     info!("pull sweep from checkpoint complete");
+                    // D-E (WI-3): the sweep ended — the history fold is done
+                    // and the stream is live. `CaughtUp` is a readiness FACT
+                    // after the last sweep-derived fact, before the live
+                    // leg's opening `Extension` fact; terminality and
+                    // recovery stay consumer policy (D6).
+                    state.pending.push_back(MonitorEvent::CaughtUp);
                     return Ok(());
                 }
+            }
+            Some(Event::Notification(Notification::Header(header))) => {
+                // WI-3: a header notification that races the sweep is
+                // deferred to the live leg — the sweep's own facts (and
+                // `CaughtUp`) must precede every live-leg header fact, and
+                // the sweep's folds must not be interleaved with tip
+                // advances they are about to re-derive.
+                state
+                    .deferred_headers
+                    .push((header.height(), *header.header()));
             }
             Some(_) => {}
             None => {
@@ -1255,6 +1362,16 @@ async fn live_step(
                     return Ok(());
                 }
             }
+            Notification::Header(header) => {
+                // WI-3 header leg (N3 fixed): header notifications are no
+                // longer dropped — each one is a D3 data-path observation
+                // that advances the depth tip, drains what it makes deep,
+                // and commits the checkpoint on deep observed heights (N7).
+                fold_headers(state, vec![(header.height(), *header.header())])?;
+                if !state.pending.is_empty() {
+                    return Ok(());
+                }
+            }
             Notification::ScriptHash(sh) => {
                 let spends = confirmed_spends(state, driver, sh.script_hash()).await?;
                 if !spends.is_empty() {
@@ -1263,9 +1380,48 @@ async fn live_step(
                     return Ok(());
                 }
             }
-            _ => {}
+            Notification::Unknown(_) => {}
         }
     }
+}
+
+/// Fold WI-3 header notifications (the header leg): each header is a D3
+/// data-path observation — continuity-checked via
+/// [`FrigateAdapter::observe_block`] (a same-height different-hash header
+/// invalidates the observed view from there, D5), it advances the depth tip
+/// and drains what it makes deep, and the checkpoint commits onto the
+/// deepest OBSERVED height the new tip makes deep (N7; empty heights commit
+/// per D-K). Each header reports its [`MonitorEvent::Tip`] fact (D-E) after
+/// the drain it caused. A continuity failure is a terminal `Disconnected`
+/// fact (D6) — never swallowed.
+fn fold_headers(
+    state: &mut EventStream<'_>,
+    headers: Vec<(u32, bitcoin::block::Header)>,
+) -> Result<(), MonitorEvent> {
+    for (height, header) in headers {
+        let hash = header.block_hash();
+        if let Err(e) = state.adapter.observe_block(BlockLink {
+            height,
+            hash,
+            parent_hash: header.prev_blockhash,
+        }) {
+            return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+                detail: format!("header-continuity check failed at height {height}: {e}"),
+            }));
+        }
+        let drained = state.adapter.drain_deep();
+        state.pending.extend(drained);
+        state.adapter.commit_deep_observed();
+        state.pending.push_back(MonitorEvent::Tip {
+            height: Height::from_consensus(height).map_err(|e| {
+                FrigateAdapter::disconnected(ChainError::Consistency {
+                    detail: format!("invalid header height {height}: {e}"),
+                })
+            })?,
+            block_hash: hash,
+        });
+    }
+    Ok(())
 }
 
 /// Confirmed spends of the tracked outpoints for one script hash. Checks the

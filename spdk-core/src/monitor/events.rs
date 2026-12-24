@@ -1,6 +1,7 @@
 //! Unified monitor event surface (ruling D1: ONE stream, backend-tagged
 //! extension variants — no second FRB surface).
 
+use bitcoin::absolute::Height;
 use bitcoin::{BlockHash, OutPoint, Txid};
 
 use crate::monitor::error::ChainError;
@@ -86,6 +87,24 @@ pub enum MonitorEvent {
     /// full index). One unified surface carries backend-specific payloads;
     /// no second FRB event surface exists.
     Extension(BackendExtension),
+    /// The chain tip observed in the backend's own data path (D-E, WI-3
+    /// header leg): emitted once with the connect-time tip observation and
+    /// again on every later header notification. A same-height fact with a
+    /// different hash is a reorg of the observed view — the backend's
+    /// continuity check purges and re-derives (D5); the fact itself is
+    /// reported, never silently resolved.
+    Tip {
+        /// Height of the observed best block.
+        height: Height,
+        /// Hash of the observed best block (D3 data-path observation).
+        block_hash: BlockHash,
+    },
+    /// The pull sweep reached the backend's reported completion (D-E, WI-3):
+    /// the history fold is done and the stream is live. Emitted once per
+    /// stream, after the last sweep-derived fact, before the live leg's
+    /// opening `Extension` fact. A readiness FACT only — terminality and
+    /// recovery stay consumer policy (D6).
+    CaughtUp,
 }
 
 /// Emit the event sequence for one confirmed block, enforcing the
