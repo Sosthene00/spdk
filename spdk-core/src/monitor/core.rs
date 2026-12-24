@@ -14,7 +14,10 @@ use futures::{Stream, StreamExt as _};
 
 use crate::monitor::capability::CapabilitySet;
 use crate::monitor::error::ChainError;
-use crate::monitor::events::{BackendExtension, MonitorEvent};
+use crate::monitor::events::{BackendExtension, MonitorEvent, SpendEvent};
+use crate::monitor::fold::MonitorFold;
+use crate::monitor::integrity::{ZeroMatchGate, commit_on_observed, integrity_fact};
+use chain_correctness::checkpoint::ObservedBlock;
 
 /// Evidence of a silent-payment output matched in a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +78,17 @@ pub trait ChainMonitorCore: Send + Sync {
         &self,
         range: RangeInclusive<Height>,
     ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>>;
+
+    /// Verified tip (D-F): the backend's tip `(height, block_hash)` attested
+    /// in its own data path. The session's startup sweep (CONTRACT rule 3,
+    /// D-D) pulls `checkpoint+1..=verified_tip` through the shared fold, so a
+    /// backend that cannot attest a tip synchronously returns `None` and the
+    /// session runs no pull leg (its sweep wiring stays in the backend until
+    /// it can attest). A backend returning `Some` MUST declare
+    /// [`Capability::VerifiedTipWithHash`].
+    fn verified_tip(&self) -> Option<(Height, BlockHash)> {
+        None
+    }
 }
 
 /// Unified consumer surface over FRB (D1: one surface, no second event
@@ -83,10 +97,15 @@ pub trait ChainMonitorCore: Send + Sync {
 /// - **Confirmed-before-Spent**: a same-block spend of a previously-
 ///   unconfirmed output emits [`MonitorEvent::Confirmed`] before
 ///   [`MonitorEvent::Spent`].
-/// - **One-shot mandatory startup sweep**: [`ChainMonitor::startup_sweep`]
-///   must complete before [`ChainMonitor::events`] yields live events;
-///   consuming events earlier is refused with
-///   [`ChainError::ContractViolation`].
+/// - **The startup sweep is a gate; the sweep is the first leg of
+///   [`ChainMonitor::events`]** (D-D): [`ChainMonitor::startup_sweep`]
+///   performs no I/O — it arms the one-shot gate; consuming events earlier
+///   is refused with [`ChainError::ContractViolation`], a second sweep with
+///   [`ChainError::Consistency`]. The sweep itself is the first leg of every
+///   `events` stream: a pull leg over `checkpoint+1..=verified_tip`
+///   ([`ChainMonitorCore::verified_tip`]) through the shared fold before any
+///   live source; checkpoints commit only through
+///   [`crate::monitor::integrity::commit_on_observed`].
 /// - **Failures are facts**: sweep/subscribe failures surface as
 ///   [`MonitorEvent::Disconnected`] or errors — never swallowed, never
 ///   silently retried inside the monitor.
@@ -140,22 +159,45 @@ pub trait LiveEventSource: Send + Sync {
 /// [`ChainMonitor`] surface, enforcing the shared contract. Backends conform
 /// via this type in later cards (G2/G3); it exists so the contract is
 /// testable at the trait layer itself.
+///
+/// WI-5b (D-D): the startup sweep is a gate, and the sweep is the FIRST LEG
+/// of every [`ChainMonitor::events`] stream — a pull leg over
+/// `checkpoint+1..=verified_tip` through the shared [`MonitorFold`] before
+/// any live source is folded (pull is truth, CONTRACT rule 5). The session's
+/// checkpoints commit only through [`commit_on_observed`] (rule 7), and the
+/// pull leg grades empty stretches through [`ZeroMatchGate`] (D-J).
 pub struct MonitorSession<C: ChainMonitorCore> {
     core: C,
     checkpoint: (Height, BlockHash),
     swept: bool,
     live: Option<(Box<dyn LiveEventSource>, BackendExtension)>,
+    /// The shared fold (WI-5a) the session's pull leg sweeps through:
+    /// exactly-once dedupe, the D5 depth buffer, owned rows and the
+    /// checkpoint evidence (WI-5b/D-D).
+    fold: MonitorFold,
+    /// D-J graded zero-match signal over the session's pull legs.
+    zero_match: ZeroMatchGate,
 }
 
 impl<C: ChainMonitorCore> MonitorSession<C> {
     /// Bind a backend core to a checkpoint `(height, block_hash)`.
-    pub const fn new(core: C, checkpoint: (Height, BlockHash)) -> Self {
+    pub fn new(core: C, checkpoint: (Height, BlockHash)) -> Self {
         Self {
+            fold: MonitorFold::new(checkpoint),
             core,
             checkpoint,
             swept: false,
             live: None,
+            zero_match: ZeroMatchGate::new(),
         }
+    }
+
+    /// Override the D5 confirm depth of the session's fold (regtest
+    /// fixtures). Production paths keep the default of 6.
+    #[must_use]
+    pub fn with_confirm_depth(mut self, depth: u32) -> Self {
+        self.fold = self.fold.with_confirm_depth(depth);
+        self
     }
 
     /// Bind a live-event source (the backend's push leg) and declare the
@@ -200,15 +242,165 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
                 detail: "startup sweep is mandatory before live events".to_owned(),
             });
         }
-        let Some((source, extension)) = self.live.as_mut() else {
-            // No live leg bound: no live events (the pull-is-truth sweep
-            // wiring over the core is a separate concern; D2).
-            return Ok(Box::pin(futures::stream::empty()));
-        };
-        let items = source.live_events();
-        let extension = extension.clone();
-        Ok(Box::pin(live_stream(items, extension)))
+        // D-D: the startup sweep is the FIRST LEG of events() — a pull leg
+        // over checkpoint+1..=verified_tip through the shared fold (pull is
+        // truth, CONTRACT rule 5) before any live source is folded.
+        let Self {
+            core,
+            checkpoint,
+            fold,
+            zero_match,
+            live,
+            ..
+        } = self;
+        let mut stream: Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>> =
+            Box::pin(futures::stream::empty());
+        if let Some((tip_height, _tip_hash)) = core.verified_tip() {
+            let start = checkpoint.0.to_consensus_u32().checked_add(1);
+            if let Some(start_u32) = start
+                && let Ok(start_height) = Height::from_consensus(start_u32)
+                && start_u32 <= tip_height.to_consensus_u32()
+            {
+                stream = pull_leg_stream(
+                    core,
+                    fold,
+                    zero_match,
+                    checkpoint,
+                    start_height..=tip_height,
+                );
+            }
+        }
+        if let Some((source, extension)) = live.as_mut() {
+            let items = source.live_events();
+            stream = Box::pin(stream.chain(live_stream(items, extension.clone())));
+        }
+        Ok(stream)
     }
+}
+
+/// The session's startup-sweep leg (WI-5b/D-D): stream the core's pull data
+/// over `checkpoint+1..=verified_tip` through the shared fold, and commit the
+/// session checkpoint ONLY through [`commit_on_observed`] (D3, CONTRACT rule
+/// 7). Each bundle's hash is a data-path observation: a height re-observed
+/// with a DIFFERENT hash forks the chain there (D5, the discovery-fold rule).
+/// Empty stretches grade through the [`ZeroMatchGate`] (D-J): a hard-fail
+/// surfaces as a terminal [`MonitorEvent::Disconnected`] fact, never
+/// silently swallowed as "no payments" (D6). A reported [`ChainError`] fact
+/// from the core ends the leg the same way.
+fn pull_leg_stream<'a, C: ChainMonitorCore>(
+    core: &'a C,
+    fold: &'a mut MonitorFold,
+    zero_match: &'a mut ZeroMatchGate,
+    checkpoint: &'a mut (Height, BlockHash),
+    range: RangeInclusive<Height>,
+) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
+    let data = core.block_data_stream(range);
+    let steps = futures::stream::unfold(
+        (data, fold, zero_match, checkpoint, false),
+        |(mut data, fold, zero_match, checkpoint, done)| async move {
+            loop {
+                if done {
+                    return None;
+                }
+                match data.next().await {
+                    Some(Ok(bundle)) => {
+                        let (events, stop) =
+                            fold_pull_bundle(&bundle, fold, zero_match, checkpoint);
+                        if stop {
+                            return Some((events, (data, fold, zero_match, checkpoint, true)));
+                        }
+                        if !events.is_empty() {
+                            return Some((events, (data, fold, zero_match, checkpoint, done)));
+                        }
+                        // No events this bundle: keep pulling.
+                    }
+                    Some(Err(fact)) => {
+                        return Some((
+                            vec![MonitorEvent::Disconnected(fact)],
+                            (data, fold, zero_match, checkpoint, true),
+                        ));
+                    }
+                    None => return None,
+                }
+            }
+        },
+    );
+    Box::pin(steps.flat_map(futures::stream::iter))
+}
+
+/// Fold one pull-leg bundle into the shared fold and sync the session
+/// checkpoint. Returns the events to emit and whether the leg must stop
+/// after them (a graded fact ends the leg, D6).
+fn fold_pull_bundle(
+    bundle: &BlockDataBundle,
+    fold: &mut MonitorFold,
+    zero_match: &mut ZeroMatchGate,
+    checkpoint: &mut (Height, BlockHash),
+) -> (Vec<MonitorEvent>, bool) {
+    // D-J: grade the pull leg's empty blocks. One block per record; the tip
+    // advanced one block since the last — a match resets the graded signal.
+    if bundle.matched_outputs.is_empty() && bundle.matched_inputs.is_empty() {
+        if let Err(e) = zero_match.record_empty(1, 1) {
+            return (vec![MonitorEvent::Disconnected(e)], true);
+        }
+    } else {
+        zero_match.record_match();
+    }
+    // D5: the bundle's own hash is a data-path observation; a height
+    // re-observed with a DIFFERENT hash forks the chain there.
+    let height_u32 = bundle.height.to_consensus_u32();
+    if let Some(&seen) = fold.observed_blocks.get(&height_u32)
+        && seen != bundle.block_hash
+        && let Err(e) = fold.invalidate_from(height_u32)
+    {
+        return (vec![MonitorEvent::Disconnected(integrity_fact(&e))], true);
+    }
+    fold.observed_blocks.insert(height_u32, bundle.block_hash);
+    let spends: Vec<SpendEvent> = bundle
+        .matched_inputs
+        .iter()
+        .map(|input| SpendEvent {
+            spent_outpoint: input.outpoint,
+            spent_by: input.spent_by,
+            block_hash: Some(bundle.block_hash),
+            confirmation_depth: bundle.confirmation_depth,
+        })
+        .collect();
+    let mut events = fold.on_confirmed_block(bundle, &spends);
+    // D3 (rule 7): the session checkpoint commits ONLY through
+    // commit_on_observed, on the fold's hash-backed advance against this
+    // leg's own observations.
+    let (fold_height, fold_hash) = fold.checkpoint();
+    if fold_height > checkpoint.0 {
+        let fold_u32 = fold_height.to_consensus_u32();
+        let observed = fold.observed_blocks.get(&fold_u32).copied();
+        match observed {
+            Some(hash) if hash == fold_hash => {
+                let observed = ObservedBlock {
+                    height: fold_u32,
+                    hash,
+                };
+                match commit_on_observed(fold_u32, fold_hash, &observed) {
+                    Ok(_verified) => {
+                        *checkpoint = (fold_height, fold_hash);
+                    }
+                    Err(fact) => {
+                        events.push(MonitorEvent::Disconnected(fact));
+                        return (events, true);
+                    }
+                }
+            }
+            _ => {
+                events.push(MonitorEvent::Disconnected(ChainError::Consistency {
+                    detail: format!(
+                        "pull-leg checkpoint advance to height {fold_u32} is not hash-backed by the session's own data path"
+                    ),
+                }));
+                return (events, true);
+            }
+        }
+    }
+    (events, false)
 }
 
 /// Fold a live-event source into the unified surface (the D1 fold point):

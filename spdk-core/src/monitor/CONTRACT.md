@@ -10,11 +10,20 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
 2. **Unconfirmed→Confirmed only in a history sweep.** Conversion of a mempool
    candidate to a confirmation happens exclusively while sweeping history;
    live events never confirm retroactively.
-3. **One-shot mandatory startup sweep.** `ChainMonitor::startup_sweep` runs
-   exactly once, before any live event flows. Consuming `events` earlier is
-   refused with `ChainError::ContractViolation`; a second sweep is refused
-   with `ChainError::Consistency`. On pull-shaped backends the sweep is
-   synthesized from the full tweak index.
+3. **The startup sweep is a gate; the sweep is the first leg of `events()`.**
+   `ChainMonitor::startup_sweep` performs no I/O (D-D): it arms the one-shot
+   gate — consuming `events` before it is refused with
+   `ChainError::ContractViolation`; a second sweep is refused with
+   `ChainError::Consistency`. The sweep itself is the first leg of every
+   `events()` stream: a pull leg over `checkpoint()+1..=verified_tip`
+   (`ChainMonitorCore::verified_tip`, D-F) through the shared fold
+   (`MonitorFold`) before any live source is folded (pull is truth, rule 5).
+   A backend that cannot attest a verified tip synchronously yields no pull
+   leg (its sweep wiring stays in the backend until it can attest). The
+   session checkpoint commits only through `commit_on_observed` (rule 7), and
+   the pull leg grades empty stretches through `ZeroMatchGate` (D-J): a
+   hard-fail surfaces as a `Disconnected` fact, never swallowed. On
+   pull-shaped backends the sweep is synthesized from the full tweak index.
 4. **Failures are facts, never swallowed.** Any sweep/subscribe/pull failure
    surfaces as `MonitorEvent::Disconnected(ChainError)` or an `Err` item on
    the stream. The monitor never silently retries.

@@ -41,15 +41,39 @@ fn block(hash: BlockHash, outs: Vec<MatchedOutput>, ins: Vec<MatchedInput>) -> B
     }
 }
 
+/// WI-5b pull-leg fixture: a bundle at an explicit height with its own hash
+/// (`hash_byte` used for all 32 bytes).
+fn bundle(
+    height: u32,
+    hash_byte: u8,
+    outs: Vec<MatchedOutput>,
+    ins: Vec<MatchedInput>,
+) -> BlockDataBundle {
+    BlockDataBundle {
+        height: Height::from_consensus(height).expect("valid height"),
+        block_hash: BlockHash::from_byte_array([hash_byte; 32]),
+        tweaks: Vec::new(),
+        matched_outputs: outs,
+        matched_inputs: ins,
+        confirmation_depth: 1,
+    }
+}
+
 /// Mock core whose pull stream reports the given facts in order.
 struct MockCore {
     caps: CapabilitySet,
     facts: Mutex<Vec<Result<BlockDataBundle, ChainError>>>,
+    /// Verified tip (D-F): `Some` when the core can attest its tip.
+    tip: Option<(Height, BlockHash)>,
 }
 
 impl ChainMonitorCore for MockCore {
     fn capabilities(&self) -> &CapabilitySet {
         &self.caps
+    }
+
+    fn verified_tip(&self) -> Option<(Height, BlockHash)> {
+        self.tip
     }
 
     fn block_data_stream(
@@ -144,6 +168,7 @@ fn spend_of_confirmed_output_emits_spent_only() {
 fn terminal_failure_surfaces_as_fact() {
     let core = MockCore {
         caps: CapabilitySet::none(),
+        tip: None,
         facts: Mutex::new(vec![Err(ChainError::ConnectionLost {
             detail: "electrum EOF during pull".to_owned(),
         })]),
@@ -200,6 +225,7 @@ fn startup_sweep_is_mandatory_and_one_shot() {
     let session = MonitorSession::new(
         MockCore {
             caps: CapabilitySet::none(),
+            tip: None,
             facts: Mutex::new(Vec::new()),
         },
         (Height::from_consensus(1).expect("h1"), dummy_hash()),
@@ -265,6 +291,7 @@ fn live_session(items: Vec<Result<MonitorEvent, ChainError>>) -> MonitorSession<
     MonitorSession::new(
         MockCore {
             caps: CapabilitySet::none(),
+            tip: None,
             facts: Mutex::new(Vec::new()),
         },
         (Height::from_consensus(1).expect("h1"), dummy_hash()),
@@ -335,19 +362,204 @@ fn live_source_error_is_a_terminal_disconnected_fact() {
     );
 }
 
-/// A session without a live-event source keeps the G1 behavior: no live
-/// events (the D2 pull-is-truth sweep wiring is a separate card).
+/// WI-5b/D-D inversion of `session_without_live_source_yields_no_live_events`:
+/// the startup sweep is the FIRST LEG of `events()` — a pull leg over
+/// `checkpoint+1..=verified_tip` through the shared fold — so a session
+/// WITHOUT a live source still sweeps the core and emits `Confirmed` events.
 #[test]
-fn session_without_live_source_yields_no_live_events() {
+fn session_sweeps_the_core_and_emits_confirmed_events() {
+    let blk100 = BlockHash::from_byte_array([100; 32]);
+    let core = MockCore {
+        caps: CapabilitySet::none(),
+        tip: Some((
+            Height::from_consensus(105).expect("valid"),
+            BlockHash::from_byte_array([105; 32]),
+        )),
+        facts: Mutex::new(vec![
+            Ok(bundle(
+                100,
+                100,
+                vec![MatchedOutput {
+                    txid: dummy_txid(1),
+                    vout: 0,
+                    spend: None,
+                }],
+                vec![],
+            )),
+            Ok(bundle(101, 101, vec![], vec![])),
+            Ok(bundle(102, 102, vec![], vec![])),
+            Ok(bundle(103, 103, vec![], vec![])),
+            Ok(bundle(104, 104, vec![], vec![])),
+            Ok(bundle(
+                105,
+                105,
+                vec![MatchedOutput {
+                    txid: dummy_txid(2),
+                    vout: 0,
+                    spend: None,
+                }],
+                vec![],
+            )),
+        ]),
+    };
+    let mut session = MonitorSession::new(
+        core,
+        (Height::from_consensus(99).expect("valid"), dummy_hash()),
+    );
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+
+    // Block 100 is exactly 6 deep against the verified tip 105: it confirms,
+    // under its own hash, with the truthful D5 depth.
+    assert!(
+        matches!(
+            &events[0],
+            MonitorEvent::Confirmed(output)
+                if output.txid == dummy_txid(1)
+                    && output.block_hash == Some(blk100)
+                    && output.confirmation_depth == 6
+        ),
+        "the session sweep must emit the core's Confirmed, got {events:?}"
+    );
+    // The block-105 discovery is shallow (1 conf): held in the depth buffer,
+    // never emitted by this leg.
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, MonitorEvent::Confirmed(o) if o.txid == dummy_txid(2))),
+        "a shallow discovery stays held, got {events:?}"
+    );
+    // The checkpoint committed only through the observed deep block (D3/D5).
+    assert_eq!(
+        session.checkpoint(),
+        (Height::from_consensus(100).expect("valid"), blk100),
+        "the checkpoint commits on the deep observed block only"
+    );
+}
+
+/// A pull failure inside the startup-sweep leg is a reported fact (D6): it
+/// surfaces as `Disconnected` and ends the leg — never swallowed.
+#[test]
+fn session_pull_failure_surfaces_as_disconnected_fact() {
     let mut session = MonitorSession::new(
         MockCore {
             caps: CapabilitySet::none(),
-            facts: Mutex::new(Vec::new()),
+            tip: Some((Height::from_consensus(10).expect("valid"), dummy_hash())),
+            facts: Mutex::new(vec![Err(ChainError::ConnectionLost {
+                detail: "electrum EOF during pull".to_owned(),
+            })]),
         },
-        (Height::from_consensus(1).expect("h1"), dummy_hash()),
+        (Height::from_consensus(1).expect("valid"), dummy_hash()),
     );
-    session.startup_sweep().expect("sweep");
-    assert!(collect(&mut session).is_empty());
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+    assert_eq!(events.len(), 1, "the fact ends the leg, got {events:?}");
+    assert!(
+        matches!(
+            &events[0],
+            MonitorEvent::Disconnected(ChainError::ConnectionLost { detail })
+                if detail.contains("EOF")
+        ),
+        "the failure must surface verbatim as a fact, got {:?}",
+        events[0]
+    );
+}
+
+/// D-J adoption in the session pull leg: a zero-match stretch past the
+/// tip-delta limit escalates to a loud `Disconnected` fact — never silently
+/// swallowed as "no payments".
+#[test]
+fn session_pull_leg_escalates_zero_match_stretches_to_a_fact() {
+    let facts: Vec<_> = (1..=145u32)
+        .map(|height| {
+            Ok(bundle(
+                height,
+                u8::try_from(height).expect("fits"),
+                vec![],
+                vec![],
+            ))
+        })
+        .collect();
+    let mut session = MonitorSession::new(
+        MockCore {
+            caps: CapabilitySet::none(),
+            tip: Some((
+                Height::from_consensus(145).expect("valid"),
+                BlockHash::from_byte_array([145; 32]),
+            )),
+            facts: Mutex::new(facts),
+        },
+        (Height::from_consensus(0).expect("valid"), dummy_hash()),
+    );
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+    assert!(
+        matches!(
+            events.last(),
+            Some(MonitorEvent::Disconnected(ChainError::Consistency { .. }))
+        ),
+        "145 consecutive empty blocks must escalate to a fact, got {events:?}"
+    );
+}
+
+/// D-J graded signal: a match resets the zero-match stretch, so empty
+/// stretches that never exceed the limit within one grade window stay clean.
+#[test]
+fn session_pull_leg_zero_match_signal_resets_on_a_match() {
+    let mut facts: Vec<_> = (1..=100u32)
+        .map(|height| {
+            Ok(bundle(
+                height,
+                u8::try_from(height).expect("fits"),
+                vec![],
+                vec![],
+            ))
+        })
+        .collect();
+    facts.push(Ok(bundle(
+        101,
+        101,
+        vec![MatchedOutput {
+            txid: dummy_txid(1),
+            vout: 0,
+            spend: None,
+        }],
+        vec![],
+    )));
+    facts.extend((102..=201u32).map(|height| {
+        Ok(bundle(
+            height,
+            u8::try_from(height).expect("fits"),
+            vec![],
+            vec![],
+        ))
+    }));
+    let mut session = MonitorSession::new(
+        MockCore {
+            caps: CapabilitySet::none(),
+            tip: Some((
+                Height::from_consensus(201).expect("valid"),
+                BlockHash::from_byte_array([201; 32]),
+            )),
+            facts: Mutex::new(facts),
+        },
+        (Height::from_consensus(0).expect("valid"), dummy_hash()),
+    );
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+    assert_eq!(
+        events.len(),
+        1,
+        "the reset keeps the leg clean: exactly the Confirmed, got {events:?}"
+    );
+    assert!(
+        matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
+        "the matched output confirms, got {events:?}"
+    );
 }
 
 /// The live source changes nothing about the mandatory-startup-sweep gate:
