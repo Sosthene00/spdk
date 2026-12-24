@@ -4,12 +4,15 @@
 use bitcoin::{BlockHash, OutPoint, Txid};
 
 use crate::monitor::error::ChainError;
+use crate::scanner::DiscoveredOutput;
 
 /// An owned silent-payment output discovery.
 ///
 /// `block_hash` is `None` exactly for mempool (height-0) candidates; such
 /// events are candidates only — they never move the checkpoint and never
 /// count as confirmations (shared contract).
+///
+/// D-C (WI-1): the event carries the SPENDABLE output — see [`OutputEvent::spend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputEvent {
     /// Discovered transaction id.
@@ -21,6 +24,13 @@ pub struct OutputEvent {
     /// Confirmation depth of the confirming block (informational; D5 schema
     /// reservation, reorg handling deferred). `0` for mempool candidates.
     pub confirmation_depth: u32,
+    /// Spend material: the `TxOut`, the tweak `Scalar` and the optional
+    /// `Label` a wallet needs to spend this output. `None` when the backend
+    /// attests only the match itself (see
+    /// [`crate::monitor::core::MatchedOutput::spend`]). The tweak scalar is
+    /// sensitive spend material; it MAY cross the FRB (owner ruling D-C,
+    /// same as `ScanResult` today).
+    pub spend: Option<DiscoveredOutput>,
 }
 
 /// A spend of a tracked outpoint observed by the backend.
@@ -110,6 +120,7 @@ pub fn events_for_block(
                 vout: key.1,
                 block_hash: Some(block.block_hash),
                 confirmation_depth: block.confirmation_depth,
+                spend: block.matched_outputs.iter().find(|m| (m.txid, m.vout) == key).and_then(|m| m.spend.clone()),
             }));
             confirmed_emitted.push(key);
         }
@@ -124,6 +135,7 @@ pub fn events_for_block(
                 vout: matched.vout,
                 block_hash: Some(block.block_hash),
                 confirmation_depth: block.confirmation_depth,
+                spend: matched.spend.clone(),
             }));
         }
     }

@@ -13,7 +13,12 @@ pub struct ScanResult {
     pub discovered_outputs: HashMap<OutPoint, DiscoveredOutput>,
 }
 
-#[derive(Debug, Clone)]
+/// The spend material of one owned silent-payment output (WI-1/D-C): what a
+/// wallet needs to SPEND it. Carried inside the monitor event payload
+/// (`OutputEvent::spend` / `MatchedOutput::spend`); the tweak scalar MAY
+/// cross the FRB (owner ruling D-C — same sensitivity as `ScanResult` today,
+/// which already crosses it).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredOutput {
     pub txout: TxOut,
     pub tweak: Scalar,

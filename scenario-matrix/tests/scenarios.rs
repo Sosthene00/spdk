@@ -994,7 +994,7 @@ async fn s12_dropped_push_is_recovered_by_pull_truth() {
 /// freeze the pre-reorg view. Proven here: the purge/invalidation path —
 /// the in-stream re-inspection of script history observes the txid at a
 /// different height, purges the owned rows (and the memo) from the stale
-/// anchor, and re-derives the (txid, vout, block_hash, state) row with
+/// anchor, and re-derives the (txid, vout, `block_hash`, state) row with
 /// the new anchor. The OTHER D5 wiring — parent-hash continuity per
 /// history batch (`chain_correctness::continuity::BlockLink` in
 /// `fold_history -> observe_block`) — is NOT exercised by this scenario
@@ -1244,7 +1244,7 @@ async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
 /// re-derivation), D3/D4 (hash-attested anchors).
 // One coherent scenario in four phases (hold, grow, confirm, still-held);
 // splitting it would obscure the depth-buffer narrative.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "one coherent depth-buffer narrative; splitting would obscure it")]
 #[tokio::test]
 async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
     let wallet = wallet();
@@ -1380,6 +1380,7 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
 /// payment's own hash) BEFORE any `Spent`, and the re-derived spend carries
 /// the REAL confirmation depth of its block (7 at tip 12), never a
 /// hardcoded 1.
+#[expect(clippy::too_many_lines, reason = "one coherent scenario: hold, grow, confirm-before-spend, re-derive; splitting would obscure the ordering narrative")]
 #[tokio::test]
 async fn s16_shallow_output_spend_never_precedes_confirmed() {
     let wallet = wallet();

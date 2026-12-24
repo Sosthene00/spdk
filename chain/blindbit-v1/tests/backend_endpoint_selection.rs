@@ -88,7 +88,7 @@ async fn scan_one_block(
     routes: Vec<(&'static str, Route)>,
 ) -> (Vec<anyhow::Result<BoxedBlockData>>, Vec<String>) {
     let (server, port) = support::spawn(routes);
-    let backend = BlindbitBackend::new(&format!("http://127.0.0.1:{port}")).expect("backend");
+    let backend = BlindbitBackend::new_from_url(&format!("http://127.0.0.1:{port}")).expect("backend");
     let range = Height::from_consensus(HEIGHT).unwrap()..=Height::from_consensus(HEIGHT).unwrap();
     let items: Vec<anyhow::Result<BoxedBlockData>> = backend
         .get_block_data_for_range(range, Amount::from_sat(600), true)
@@ -117,7 +117,7 @@ fn routes() -> Vec<(&'static str, Route)> {
 #[tokio::test]
 async fn cutthrough_scan_on_full_index_server_finds_index_tweaks() {
     let (server, port) = support::spawn(routes());
-    let backend = BlindbitBackend::new(&format!("http://127.0.0.1:{port}")).expect("backend");
+    let backend = BlindbitBackend::new_from_url(&format!("http://127.0.0.1:{port}")).expect("backend");
 
     let range = Height::from_consensus(HEIGHT).unwrap()..=Height::from_consensus(HEIGHT).unwrap();
     let items: Vec<_> = backend
@@ -165,7 +165,7 @@ async fn unsupported_server_configuration_fails_loudly() {
                 .to_owned(),
         ),
     )]);
-    let backend = BlindbitBackend::new(&format!("http://127.0.0.1:{port}")).expect("backend");
+    let backend = BlindbitBackend::new_from_url(&format!("http://127.0.0.1:{port}")).expect("backend");
 
     let range = Height::from_consensus(HEIGHT).unwrap()..=Height::from_consensus(HEIGHT).unwrap();
     let items: Vec<_> = backend

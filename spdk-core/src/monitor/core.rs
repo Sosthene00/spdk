@@ -23,8 +23,13 @@ pub struct MatchedOutput {
     pub txid: Txid,
     /// Output index within `txid`.
     pub vout: u32,
-    /// Tweak under which the output was matched.
-    pub tweak: bitcoin::secp256k1::PublicKey,
+    /// Spend material (WI-1/D-C): the `TxOut`, the tweak `Scalar` and the
+    /// optional `Label` the wallet needs to spend this output. `None` when
+    /// the backend attests only the match itself — blindbit's `/utxos`
+    /// mapping proves the output key but cannot attest the tweak arithmetic
+    /// (the old `PublicKey` tweak, whose meaning differed per backend, is
+    /// gone); the shared matcher (WI-6) restores real material here.
+    pub spend: Option<crate::scanner::DiscoveredOutput>,
 }
 
 /// Evidence of a tracked input spent in a block.

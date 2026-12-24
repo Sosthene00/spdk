@@ -100,8 +100,10 @@ pub struct SweepDiscovery {
     /// Hash of the confirming block, fetched from the backend's own data path
     /// (never a bare external-URL height, D3/D4). `None` for mempool batches.
     pub block_hash: Option<BlockHash>,
-    /// Discovered `(txid, vout)` pairs in this batch.
-    pub outputs: Vec<(Txid, u32)>,
+    /// Discovered outputs with their spend material (WI-1/D-C): each entry
+    /// is `(txid, vout, DiscoveredOutput)` — the spendable payload the
+    /// emitted events carry.
+    pub outputs: Vec<(Txid, u32, DiscoveredOutput)>,
 }
 
 /// A hash-attested discovery held inside the depth buffer (D5): it confirms
@@ -110,6 +112,9 @@ pub struct SweepDiscovery {
 struct PendingConfirm {
     txid: Txid,
     vout: u32,
+    /// Spend material of the held discovery (WI-1/D-C); rides the buffer so
+    /// the drained `Confirmed` is spendable.
+    output: DiscoveredOutput,
     block_hash: BlockHash,
     height: u32,
 }
@@ -243,6 +248,7 @@ impl FrigateAdapter {
                 vout: pending.vout,
                 block_hash: Some(pending.block_hash),
                 confirmation_depth: self.depth_of(pending.height),
+                spend: Some(pending.output),
             }));
             self.owned_rows.push(OwnedOutputRow {
                 txid: pending.txid,
@@ -398,14 +404,15 @@ impl FrigateAdapter {
     pub fn on_sweep_discovery(&mut self, discovery: &SweepDiscovery) -> Vec<MonitorEvent> {
         if discovery.height == 0 {
             let mut events = Vec::with_capacity(discovery.outputs.len());
-            for &(txid, vout) in &discovery.outputs {
-                if !self.unconfirmed.contains(&(txid, vout)) {
-                    self.unconfirmed.push((txid, vout));
+            for (txid, vout, output) in &discovery.outputs {
+                if !self.unconfirmed.contains(&(*txid, *vout)) {
+                    self.unconfirmed.push((*txid, *vout));
                     events.push(MonitorEvent::Unconfirmed(OutputEvent {
-                        txid,
-                        vout,
+                        txid: *txid,
+                        vout: *vout,
                         block_hash: None,
                         confirmation_depth: 0,
+                        spend: Some(output.clone()),
                     }));
                 }
             }
@@ -456,45 +463,47 @@ impl FrigateAdapter {
         self.note_height(discovery.height);
         let mut events = self.drain_deep();
         let depth = self.depth_of(discovery.height);
-        for &(txid, vout) in &discovery.outputs {
+        for (txid, vout, output) in &discovery.outputs {
             if !self.confirms(discovery.height) {
                 // D5: held inside the depth buffer — nothing is committed
                 // (no event, no row, no dedup memo, no checkpoint); a later
                 // fold or re-sweep confirms it under this same hash once it
-                // is deep.
-                if !self.confirmed_seen.contains(&(txid, vout))
+                // is deep. The spend material rides the buffer (WI-1/D-C).
+                if !self.confirmed_seen.contains(&(*txid, *vout))
                     && !self
                         .pending_confirms
                         .iter()
-                        .any(|pending| (pending.txid, pending.vout) == (txid, vout))
+                        .any(|pending| pending.txid == *txid && pending.vout == *vout)
                 {
                     self.pending_confirms.push(PendingConfirm {
-                        txid,
-                        vout,
+                        txid: *txid,
+                        vout: *vout,
                         block_hash,
                         height: discovery.height,
+                        output: output.clone(),
                     });
                 }
                 continue;
             }
-            if !self.confirmed_seen.insert((txid, vout)) {
+            if !self.confirmed_seen.insert((*txid, *vout)) {
                 continue;
             }
             // Unconfirmed→Confirmed conversion happens ONLY here, inside a
             // history-sweep fold (CONTRACT rule 2); the candidate is drained.
-            if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (txid, vout)) {
+            if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (*txid, *vout)) {
                 self.unconfirmed.remove(pos);
             }
             events.push(MonitorEvent::Confirmed(OutputEvent {
-                txid,
-                vout,
+                txid: *txid,
+                vout: *vout,
                 block_hash: Some(block_hash),
                 confirmation_depth: depth,
+                spend: Some(output.clone()),
             }));
             // D5 reserved schema: anchor the row at its confirming block.
             self.owned_rows.push(OwnedOutputRow {
-                txid,
-                vout,
+                txid: *txid,
+                vout: *vout,
                 block_hash,
                 block_height: discovery.height,
                 state: OutputState::Confirmed,
@@ -1081,9 +1090,9 @@ async fn fold_single_history_entry(
         .await?;
     }
 
-    let outputs: Vec<(Txid, u32)> = discovered
-        .keys()
-        .map(|outpoint| (outpoint.txid, outpoint.vout))
+    let outputs: Vec<(Txid, u32, DiscoveredOutput)> = discovered
+        .into_iter()
+        .map(|(outpoint, output)| (outpoint.txid, outpoint.vout, output))
         .collect();
     for event in state.adapter.on_sweep_discovery(&SweepDiscovery {
         height,
@@ -1455,14 +1464,6 @@ impl ChainMonitorCore for FrigateCore {
     }
 }
 
-/// The tweak of a discovered output arrives as a `Scalar` on the scanner
-/// surface; the unified layer carries it as the matching `PublicKey`.
-fn tweak_public_key(scalar: &bitcoin::secp256k1::Scalar) -> PublicKey {
-    let secret =
-        SecretKey::from_slice(&scalar.to_be_bytes()).expect("scalar is a valid secret key");
-    PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::signing_only(), &secret)
-}
-
 struct CoreStream<'a> {
     client: &'a AsyncMutex<FrigateClient>,
     driver: &'a AsyncMutex<FrigateWorker>,
@@ -1611,7 +1612,9 @@ async fn enqueue_core_history(
                 matched_outputs.push(MatchedOutput {
                     txid: outpoint.txid,
                     vout: outpoint.vout,
-                    tweak: tweak_public_key(&output.tweak),
+                    // WI-1/D-C: the real spend material flows through — no
+                    // `PublicKey` conversion that loses the spendable scalar.
+                    spend: Some(output),
                 });
             }
         }
@@ -1730,12 +1733,24 @@ mod tests {
     fn discovery(
         height: u32,
         block_hash: Option<BlockHash>,
-        outputs: Vec<(Txid, u32)>,
+        outputs: Vec<(Txid, u32, DiscoveredOutput)>,
     ) -> SweepDiscovery {
         SweepDiscovery {
             height,
             block_hash,
             outputs,
+        }
+    }
+
+    /// A `DiscoveredOutput` fixture carrying no real spend arithmetic.
+    fn discovered() -> DiscoveredOutput {
+        DiscoveredOutput {
+            txout: bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            },
+            tweak: bitcoin::secp256k1::Scalar::ONE,
+            label: None,
         }
     }
 
@@ -1762,7 +1777,7 @@ mod tests {
         let events = adapter.on_sweep_discovery(&discovery(
             5,
             Some(hash(5)),
-            vec![(txid(1), 0), (txid(1), 1)],
+            vec![(txid(1), 0, discovered()), (txid(1), 1, discovered())],
         ));
         assert_eq!(events.len(), 2, "one Confirmed per discovered outpoint");
         for (idx, event) in events.iter().enumerate() {
@@ -1779,20 +1794,20 @@ mod tests {
 
         // Below the checkpoint: already reflected in it, never re-emitted.
         assert_eq!(
-            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(2), 0)])),
+            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(2), 0, discovered())])),
             []
         );
         assert_eq!(adapter.checkpoint(), (h(5), hash(5)), "no regression");
 
         // Re-delivered history is idempotent (no duplicate Confirmed).
         assert_eq!(
-            adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0)])),
+            adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0, discovered())])),
             []
         );
 
         // A confirmed height without a backend-attested hash reports a fact
         // and emits nothing (D3/D4).
-        let events = adapter.on_sweep_discovery(&discovery(6, None, vec![(txid(3), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(6, None, vec![(txid(3), 0, discovered())]));
         assert!(
             matches!(
                 &events[0],
@@ -1814,18 +1829,18 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
 
         assert_eq!(
-            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0)])),
+            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0, discovered())])),
             []
         );
         assert_eq!(adapter.checkpoint(), (h(5), hash(5)));
 
-        let events = adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(2), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(2), 0, discovered())]));
         assert!(matches!(
             &events[0],
             MonitorEvent::Confirmed(output) if output.txid == txid(2) && output.block_hash == Some(hash(5))
         ));
 
-        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(3), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(3), 0, discovered())]));
         assert!(matches!(
             &events[0],
             MonitorEvent::Confirmed(output) if output.txid == txid(3) && output.block_hash == Some(hash(6))
@@ -1842,7 +1857,11 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
 
         let events =
-            adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0), (txid(1), 0)]));
+            adapter.on_sweep_discovery(&discovery(
+                0,
+                None,
+                vec![(txid(1), 0, discovered()), (txid(1), 0, discovered())],
+            ));
         assert_eq!(events.len(), 1, "duplicate candidate deduped");
         match &events[0] {
             MonitorEvent::Unconfirmed(output) => {
@@ -1860,7 +1879,7 @@ mod tests {
         assert_eq!(adapter.unconfirmed(), &[(txid(1), 0)]);
 
         // Conversion only in a history sweep: the candidate confirms afterwards.
-        let events = adapter.on_sweep_discovery(&discovery(2, Some(hash(2)), vec![(txid(1), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(2, Some(hash(2)), vec![(txid(1), 0, discovered())]));
         match &events[0] {
             MonitorEvent::Confirmed(output) => {
                 assert_eq!(output.block_hash, Some(hash(2)));
@@ -1879,7 +1898,7 @@ mod tests {
     #[test]
     fn confirmed_before_spent_on_same_block_spend() {
         let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
-        adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0)]));
+        adapter.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0, discovered())]));
 
         let blk = BlockDataBundle {
             height: h(2),
@@ -1888,7 +1907,7 @@ mod tests {
             matched_outputs: vec![MatchedOutput {
                 txid: txid(1),
                 vout: 0,
-                tweak: pubkey(1),
+                spend: None,
             }],
             matched_inputs: vec![MatchedInput {
                 outpoint: outpoint(1, 0),
@@ -1927,12 +1946,12 @@ mod tests {
                 MatchedOutput {
                     txid: txid(1),
                     vout: 0,
-                    tweak: pubkey(1),
+                    spend: None,
                 },
                 MatchedOutput {
                     txid: txid(1),
                     vout: 1,
-                    tweak: pubkey(1),
+                    spend: None,
                 },
             ],
             matched_inputs: vec![
@@ -1994,7 +2013,7 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
         // Confirmed discovery at 6 (advances the checkpoint) + a derived
         // spend anchored at 7.
-        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
         assert_eq!(events.len(), 1);
         adapter.record_spend(&spend(1, 0, 2, 7), 7);
         assert_eq!(adapter.owned_rows.len(), 2);
@@ -2077,7 +2096,7 @@ mod tests {
 
         // Block 100 folds with the observed tip at 100: 1 conf < 6 → held.
         let events =
-            adapter.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0)]));
+            adapter.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
         assert!(
             events.is_empty(),
             "shallow discovery must be held, got {events:?}"
@@ -2108,7 +2127,7 @@ mod tests {
         // The fifth subsequent block (tip 105) makes block 100 exactly 6
         // deep: the held discovery confirms under its own hash.
         let events =
-            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0)]));
+            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0, discovered())]));
         assert_eq!(
             events.len(),
             1,
@@ -2135,7 +2154,7 @@ mod tests {
         // The tip-block discovery is itself shallow: held (dedup of the
         // already-confirmed key is separate from the hold queue).
         let events =
-            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0)]));
+            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0, discovered())]));
         assert!(events.is_empty(), "tip-block discovery stays held");
     }
 
@@ -2154,7 +2173,7 @@ mod tests {
             matched_outputs: vec![MatchedOutput {
                 txid: txid(1),
                 vout: 0,
-                tweak: pubkey(1),
+                spend: None,
             }],
             matched_inputs: vec![MatchedInput {
                 outpoint: outpoint(1, 0),
@@ -2209,7 +2228,7 @@ mod tests {
         // Shallow at tip 6: held.
         assert!(
             adapter
-                .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0)]))
+                .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]))
                 .is_empty()
         );
 
@@ -2232,7 +2251,7 @@ mod tests {
 
         // ...and the re-delivered height-6 discovery (new chain's hash) is
         // now 6 deep: it confirms under the POST-reorg hash only.
-        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(9)), vec![(txid(1), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(9)), vec![(txid(1), 0, discovered())]));
         assert_eq!(
             events.len(),
             1,
@@ -2258,7 +2277,7 @@ mod tests {
         // Held at the live tip (1 conf < 6).
         assert!(
             adapter
-                .on_sweep_discovery(&discovery(11, Some(hash(11)), vec![(txid(1), 0)]))
+                .on_sweep_discovery(&discovery(11, Some(hash(11)), vec![(txid(1), 0, discovered())]))
                 .is_empty()
         );
         // Tip candidates record the observed chain (12 becomes the fork anchor).
@@ -2282,7 +2301,7 @@ mod tests {
         // (18) must die with the chain: against the surviving chain (<= 11)
         // the re-delivered discovery at 12 is only 2 deep — HELD, never
         // confirmed against the dead tip's 7.
-        let events = adapter.on_sweep_discovery(&discovery(12, Some(hash(52)), vec![(txid(2), 0)]));
+        let events = adapter.on_sweep_discovery(&discovery(12, Some(hash(52)), vec![(txid(2), 0, discovered())]));
         assert!(
             events.is_empty(),
             "post-fork discovery is held against the surviving chain, got {events:?}"
@@ -2319,7 +2338,7 @@ mod tests {
             .expect("honest tip observation");
         assert!(
             adapter
-                .on_sweep_discovery(&discovery(9, Some(hash(9)), vec![(txid(1), 0)]))
+                .on_sweep_discovery(&discovery(9, Some(hash(9)), vec![(txid(1), 0, discovered())]))
                 .is_empty(),
             "a 2-conf discovery is held inside the depth buffer"
         );
@@ -2359,6 +2378,122 @@ mod tests {
                 if s.spent_outpoint == outpoint(1, 0) && s.confirmation_depth == 1),
             "second event must be the held Spent with its truthful depth, got {:?}",
             events[1]
+        );
+    }
+
+    // ---- WI-1 / D-C (CM2): the Confirmed payload is spendable material ----
+
+    /// WI-1/D-C acceptance: a fabricated payment round-trips through the
+    /// adapter's history-sweep fold and the emitted `Confirmed` carries the
+    /// spend material — the tweak `Scalar`, the `TxOut` and the optional
+    /// `Label` — from which the wallet alone derives a spending key matching
+    /// the output script.
+    #[test]
+    fn confirmed_event_carries_spendable_output_material() {
+        use bitcoin::absolute::LockTime;
+        use bitcoin::secp256k1::Secp256k1;
+        use bitcoin::transaction::{TxIn, Version};
+        use bitcoin::{Amount, ScriptBuf, Sequence, TxOut, Witness};
+        use silentpayments::receiving::Label;
+        use silentpayments::utils::sending::PartialSecret;
+        use silentpayments::{SilentPaymentKeyMaterial, SpVersion};
+
+        let secp = Secp256k1::new();
+        let b_scan = SecretKey::from_slice(&[7u8; 32]).expect("sk");
+        let b_spend = SecretKey::from_slice(&[9u8; 32]).expect("sk");
+        let sp_receiver = SpReceiver::new(
+            SpVersion::ZERO,
+            b_scan.public_key(&secp),
+            b_spend.public_key(&secp),
+            Label::new(b_scan, 0),
+            silentpayments::Network::Regtest,
+        )
+        .expect("receiver");
+
+        // Sender side: one silent payment to the wallet (the scenario
+        // matrix's `fabricate_payment` recipe).
+        let tweak = SecretKey::from_slice(&[11u8; 32]).expect("sk");
+        let partial = PartialSecret::from_slice(&tweak.secret_bytes()).expect("partial");
+        let material = SilentPaymentKeyMaterial::new(
+            SpVersion::ZERO,
+            b_scan.public_key(&secp),
+            b_spend.public_key(&secp),
+        );
+        let mut outputs = silentpayments::sending::generate_recipient_pubkeys([material], partial)
+            .expect("outputs");
+        let out_key = outputs.remove(&material).expect("output").remove(0);
+        // Raw P2TR-looking script: OP_1 <32-byte output key> (no BIP-86
+        // tweak — the silent-payment output key itself).
+        let mut script_bytes = vec![0x51u8, 0x20];
+        script_bytes.extend_from_slice(&out_key.serialize());
+        let script = ScriptBuf::from_bytes(script_bytes);
+        let payment = bitcoin::Transaction {
+            version: Version::non_standard(2),
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::default(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: script.clone(),
+            }],
+        };
+        let payment_txid = payment.compute_txid();
+
+        // Receiver side (the real scanner path): derive the
+        // `DiscoveredOutput` the network glue hands the adapter.
+        let mut discovered = process_outputs(
+            &payment,
+            &b_scan,
+            &sp_receiver,
+            &tweak.public_key(&secp),
+        )
+        .expect("scan");
+        assert_eq!(discovered.len(), 1, "the fabricated payment is ours");
+        let outpoint = OutPoint::new(payment_txid, 0);
+        let discovered = discovered.remove(&outpoint).expect("discovered output");
+
+        // Round-trip through the adapter's history-sweep fold.
+        let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
+        let events = adapter.on_sweep_discovery(&SweepDiscovery {
+            height: 5,
+            block_hash: Some(hash(5)),
+            outputs: vec![(payment_txid, 0, discovered)],
+        });
+
+        let confirmed = events
+            .iter()
+            .find_map(|event| match event {
+                MonitorEvent::Confirmed(output) if output.txid == payment_txid => Some(output),
+                _ => None,
+            })
+            .expect("the payment confirms");
+        let spend = confirmed
+            .spend
+            .as_ref()
+            .expect("Confirmed carries the spendable output material (WI-1/D-C)");
+        assert_eq!(
+            spend.txout, payment.output[0],
+            "the TxOut round-trips through the event payload"
+        );
+        assert!(spend.label.is_none(), "no label on this payment");
+
+        // The wallet derives the spending key from the event payload alone:
+        // spend_sk = b_spend + tweak, and its x-only key must equal the
+        // output key embedded in the script.
+        let spend_sk = b_spend.add_tweak(&spend.tweak).expect("spend key");
+        assert_eq!(
+            spend_sk.public_key(&secp).x_only_public_key().0,
+            out_key,
+            "the emitted tweak scalar derives the output script key"
+        );
+        assert_eq!(
+            spend_sk.public_key(&secp).x_only_public_key().0.serialize(),
+            script.as_bytes()[2..],
+            "the derived key matches the output script"
         );
     }
 }

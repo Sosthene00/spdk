@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::absolute::Height;
-use bitcoin::constants::ChainHash;
-use bitcoin::{BlockHash, Network, Txid};
+use bitcoin::{BlockHash, Txid};
 use electrum_streaming_client::response::{
     FullTx, HeaderResp, HeadersSubscribeResp, SpSubscribeResp,
 };
@@ -56,7 +55,6 @@ macro_rules! retry_request {
     }};
 }
 
-#[expect(unused, reason = "worker is used to keep the connection alive")]
 pub struct FrigateClient {
     pub client: AsyncClient,
     pub events: UnboundedReceiver<Event>,
@@ -65,7 +63,6 @@ pub struct FrigateClient {
     /// `.await`, and `&T: Send` requires `T: Sync`. The worker is taken out
     /// before it is polled; the lock is never held across an await.
     worker: Mutex<Option<FrigateWorker>>,
-    protocol_version: String,
     /// Cumulative `get_transaction` calls whose request retries were all
     /// exhausted on this connection; successful fetches do NOT reset it, so
     /// intermittent failures count toward the scanner's broken-connection
@@ -139,7 +136,7 @@ impl FrigateClient {
             .unwrap()
             .take()
             .expect("fresh FrigateClient always holds its worker");
-        let protocol_version = Self::drive_worker(
+        Self::drive_worker(
             &mut worker,
             negotiate_version(&client.client, request_timeout),
         )
@@ -148,7 +145,6 @@ impl FrigateClient {
             FrigateError::Connection(format!("connection ended during version handshake: {err}"))
         })??;
         *client.worker.lock().unwrap() = Some(worker);
-        client.protocol_version = protocol_version;
 
         Ok(client)
     }
@@ -194,9 +190,19 @@ impl FrigateClient {
             .iter()
             .cloned()
             .collect::<rustls::RootCertStore>();
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        // The workspace pins rustls to the ring provider (root Cargo.toml:
+        // reqwest already enables rustls/ring, and a second provider feature
+        // would make the default builder panic). ring's default_provider is
+        // deprecated upstream for missing post-quantum support; the
+        // trade-off is accepted for this connection.
+        #[expect(deprecated)]
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports the safe default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
 
         let server_name = ServerName::try_from(server_name.to_owned()).map_err(|err| {
@@ -226,7 +232,6 @@ impl FrigateClient {
             events,
             worker: Mutex::new(Some(Box::pin(worker))),
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
-            protocol_version: String::new(),
             tx_fetch_failures_total: AtomicU32::new(0),
         }
     }
@@ -236,11 +241,6 @@ impl FrigateClient {
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
-    }
-
-    /// Protocol version negotiated with the server during [`Self::connect`].
-    pub fn version(&self) -> &str {
-        &self.protocol_version
     }
 
     /// Extracts the worker future so a caller can poll it alongside its own
@@ -276,29 +276,6 @@ impl FrigateClient {
     /// were all exhausted on this connection (never reset by a success).
     pub fn total_tx_fetch_failures(&self) -> u32 {
         self.tx_fetch_failures_total.load(Ordering::Relaxed)
-    }
-
-    /// Returns the network this server is following.
-    ///
-    /// Identified from the genesis hash in `server.features`. Only the networks known to
-    /// rust-bitcoin are recognized: mainnet, testnet3, testnet4, the default signet, and regtest.
-    /// A custom signet genesis hash is rejected.
-    ///
-    /// NOTE: frigate <= 1.4.1 servers reject `server.features` with an internal error, so
-    /// this call fails against them; the scanner does not use it.
-    pub async fn network(&self) -> Result<Network> {
-        let res = timeout(
-            self.request_timeout,
-            self.client.send_request(request::Features),
-        )
-        .await
-        .map_err(|_| FrigateError::Timeout("Features request timed out".to_owned()))?
-        .map_err(|e| FrigateError::Request(format!("Features request failed: {e}")))?;
-
-        let chain_hash = ChainHash::from_genesis_block_hash(res.genesis_hash);
-        Network::from_chain_hash(chain_hash).ok_or_else(|| {
-            FrigateError::Request(format!("unrecognized genesis hash {}", res.genesis_hash))
-        })
     }
 
     /// Returns the height, hash and header of the chain tip.
@@ -366,16 +343,6 @@ impl FrigateClient {
 
         info!("Subscribed to silent payment address: {res:?}");
         Ok(res)
-    }
-
-    pub async fn unsubscribe(&self, unsub_req: request::SpUnsubscribe) -> Result<()> {
-        let res = timeout(self.request_timeout, self.client.send_request(unsub_req))
-            .await
-            .map_err(|_| FrigateError::Timeout("Unsubscribe request timed out".to_owned()))?
-            .map_err(|e| FrigateError::Request(format!("Unsubscribe request failed: {e}")))?;
-
-        info!("Unsubscribed to silent payment address: {res:?}");
-        Ok(())
     }
 
     /// Subscribes to `script_hash`, retrying transient failures.

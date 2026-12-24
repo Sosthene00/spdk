@@ -70,14 +70,7 @@ fn confirmed_before_spent_on_same_block_spend() {
         vec![MatchedOutput {
             txid: dummy_txid(1),
             vout: 0,
-            tweak: {
-                let sk = bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32])
-                    .expect("valid secret key");
-                bitcoin::secp256k1::PublicKey::from_secret_key(
-                    &bitcoin::secp256k1::Secp256k1::signing_only(),
-                    &sk,
-                )
-            },
+            spend: None,
         }],
         vec![MatchedInput {
             outpoint,
@@ -116,14 +109,7 @@ fn spend_of_confirmed_output_emits_spent_only() {
         vec![MatchedOutput {
             txid: dummy_txid(3),
             vout: 1,
-            tweak: {
-                let sk = bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32])
-                    .expect("valid secret key");
-                bitcoin::secp256k1::PublicKey::from_secret_key(
-                    &bitcoin::secp256k1::Secp256k1::signing_only(),
-                    &sk,
-                )
-            },
+            spend: None,
         }],
         vec![MatchedInput {
             outpoint,
@@ -262,6 +248,7 @@ fn confirmed_out(byte: u8) -> MonitorEvent {
         vout: 0,
         block_hash: Some(dummy_hash()),
         confirmation_depth: 1,
+        spend: None,
     })
 }
 

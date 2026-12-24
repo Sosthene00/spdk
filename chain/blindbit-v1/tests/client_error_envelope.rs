@@ -35,7 +35,7 @@ fn filter_body() -> String {
 }
 
 fn backend(port: u16) -> BlindbitBackend {
-    BlindbitBackend::new(&format!("http://127.0.0.1:{port}")).expect("backend")
+    BlindbitBackend::new_from_url(&format!("http://127.0.0.1:{port}")).expect("backend")
 }
 
 fn range() -> std::ops::RangeInclusive<Height> {

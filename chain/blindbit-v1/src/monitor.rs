@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use bitcoin::absolute::Height;
 use bitcoin::hashes::Hash as _;
 use bitcoin::blockdata::constants::genesis_block;
-use bitcoin::secp256k1::{Parity, PublicKey, XOnlyPublicKey};
+use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
 use futures::{Stream, StreamExt as _, stream};
 use spdk_core::chain::{ChainBackend as _, UtxoData};
@@ -345,11 +345,14 @@ impl BlindbitMonitor {
             .map(|utxo| MatchedOutput {
                 txid: utxo.txid,
                 vout: utxo.vout,
-                // The blindbit wire attests *that* the output key matched a
-                // scan candidate, not the tweak arithmetic; the matched
-                // candidate key (lifted at even parity) is reported as the
-                // match identifier.
-                tweak: even_parity(&utxo.output_key),
+                // WI-1/D-C: the blindbit wire attests *that* the output key
+                // matched a scan candidate, but carries no tweak arithmetic —
+                // no spend material is fabricated (the old `PublicKey` tweak
+                // — here the even-parity output key, elsewhere the
+                // unrecoverable public point — had a different meaning per
+                // backend and is gone). The shared matcher (WI-6) restores
+                // real spend material on this path.
+                spend: None,
             })
             .collect())
     }
@@ -441,13 +444,6 @@ impl ChainMonitorCore for BlindbitMonitor {
     }
 }
 
-/// Lift an x-only key to a [`PublicKey`] at even parity. Used only as a
-/// match identifier (see [`BlindbitMonitor::matched_outputs`]); blindbit's
-/// wire does not expose tweak parity.
-fn even_parity(key: &XOnlyPublicKey) -> PublicKey {
-    PublicKey::from_x_only_public_key(*key, Parity::Even)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -458,7 +454,7 @@ mod tests {
 
     use bitcoin::absolute::Height;
     use bitcoin::hashes::Hash as _;
-    use bitcoin::secp256k1::{PublicKey, XOnlyPublicKey};
+    use bitcoin::secp256k1::XOnlyPublicKey;
     use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
     use futures::StreamExt as _;
     use spdk_core::monitor::{ChainError, ChainMonitorCore as _};
@@ -750,9 +746,6 @@ mod tests {
             0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
             0x16, 0xf8, 0x17, 0x98,
         ];
-        let mut compressed = vec![0x02u8];
-        compressed.extend_from_slice(&key_bytes);
-        let scan_key = PublicKey::from_slice(&compressed).expect("key");
         let out_txid = Txid::from_byte_array([0xaa; 32]);
         let owned = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 3);
         let hash_a: BlockHash = HASH_A.parse().expect("hash");
@@ -801,9 +794,10 @@ mod tests {
         );
         assert_eq!(bundle.matched_outputs[0].txid, out_txid);
         assert_eq!(bundle.matched_outputs[0].vout, 0);
-        assert_eq!(
-            bundle.matched_outputs[0].tweak, scan_key,
-            "matched candidate key reported as the match identifier"
+        assert!(
+            bundle.matched_outputs[0].spend.is_none(),
+            "blindbit attests the match only: no spend material is fabricated \
+             (the per-backend PublicKey tweak is gone; WI-6 restores real material)"
         );
         assert_eq!(bundle.matched_inputs.len(), 1, "spend mapped");
         assert_eq!(bundle.matched_inputs[0].outpoint, owned);
