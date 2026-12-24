@@ -33,7 +33,7 @@ use std::pin::Pin;
 use crate::client::{FrigateClient, FrigateWorker};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
-use bitcoin::{BlockHash, Network, OutPoint, Txid};
+use bitcoin::{BlockHash, Network, OutPoint, ScriptBuf, Txid};
 use electrum_streaming_client::notification::{Notification, SpNotification};
 use electrum_streaming_client::response::TxTweak;
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
@@ -126,6 +126,11 @@ pub struct FrigateAdapter {
     checkpoint: (Height, BlockHash),
     /// Mempool candidates awaiting confirmation, in discovery order.
     unconfirmed: Vec<(Txid, u32)>,
+    /// WI-4 (t2 parity): the spendable material of the mempool candidates in
+    /// `unconfirmed`, so a history-inspection conversion can emit the
+    /// candidate's payload without re-deriving it. Membership truth lives in
+    /// `unconfirmed`; entries here are removed with it.
+    unconfirmed_material: HashMap<(Txid, u32), DiscoveredOutput>,
     /// Already-confirmed discoveries (dedup across repeated history
     /// notifications: idempotent re-sweeps, no duplicate `Confirmed` events).
     confirmed_seen: HashSet<(Txid, u32)>,
@@ -167,6 +172,7 @@ impl FrigateAdapter {
         Self {
             checkpoint,
             unconfirmed: Vec::new(),
+            unconfirmed_material: HashMap::new(),
             confirmed_seen: HashSet::new(),
             observed_blocks: BTreeMap::new(),
             owned_rows: Vec::new(),
@@ -242,6 +248,7 @@ impl FrigateAdapter {
             }
             if let Some(pos) = self.unconfirmed.iter().position(|&k| k == key) {
                 self.unconfirmed.remove(pos);
+                self.unconfirmed_material.remove(&key);
             }
             events.push(MonitorEvent::Confirmed(OutputEvent {
                 txid: pending.txid,
@@ -453,6 +460,8 @@ impl FrigateAdapter {
             for (txid, vout, output) in &discovery.outputs {
                 if !self.unconfirmed.contains(&(*txid, *vout)) {
                     self.unconfirmed.push((*txid, *vout));
+                    self.unconfirmed_material
+                        .insert((*txid, *vout), output.clone());
                     events.push(MonitorEvent::Unconfirmed(OutputEvent {
                         txid: *txid,
                         vout: *vout,
@@ -538,6 +547,7 @@ impl FrigateAdapter {
             // history-sweep fold (CONTRACT rule 2); the candidate is drained.
             if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (*txid, *vout)) {
                 self.unconfirmed.remove(pos);
+                self.unconfirmed_material.remove(&(*txid, *vout));
             }
             events.push(MonitorEvent::Confirmed(OutputEvent {
                 txid: *txid,
@@ -628,6 +638,7 @@ impl FrigateAdapter {
                         .position(|&key| key == (output.txid, output.vout))
                     {
                         self.unconfirmed.remove(pos);
+                        self.unconfirmed_material.remove(&(output.txid, output.vout));
                     }
                     // D5 reserved schema: anchor the row at its block.
                     self.owned_rows.push(OwnedOutputRow {
@@ -657,6 +668,95 @@ impl FrigateAdapter {
         if block.height > self.checkpoint.0 {
             self.checkpoint = (block.height, block.block_hash);
         }
+        events
+    }
+
+    /// WI-4 (t2 parity): does `txid` carry an OWNED mempool candidate?
+    #[must_use]
+    pub fn has_unconfirmed_candidate(&self, txid: Txid) -> bool {
+        self.unconfirmed.iter().any(|&(candidate, _)| candidate == txid)
+    }
+
+    /// WI-4 (t2 parity): a script-history inspection found `txid` — an OWNED
+    /// mempool candidate — confirmed at `height` under the backend-attested
+    /// `block_hash` (the tx confirmed between the subscribe response and the
+    /// inspection). Converts EVERY candidate vout of the tx (the dual-
+    /// outpoint shape converts whole) through the same D5 depth gate as the
+    /// discovery fold: a deep conversion emits `Confirmed` (the
+    /// unconfirmed→confirmed conversion happens only on a history-sweep
+    /// surface, CONTRACT rule 2); a shallow one is held with the buffer and
+    /// releases once the observed tip makes it deep. Never moves the
+    /// checkpoint backward: a candidate confirming below the checkpoint still
+    /// converts (the consumer never received its `Confirmed`), it just does
+    /// not re-commit the height.
+    pub fn on_candidate_confirmation(
+        &mut self,
+        txid: Txid,
+        height: u32,
+        block_hash: BlockHash,
+    ) -> Vec<MonitorEvent> {
+        let candidates: Vec<(u32, DiscoveredOutput)> = self
+            .unconfirmed
+            .iter()
+            .filter(|&&(candidate, _)| candidate == txid)
+            .filter_map(|&(_, vout)| {
+                self.unconfirmed_material
+                    .get(&(txid, vout))
+                    .map(|output| (vout, output.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        self.note_height(height);
+        let mut events = self.drain_deep();
+        let depth = self.depth_of(height);
+        for (vout, output) in candidates {
+            if !self.confirms(height) {
+                // D5: held inside the depth buffer — the conversion releases
+                // once deep (its material rides the buffer).
+                if !self.confirmed_seen.contains(&(txid, vout))
+                    && !self
+                        .pending_confirms
+                        .iter()
+                        .any(|pending| pending.txid == txid && pending.vout == vout)
+                {
+                    self.pending_confirms.push(PendingConfirm {
+                        txid,
+                        vout,
+                        output,
+                        block_hash,
+                        height,
+                    });
+                }
+                continue;
+            }
+            if !self.confirmed_seen.insert((txid, vout)) {
+                continue;
+            }
+            if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (txid, vout)) {
+                self.unconfirmed.remove(pos);
+                self.unconfirmed_material.remove(&(txid, vout));
+            }
+            events.push(MonitorEvent::Confirmed(OutputEvent {
+                txid,
+                vout,
+                block_hash: Some(block_hash),
+                confirmation_depth: depth,
+                spend: Some(output),
+            }));
+            // D5 reserved schema: anchor the row at its confirming block.
+            self.owned_rows.push(OwnedOutputRow {
+                txid,
+                vout,
+                block_hash,
+                block_height: height,
+                state: OutputState::Confirmed,
+            });
+        }
+        // D-G: spends held behind this fold's conversions release now,
+        // appended after them (Confirmed-before-Spent across the gate).
+        self.release_held_spends(&mut events);
         events
     }
 
@@ -761,6 +861,14 @@ pub struct FrigateMonitor {
     sp_receiver: SpReceiver,
     labels: Option<Vec<u32>>,
     caps: CapabilitySet,
+    /// Outputs of earlier runs of this wallet (script → outpoints): the
+    /// counterpart of the scanner's `previous_outputs` (WI-4). Kept on the
+    /// monitor across streams and grown by every stream's discoveries; a
+    /// consumer reconnecting from a checkpoint passes the persisted set back
+    /// to [`FrigateMonitor::connect`] so outputs confirmed below the
+    /// checkpoint are re-subscribed and their history re-swept — their
+    /// offline spends surface as `Spent` after the reconnect (N4).
+    tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
     adapter: FrigateAdapter,
     swept: bool,
 }
@@ -782,11 +890,24 @@ impl FrigateMonitor {
     /// cross-check the capability stays undeclared. A resume from a committed
     /// checkpoint is this same connect path (the consumer re-connects and
     /// re-sweeps from [`ChainMonitor::checkpoint`], D6).
+    ///
+    /// `tracked_outputs` (WI-4) is the counterpart of the scanner's
+    /// `previous_outputs`: the outputs (script → outpoints) of earlier runs
+    /// of this wallet. They are re-subscribed at stream start and their
+    /// history swept once — frigate reports a script's pre-existing history
+    /// only in the subscribe response and does not re-notify it, so this is
+    /// the only chance to detect spends that happened while the wallet was
+    /// offline (N4). Consumers persist [`FrigateMonitor::tracked_outputs`]
+    /// across restarts and pass it back here.
+    // Mirrors the scanner's `new()` signature: the tracked-output set rides
+    // `connect` like the checkpoint does (WI-4).
+    #[expect(clippy::too_many_arguments)]
     pub async fn connect(
         host_url: String,
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
         labels: Option<Vec<u32>>,
+        tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
         checkpoint: (Height, BlockHash),
         expected_network: Network,
         cross_check: Option<&BitcoindRpc>,
@@ -850,6 +971,7 @@ impl FrigateMonitor {
             sp_receiver,
             labels,
             caps,
+            tracked_outputs,
             adapter: FrigateAdapter::new(checkpoint),
             swept: false,
         })
@@ -862,6 +984,15 @@ impl FrigateMonitor {
     pub fn with_confirm_depth(mut self, depth: u32) -> Self {
         self.adapter = self.adapter.with_confirm_depth(depth);
         self
+    }
+
+    /// The tracked outputs (script → outpoints) accumulated by this monitor
+    /// across its streams (WI-4): persist them and pass them back to
+    /// [`FrigateMonitor::connect`] when reconnecting from a checkpoint, so
+    /// outputs confirmed below the checkpoint keep reporting spends (N4).
+    #[must_use]
+    pub const fn tracked_outputs(&self) -> &HashMap<ScriptBuf, HashSet<OutPoint>> {
+        &self.tracked_outputs
     }
 }
 
@@ -911,6 +1042,7 @@ impl ChainMonitor for FrigateMonitor {
             sp_receiver: self.sp_receiver.clone(),
             labels: self.labels.clone(),
             tracked_scripts: HashMap::new(),
+            tracked_outputs: &mut self.tracked_outputs,
             inspected_txids: HashMap::new(),
             retry_fetches: HashMap::new(),
             deferred_headers: Vec::new(),
@@ -939,6 +1071,11 @@ struct EventStream<'a> {
     sp_receiver: SpReceiver,
     labels: Option<Vec<u32>>,
     tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    /// WI-4: the monitor-owned persistent tracked set (script → outpoints),
+    /// shared `&mut` with the stream: every stream's discoveries accumulate
+    /// here, so the next stream (or a restart via
+    /// [`FrigateMonitor::tracked_outputs`]) re-subscribes and re-sweeps them.
+    tracked_outputs: &'a mut HashMap<ScriptBuf, HashSet<OutPoint>>,
     /// Fresh per stream BY DESIGN (CONTRACT rule 5): every reconnect re-sweep
     /// re-derives spend facts from pull; cross-stream dedup is consumer
     /// policy (rule 8). Do not hoist this into the monitor. The value is the
@@ -1137,18 +1274,19 @@ async fn fold_single_history_entry(
         }
     };
 
-    if height > 0 {
-        // Subscribe the discovered scripts so the push leg can report
-        // spends (push is an optimization; the pull re-sweep still
-        // works without it).
-        subscribe_outputs(
-            state.client,
-            driver,
-            &mut state.tracked_scripts,
-            &discovered,
-        )
-        .await?;
-    }
+    // Subscribe the discovered scripts (confirmed AND mempool candidates —
+    // WI-4/t2 parity: only the script history surface can convert a
+    // candidate that confirmed between the subscribe response and the
+    // inspection) so the push leg can report spends and the end-of-sweep
+    // inspection covers them.
+    subscribe_outputs(
+        state.client,
+        driver,
+        &mut state.tracked_scripts,
+        state.tracked_outputs,
+        &discovered,
+    )
+    .await?;
 
     let outputs: Vec<(Txid, u32, DiscoveredOutput)> = discovered
         .into_iter()
@@ -1227,9 +1365,9 @@ async fn retry_pending_fetches(
     Ok(())
 }
 
-/// Pull re-sweep from the checkpoint: subscribe from `checkpoint().height` and
-/// fold history notifications until the backend reports progress `1.0`. Runs
-/// on startup AND on every reconnect (push is an optimization, pull is truth).
+/// Subscribe from `checkpoint().height` and fold history notifications
+/// until the backend reports progress `1.0`. Runs on startup AND on every
+/// reconnect (push is an optimization, pull is truth).
 async fn run_sweep(
     state: &mut EventStream<'_>,
     driver: &mut FrigateWorker,
@@ -1280,6 +1418,34 @@ async fn run_sweep(
         return Err(FrigateAdapter::disconnected(ChainError::SubscribeFailed {
             detail: format!("silent-payments subscribe failed: {e}"),
         }));
+    }
+
+    // WI-4: re-subscribe the outputs tracked from earlier runs/streams right
+    // after the silent-payments subscribe (the scanner's `previous_outputs`
+    // contract): they join `tracked_scripts`, so the end-of-sweep history
+    // inspection below sweeps their history — the subscribe response is the
+    // only surface reporting a script's pre-existing history, so this is the
+    // only chance to detect spends that happened while the wallet was offline
+    // (N4) — and the live leg keeps receiving their spend notifications. A
+    // refused subscription is terminal (t4 parity): the script is
+    // unrecoverable on this stream.
+    for (script, outpoints) in state.tracked_outputs.iter() {
+        let script_hash = ElectrumScriptHash::from(script.as_script());
+        state
+            .tracked_scripts
+            .entry(script_hash)
+            .or_default()
+            .extend(outpoints.iter().copied());
+        let subscribe_request = request::ScriptHashSubscribe { script_hash };
+        match drive(driver, state.client.scripthash_subscribe(subscribe_request)).await {
+            Err(err) => return Err(io_lost(&err)),
+            Ok(Err(err)) => {
+                return Err(FrigateAdapter::disconnected(ChainError::SubscribeFailed {
+                    detail: format!("scripthash.subscribe for {script_hash} refused: {err}"),
+                }));
+            }
+            Ok(Ok(_)) => {}
+        }
     }
 
     loop {
@@ -1424,6 +1590,40 @@ fn fold_headers(
     Ok(())
 }
 
+/// Fetch the backend-attested header for a history entry's confirming block
+/// and observe it (D5): the entry's own block is a backend data-path
+/// observation — it advances the depth tip and is continuity-checked, so the
+/// spend's confirmation depth (and a WI-4 candidate conversion's) is measured
+/// truthfully against the observed chain. Shared by the spend path and the
+/// candidate-conversion path of [`confirmed_spends`].
+async fn observe_history_block(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+    confirmed_at: u32,
+) -> Result<BlockHash, MonitorEvent> {
+    let header = match drive(driver, state.client.get_block_header(confirmed_at))
+        .await
+        .map_err(|err| io_lost(&err))?
+    {
+        Ok(header) => header,
+        Err(e) => {
+            return Err(FrigateAdapter::disconnected(ChainError::FetchFailed {
+                detail: format!("block header at height {confirmed_at} failed: {e}"),
+            }));
+        }
+    };
+    if let Err(e) = state.adapter.observe_block(BlockLink {
+        height: confirmed_at,
+        hash: header.header.block_hash(),
+        parent_hash: header.header.prev_blockhash,
+    }) {
+        return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+            detail: format!("D5 chain-continuity check failed at spend height {confirmed_at}: {e}"),
+        }));
+    }
+    Ok(header.header.block_hash())
+}
+
 /// Confirmed spends of the tracked outpoints for one script hash. Checks the
 /// COMPLETE tracked outpoint set for the script (fixture semantics) and
 /// reports the spending txid and the backend-attested block hash of each
@@ -1434,7 +1634,9 @@ async fn confirmed_spends(
     driver: &mut FrigateWorker,
     script_hash: ElectrumScriptHash,
 ) -> Result<Vec<SpendEvent>, MonitorEvent> {
-    let Some(tracked) = state.tracked_scripts.get(&script_hash) else {
+    // Cloned (small outpoint sets) so the helper calls below can take the
+    // whole `state` while the filter closures run.
+    let Some(tracked) = state.tracked_scripts.get(&script_hash).cloned() else {
         return Ok(Vec::new());
     };
 
@@ -1490,51 +1692,36 @@ async fn confirmed_spends(
                 })
             })?;
 
-        for input in &full_tx.tx.input {
-            if !tracked.contains(&input.previous_output) {
-                continue;
-            }
-            let block_hash = match drive(
-                driver,
-                state
-                    .client
-                    .get_block_header(confirmation_height.to_consensus_u32()),
-            )
-            .await
-            .map_err(|err| io_lost(&err))?
-            {
-                Ok(header) => {
-                    // The spend's own block is a backend data-path
-                    // observation (D5): it advances the depth tip and is
-                    // continuity-checked, so the spend's confirmation depth
-                    // is measured truthfully against the observed chain.
-                    if let Err(e) = state.adapter.observe_block(BlockLink {
-                        height: confirmation_height.to_consensus_u32(),
-                        hash: header.header.block_hash(),
-                        parent_hash: header.header.prev_blockhash,
-                    }) {
-                        return Err(FrigateAdapter::disconnected(ChainError::Consistency {
-                            detail: format!(
-                                "D5 chain-continuity check failed at spend height {}: {e}",
-                                confirmation_height.to_consensus_u32()
-                            ),
-                        }));
-                    }
-                    Some(header.header.block_hash())
-                }
-                Err(e) => {
-                    return Err(FrigateAdapter::disconnected(ChainError::FetchFailed {
-                        detail: format!(
-                            "block header at height {} failed: {e}",
-                            confirmation_height.to_consensus_u32()
-                        ),
-                    }));
-                }
-            };
+        // WI-4 (t2 parity): a history entry for an OWNED mempool candidate
+        // whose tx confirmed between the subscribe response and this
+        // inspection converts the candidate — the same history-sweep
+        // conversion surface as the discovery fold (CONTRACT rule 2). The
+        // header fetch below is shared with the spend path.
+        let is_candidate = state.adapter.has_unconfirmed_candidate(txid);
+        let spend_inputs: Vec<OutPoint> = full_tx
+            .tx
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .filter(|previous_output| tracked.contains(previous_output))
+            .collect();
+
+        if spend_inputs.is_empty() && !is_candidate {
+            state
+                .inspected_txids
+                .entry(script_hash)
+                .or_default()
+                .insert(txid, confirmed_at);
+            continue;
+        }
+
+        let block_hash = observe_history_block(state, driver, confirmed_at).await?;
+
+        for previous_output in spend_inputs {
             let spend = SpendEvent {
-                spent_outpoint: input.previous_output,
+                spent_outpoint: previous_output,
                 spent_by: txid,
-                block_hash,
+                block_hash: Some(block_hash),
                 // Real depth (N2): the spend's block measured against the
                 // observed tip — never a hardcoded 1.
                 confirmation_depth: state.adapter.depth_of(confirmed_at),
@@ -1544,6 +1731,18 @@ async fn confirmed_spends(
             state.adapter.record_spend(&spend, confirmed_at);
             spends.push(spend);
         }
+
+        // WI-4 (t2 parity): convert the confirmed candidate(s) of this tx.
+        // Pushed straight onto the pending queue so they precede the spend
+        // facts the caller folds via `on_spends` (Confirmed-before-Spent
+        // across the D-G gate).
+        if is_candidate {
+            let conversions = state
+                .adapter
+                .on_candidate_confirmation(txid, confirmed_at, block_hash);
+            state.pending.extend(conversions);
+        }
+
         state
             .inspected_txids
             .entry(script_hash)
@@ -1830,14 +2029,29 @@ fn io_chain(err: &std::io::Error) -> ChainError {
 ///
 /// The scanner's `subscribe_outputs` also sweeps history into `FrigateEvent`s.
 /// This monitor has its own tracking map and reports spends on the unified
-/// stream, so it only needs the subscribe half of that function.
+/// stream, so it only needs the subscribe half of that function. The
+/// outpoints accumulate into BOTH maps: the per-stream working set
+/// (`tracked_scripts`, hash-keyed, what the spend/inspection paths consult)
+/// and the monitor-owned persistent set (`tracked_outputs`, WI-4) that
+/// survives the stream.
+///
+/// Mempool candidates subscribe too (WI-4/t2 parity): frigate does not
+/// re-notify a mempool tx at confirmation, so only the script's history
+/// surface can convert the candidate later. A refused subscription is
+/// terminal (t4 parity): the script's pre-existing history rides only the
+/// subscribe response, so the script is unrecoverable on this stream.
 async fn subscribe_outputs(
     client: &FrigateClient,
     driver: &mut FrigateWorker,
     tracked_scripts: &mut HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
+    tracked_outputs: &mut HashMap<ScriptBuf, HashSet<OutPoint>>,
     discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
 ) -> Result<(), MonitorEvent> {
     for (outpoint, output) in discovered_outputs {
+        tracked_outputs
+            .entry(output.txout.script_pubkey.clone())
+            .or_default()
+            .insert(*outpoint);
         let script_hash = ElectrumScriptHash::from(output.txout.script_pubkey.as_script());
         let first_output_for_script = !tracked_scripts.contains_key(&script_hash);
         tracked_scripts
@@ -1853,7 +2067,9 @@ async fn subscribe_outputs(
         match drive(driver, client.scripthash_subscribe(request)).await {
             Err(err) => return Err(io_lost(&err)),
             Ok(Err(err)) => {
-                warn!("Unable to subscribe to script hash {script_hash}: {err}");
+                return Err(FrigateAdapter::disconnected(ChainError::SubscribeFailed {
+                    detail: format!("scripthash.subscribe for {script_hash} refused: {err}"),
+                }));
             }
             Ok(Ok(_)) => {}
         }

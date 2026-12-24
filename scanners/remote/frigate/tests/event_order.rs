@@ -62,11 +62,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// BIP-352 `send_and_receive_test_vectors.json`, entry 6 — same provenance as
 /// `vectors.rs` (receiving side, taproot-only inputs, no labels).
-const SCAN_PRIV_KEY_HEX: &str = "0f694e068028a717f8af6b9411f9a133dd3565258714cc226594b34db90c1f2c";
-const SPEND_PRIV_KEY_HEX: &str = "9d6ad855ce3417ef84e836892e5a56392bfba05fa5d97ccea30e266f540e08b3";
+pub const SCAN_PRIV_KEY_HEX: &str = "0f694e068028a717f8af6b9411f9a133dd3565258714cc226594b34db90c1f2c";
+pub const SPEND_PRIV_KEY_HEX: &str = "9d6ad855ce3417ef84e836892e5a56392bfba05fa5d97ccea30e266f540e08b3";
 const INPUT_PUB_KEY_SUM_HEX: &str =
     "038180a2125f9d6dd116e1a6139be4d72fd5057dab6aaabaa5654817c11baeb3ba";
-const EXPECTED_TWEAK_HEX: &str =
+pub const EXPECTED_TWEAK_HEX: &str =
     "02dc59cc8e8873b65c1dd5c416d4fbeb647372c329bd84a70c05b310e222e2c183";
 const GIVEN_OUTPUT_XONLY_HEX: &str =
     "de88bea8e7ffc9ce1af30d1132f910323c505185aec8eae361670421e749a1fb";
@@ -76,7 +76,7 @@ const VIN_TXIDS: [&str; 2] = [
 ];
 
 /// The fake chain: tip and the confirmation block for both scenarios.
-const BLOCK_N: u32 = 800_000;
+pub const BLOCK_N: u32 = 800_000;
 /// Where the scanner is told to start scanning.
 const SCAN_START: u32 = 799_000;
 
@@ -84,14 +84,14 @@ const SCAN_START: u32 = 799_000;
 /// and derives a hash; no proof-of-work is checked client-side.
 const GENESIS_HEADER_HEX: &str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
 
-fn hex_decode(hex: &str) -> Vec<u8> {
+pub fn hex_decode(hex: &str) -> Vec<u8> {
     (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex constant"))
         .collect()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         write!(out, "{byte:02x}").expect("writing to a String never fails");
@@ -119,13 +119,13 @@ fn input_hash_scalar(outpoints: &[OutPoint], a_sum: &PublicKey) -> Scalar {
 /// Builds the vector's funding transaction F (one P2TR output that scans as
 /// ours under the vector's tweak) and derives the oracle tweak, cross-checked
 /// against the vector's `expected.tweak`.
-fn funding_transaction() -> (Transaction, PublicKey) {
+pub fn funding_transaction() -> (Transaction, PublicKey) {
     funding_transaction_with_outputs(1)
 }
 
 /// Same as [`funding_transaction`], but the tx carries `outputs` IDENTICAL
 /// P2TR outputs (same script pubkey) — T3's dual-outpoint same-script shape.
-fn funding_transaction_with_outputs(outputs: usize) -> (Transaction, PublicKey) {
+pub fn funding_transaction_with_outputs(outputs: usize) -> (Transaction, PublicKey) {
     let outpoints: Vec<OutPoint> = VIN_TXIDS
         .iter()
         .map(|txid_hex| OutPoint {
@@ -177,7 +177,7 @@ fn funding_transaction_with_outputs(outputs: usize) -> (Transaction, PublicKey) 
 /// A transaction spending F's output at vout 0. Its outputs pay elsewhere
 /// (not a silent-payment output), so frigate only surfaces it through the
 /// script history sweep.
-fn spending_transaction(funding_txid: bitcoin::Txid) -> Transaction {
+pub fn spending_transaction(funding_txid: bitcoin::Txid) -> Transaction {
     Transaction {
         version: Version::non_standard(2),
         lock_time: LockTime::ZERO,
@@ -199,30 +199,30 @@ fn spending_transaction(funding_txid: bitcoin::Txid) -> Transaction {
 
 /// Everything the fake server answers with; identical for every connection.
 #[derive(Clone)]
-struct Fixture {
-    sp_history: Vec<Value>,
-    script_history: Vec<Value>,
-    txs: HashMap<String, String>,
+pub struct Fixture {
+    pub sp_history: Vec<Value>,
+    pub script_history: Vec<Value>,
+    pub txs: HashMap<String, String>,
     /// `blockchain.scripthash.subscribe` replies with a JSON-RPC error.
-    fail_scripthash_subscribe: bool,
+    pub fail_scripthash_subscribe: bool,
     /// `blockchain.scripthash.get_history` replies with a JSON-RPC error.
-    fail_get_history: bool,
+    pub fail_get_history: bool,
 }
 
 /// Test-scenario knobs for [`run_scanner_opts`] (everything defaults to the
 /// T1/T2 happy path: one funding output, no injected failures).
 #[derive(Clone, Copy, Default)]
-struct FixtureOpts {
-    fail_scripthash_subscribe: bool,
-    fail_get_history: bool,
+pub struct FixtureOpts {
+    pub fail_scripthash_subscribe: bool,
+    pub fail_get_history: bool,
     /// How many identical P2TR outputs the funding tx carries (T3 uses 2:
     /// two outpoints on the SAME script in one discovery).
-    funding_outputs: usize,
+    pub funding_outputs: usize,
 }
 
 /// One `TxTweak` entry for the SP-subscribe notification: `tweak_key` is a
 /// compressed-hex string on the wire.
-fn tweak_entry_hex(height: u32, txid: &bitcoin::Txid, tweak_hex: &str) -> Value {
+pub fn tweak_entry_hex(height: u32, txid: &bitcoin::Txid, tweak_hex: &str) -> Value {
     json!({
         "height": height,
         "tx_hash": txid.to_string(),
@@ -230,7 +230,7 @@ fn tweak_entry_hex(height: u32, txid: &bitcoin::Txid, tweak_hex: &str) -> Value 
     })
 }
 
-fn confirmed_history_entry(txid: &bitcoin::Txid, height: u32) -> Value {
+pub fn confirmed_history_entry(txid: &bitcoin::Txid, height: u32) -> Value {
     json!({"tx_hash": txid.to_string(), "height": height})
 }
 
@@ -322,7 +322,7 @@ async fn serve(socket: TcpStream, fixture: Fixture) {
 }
 
 /// Starts the fake server; returns its `127.0.0.1:port` URL.
-async fn spawn_fake_server(fixture: Fixture) -> String {
+pub async fn spawn_fake_server(fixture: Fixture) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback listener");

@@ -108,6 +108,7 @@ async fn run_monitor_opts(
         scan_sk,
         sp_client.receiver(),
         None,
+        HashMap::new(),
         (
             Height::from_consensus(0).expect("valid height"),
             genesis_block(Network::Bitcoin).block_hash(),

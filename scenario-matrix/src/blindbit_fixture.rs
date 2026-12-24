@@ -233,12 +233,28 @@ fn filter_reply(s: &BlindbitScript, height: &str, kind: &str) -> (String, String
         block_hash(s, h)
     };
     match hash {
-        Some(hash) => reply(&json!({
-            "block_hash": hash.to_string(),
-            "block_height": h,
-            "data": "00",
-            "filter_type": i32::from(kind == "spent"),
-        })),
+        Some(hash) => {
+            // BIP-158 filter item count (leading varint of the filter
+            // data): the fixture has no real filter, but the item count
+            // must be CONSISTENT with the scripted tweaks — the backend
+            // refuses index data whose tweak hits disagree with the
+            // new-utxos filter in either direction (never scan on
+            // inconsistent index data). One scripted taproot output when
+            // the block carries tweaks, none otherwise.
+            let item_count = u64::from(
+                s.blocks
+                    .get(&h)
+                    .is_some_and(|block| {
+                        !block.full_tweaks.is_empty() || !block.cut_through_tweaks.is_empty()
+                    }),
+            );
+            reply(&json!({
+                "block_hash": hash.to_string(),
+                "block_height": h,
+                "data": format!("{item_count:02x}"),
+                "filter_type": i32::from(kind == "spent"),
+            }))
+        }
         None => not_found(),
     }
 }
