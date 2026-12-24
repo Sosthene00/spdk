@@ -11,6 +11,7 @@
 pub mod capability;
 pub mod core;
 pub mod error;
+pub mod fold;
 pub mod events;
 pub mod integrity;
 
@@ -23,6 +24,7 @@ pub use core::{
     MonitorSession,
 };
 pub use error::ChainError;
+pub use fold::{MonitorFold, SweepDiscovery};
 pub use events::{BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block};
 pub use integrity::{
     DepthBuffer, VerifiedCheckpoint, ZeroMatchGate, commit_on_observed, integrity_fact,

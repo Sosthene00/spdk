@@ -4,9 +4,10 @@
 //!
 //! Layout:
 //!
-//! - [`FrigateAdapter`] is the pure, testable mapping core: it folds sweep
-//!   discoveries and spend facts into [`MonitorEvent`]s while enforcing the
-//!   shared contract (`spdk-core/src/monitor/CONTRACT.md`).
+//! - [`FrigateAdapter`] is a thin wrapper (WI-5a) over the shared fold
+//!   [`spdk_core::monitor::fold::MonitorFold`], which folds sweep discoveries
+//!   and spend facts into [`MonitorEvent`]s while enforcing the shared
+//!   contract (`spdk-core/src/monitor/CONTRACT.md`).
 //! - [`FrigateMonitor`] implements [`ChainMonitor`] over a live
 //!   [`FrigateClient`]. Its event stream is *driven*: the pull sweep and the
 //!   push leg execute only while the consumer polls, no task is spawned, and
@@ -42,21 +43,19 @@ use futures::lock::Mutex as AsyncMutex;
 use futures::stream::{Stream, unfold};
 use log::{info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
+pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
     BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitor, ChainMonitorCore,
-    DepthBuffer, MatchedOutput, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
-    probe_chain_identity,
+    MatchedOutput, MonitorEvent, MonitorFold, SpendEvent, probe_chain_identity,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
-use chain_correctness::checkpoint::ChainCheckpoint;
-use chain_correctness::continuity::{BlockLink, validate_continuity};
-use chain_correctness::depth::CONFIRMATION_DEPTH;
+use chain_correctness::continuity::BlockLink;
+#[cfg(test)]
 use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::identity::ObservedChainIdentity;
-use chain_correctness::owned::{
-    OutputState, OwnedOutputRow, PurgePlan, partition_for_purge, plan_reorg_invalidation,
-};
+#[cfg(test)]
+use chain_correctness::owned::OutputState;
 
 use crate::attest::BitcoindRpc;
 use crate::scanner::process_outputs;
@@ -91,76 +90,15 @@ struct PendingFetch {
     height: u32,
 }
 
-/// One pull-sweep discovery batch handed to [`FrigateAdapter`] by the network
-/// glue.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SweepDiscovery {
-    /// Block height; `0` marks a mempool (height-0) candidate batch.
-    pub height: u32,
-    /// Hash of the confirming block, fetched from the backend's own data path
-    /// (never a bare external-URL height, D3/D4). `None` for mempool batches.
-    pub block_hash: Option<BlockHash>,
-    /// Discovered outputs with their spend material (WI-1/D-C): each entry
-    /// is `(txid, vout, DiscoveredOutput)` — the spendable payload the
-    /// emitted events carry.
-    pub outputs: Vec<(Txid, u32, DiscoveredOutput)>,
-}
-
-/// A hash-attested discovery held inside the depth buffer (D5): it confirms
-/// under its own hash once the observed tip makes it deep.
-#[derive(Debug, Clone)]
-struct PendingConfirm {
-    txid: Txid,
-    vout: u32,
-    /// Spend material of the held discovery (WI-1/D-C); rides the buffer so
-    /// the drained `Confirmed` is spendable.
-    output: DiscoveredOutput,
-    block_hash: BlockHash,
-    height: u32,
-}
-
-/// Pure mapping core of the frigate adapter: folds backend facts into the
-/// unified event stream while enforcing the shared contract. Holds no I/O.
+/// Thin frigate wrapper over the shared monitor fold (WI-5a): the whole
+/// backend-neutral mapping state — D5 depth buffer, continuity, owned rows,
+/// purge, checkpoint commit, Confirmed-before-Spent ordering — lives in
+/// [`spdk_core::monitor::fold::MonitorFold`]; the adapter adds nothing but
+/// its frigate-facing identity. Method and field access deref to the fold,
+/// so the type keeps its pre-extraction surface verbatim.
 #[derive(Debug, Clone)]
 pub struct FrigateAdapter {
-    checkpoint: (Height, BlockHash),
-    /// Mempool candidates awaiting confirmation, in discovery order.
-    unconfirmed: Vec<(Txid, u32)>,
-    /// WI-4 (t2 parity): the spendable material of the mempool candidates in
-    /// `unconfirmed`, so a history-inspection conversion can emit the
-    /// candidate's payload without re-deriving it. Membership truth lives in
-    /// `unconfirmed`; entries here are removed with it.
-    unconfirmed_material: HashMap<(Txid, u32), DiscoveredOutput>,
-    /// Already-confirmed discoveries (dedup across repeated history
-    /// notifications: idempotent re-sweeps, no duplicate `Confirmed` events).
-    confirmed_seen: HashSet<(Txid, u32)>,
-    /// Block hashes observed per height from the backend's data path (D5):
-    /// the continuity view every history batch is validated against.
-    observed_blocks: BTreeMap<u32, BlockHash>,
-    /// Owned output rows (D5 reserved schema): every confirmed discovery and
-    /// derived spend with its `(block_hash, block_height)` anchor, so a hash
-    /// discontinuity can purge exactly the dead rows.
-    owned_rows: Vec<OwnedOutputRow>,
-    /// D5 confirm rule: required depth (default
-    /// `chain_correctness::depth::CONFIRMATION_DEPTH`, 6). Nothing confirms
-    /// until it is this deep below the observed tip.
-    depth: u32,
-    /// D5 depth-buffer tip: the highest block height observed in the
-    /// backend's own data path (history batches, headers, block bundles).
-    depth_tip: u32,
-    /// Hash-attested discoveries held inside the depth buffer, in discovery
-    /// order. They confirm — under their own hash — on a later observed-tip
-    /// advance or fold; nothing is committed for them while shallow.
-    pending_confirms: Vec<PendingConfirm>,
-    /// Shallow block bundles held whole (D5): their Confirmed and Spent
-    /// facts drain together in ascending height order, so
-    /// Confirmed-before-Spent survives the deferral.
-    pending_blocks: Vec<(BlockDataBundle, Vec<SpendEvent>)>,
-    /// D-G spend gate (N2): confirmed spends of outputs whose own
-    /// confirmation is still held inside the depth buffer. They release —
-    /// in hold order, appended after the output's `Confirmed` — on the
-    /// fold that emits it; no `Spent` may precede its `Confirmed`.
-    pending_spends: Vec<SpendEvent>,
+    fold: MonitorFold,
 }
 
 impl FrigateAdapter {
@@ -170,17 +108,7 @@ impl FrigateAdapter {
     #[must_use]
     pub fn new(checkpoint: (Height, BlockHash)) -> Self {
         Self {
-            checkpoint,
-            unconfirmed: Vec::new(),
-            unconfirmed_material: HashMap::new(),
-            confirmed_seen: HashSet::new(),
-            observed_blocks: BTreeMap::new(),
-            owned_rows: Vec::new(),
-            depth: CONFIRMATION_DEPTH,
-            depth_tip: checkpoint.0.to_consensus_u32(),
-            pending_confirms: Vec::new(),
-            pending_blocks: Vec::new(),
-            pending_spends: Vec::new(),
+            fold: MonitorFold::new(checkpoint),
         }
     }
 
@@ -188,641 +116,30 @@ impl FrigateAdapter {
     /// pre-D5 fold semantics (a hash-attested batch confirms on fold);
     /// production paths keep the default of 6.
     #[must_use]
-    pub const fn with_confirm_depth(mut self, depth: u32) -> Self {
-        self.depth = depth;
+    pub fn with_confirm_depth(mut self, depth: u32) -> Self {
+        self.fold = self.fold.with_confirm_depth(depth);
         self
-    }
-
-    /// D5 gate: does the block at `height` confirm under the depth buffer?
-    /// Height 0 (mempool sentinel) never does.
-    const fn confirms(&self, height: u32) -> bool {
-        DepthBuffer::with_depth(self.depth_tip, self.depth).confirms(height)
-    }
-
-    /// Truthful confirmation count for a block at `height` against the
-    /// observed tip (0 for the mempool sentinel).
-    const fn depth_of(&self, height: u32) -> u32 {
-        DepthBuffer::with_depth(self.depth_tip, self.depth).confirmations(height)
-    }
-
-    /// Observe a data-path height as the depth-buffer tip candidate (D5).
-    /// Draining the held discoveries happens in the fold entry points, which
-    /// surface the drained events.
-    const fn note_height(&mut self, height: u32) {
-        if height > self.depth_tip {
-            self.depth_tip = height;
-        }
-    }
-
-    /// Drain everything the observed tip has made deep: held block bundles
-    /// first (ascending height), then held batch discoveries (ascending
-    /// height, each confirming under its OWN hash with the truthful depth).
-    fn drain_deep(&mut self) -> Vec<MonitorEvent> {
-        let mut events = Vec::new();
-
-        let mut drained_blocks = Vec::new();
-        let mut still_shallow = Vec::new();
-        for entry in std::mem::take(&mut self.pending_blocks) {
-            if self.confirms(entry.0.height.to_consensus_u32()) {
-                drained_blocks.push(entry);
-            } else {
-                still_shallow.push(entry);
-            }
-        }
-        self.pending_blocks = still_shallow;
-        drained_blocks.sort_by_key(|(block, _)| block.height);
-        for (block, spends) in drained_blocks {
-            events.extend(self.fold_block(&block, &spends));
-        }
-
-        let mut drained = std::mem::take(&mut self.pending_confirms);
-        drained.sort_by_key(|pending| pending.height);
-        for pending in drained {
-            if !self.confirms(pending.height) {
-                self.pending_confirms.push(pending);
-                continue;
-            }
-            let key = (pending.txid, pending.vout);
-            if !self.confirmed_seen.insert(key) {
-                continue; // already confirmed via another delivery
-            }
-            if let Some(pos) = self.unconfirmed.iter().position(|&k| k == key) {
-                self.unconfirmed.remove(pos);
-                self.unconfirmed_material.remove(&key);
-            }
-            events.push(MonitorEvent::Confirmed(OutputEvent {
-                txid: pending.txid,
-                vout: pending.vout,
-                block_hash: Some(pending.block_hash),
-                confirmation_depth: self.depth_of(pending.height),
-                spend: Some(pending.output),
-            }));
-            self.owned_rows.push(OwnedOutputRow {
-                txid: pending.txid,
-                vout: pending.vout,
-                block_hash: pending.block_hash,
-                block_height: pending.height,
-                state: OutputState::Confirmed,
-            });
-            if let Ok(confirmed_height) = Height::from_consensus(pending.height)
-                && confirmed_height > self.checkpoint.0
-            {
-                self.checkpoint = (confirmed_height, pending.block_hash);
-            }
-        }
-        events
-    }
-
-    /// Last committed checkpoint. Only confirmed blocks with a backend-attested
-    /// hash advance it; mempool candidates never do (D2/D3).
-    #[must_use]
-    pub const fn checkpoint(&self) -> (Height, BlockHash) {
-        self.checkpoint
     }
 
     /// Fact factory (D6): a reported failure. Terminality is consumer policy —
     /// the adapter never retries and never decides recovery.
     #[must_use]
     pub const fn disconnected(err: ChainError) -> MonitorEvent {
-        MonitorEvent::Disconnected(err)
+        MonitorFold::disconnected(err)
     }
+}
 
-    /// Mempool candidates currently tracked (unconfirmed, awaiting a history
-    /// sweep to confirm them).
-    #[must_use]
-    pub fn unconfirmed(&self) -> &[(Txid, u32)] {
-        &self.unconfirmed
+impl std::ops::Deref for FrigateAdapter {
+    type Target = MonitorFold;
+
+    fn deref(&self) -> &Self::Target {
+        &self.fold
     }
+}
 
-    /// D5: validate one history batch's block against the observed chain and
-    /// record it. The parent-hash continuity check runs per history batch
-    /// ([`chain_correctness::continuity`]): a block whose parent is not the
-    /// observed hash at `height - 1`, or a height re-observed with a
-    /// DIFFERENT hash, forks the observed view there — the owned rows at and
-    /// above the fork are purged ([`Self::invalidate_from`]) so the re-scan
-    /// re-derives them. A fork at or below the checkpoint is a loud
-    /// [`ChainIntegrityError::ReorgAcrossCheckpoint`] (the checkpoint itself
-    /// is on the dead fork; recovery is consumer policy, never a silent
-    /// rescan from 0 — D4).
-    ///
-    /// Scope limit: a height GAP between batches is not detectable from
-    /// headers alone — the parent check runs only when `height - 1` was
-    /// itself observed (a header at `h` honestly references a block the
-    /// backend never surfaced); validation is exactly as strong as the
-    /// backend's own data path allows.
-    pub fn observe_block(&mut self, link: BlockLink) -> Result<(), ChainIntegrityError> {
-        if let Some(&seen) = self.observed_blocks.get(&link.height) {
-            if seen != link.hash {
-                self.invalidate_from(link.height)?;
-            }
-        } else if link.height > 0
-            && let Some(&prev_hash) = self.observed_blocks.get(&(link.height - 1))
-        {
-            let prev = BlockLink {
-                height: link.height - 1,
-                hash: prev_hash,
-                parent_hash: prev_hash,
-            };
-            if validate_continuity(&prev, &link).is_err() {
-                self.invalidate_from(link.height - 1)?;
-            }
-        }
-        self.observed_blocks.insert(link.height, link.hash);
-        // The header observation is also a depth-buffer tip candidate (D5):
-        // heights without matching outputs still advance the observed tip.
-        self.note_height(link.height);
-        Ok(())
-    }
-
-    /// Record the backend's reported connect tip (WI-3 header leg): a D3
-    /// data-path observation of `(height, hash)` that anchors later
-    /// header-leg checkpoint commits. Unlike [`Self::observe_block`] it does
-    /// NOT advance the depth tip: a tip that jumps the observed view (the
-    /// monitor was offline) is re-derived by the sweep that follows it, and
-    /// advancing depth on the jump would confirm un-re-derived heights
-    /// prematurely (D5). A height re-reported with a DIFFERENT hash forks
-    /// the observed view there ([`Self::invalidate_from`]).
-    pub fn observe_tip(&mut self, height: u32, hash: BlockHash) -> Result<(), ChainIntegrityError> {
-        if let Some(&seen) = self.observed_blocks.get(&height)
-            && seen != hash
-        {
-            self.invalidate_from(height)?;
-        }
-        self.observed_blocks.insert(height, hash);
-        Ok(())
-    }
-
-    /// N7/D-K header-leg checkpoint progress: commit the checkpoint onto the
-    /// deepest OBSERVED height the current depth tip makes deep. The
-    /// committed hash was observed in the backend's own data path (D3) — a
-    /// header notification or the connect tip — and heights without this
-    /// wallet's outputs commit too (D-K, the quiet-wallet case). Never
-    /// regresses the checkpoint.
-    fn commit_deep_observed(&mut self) {
-        // confirms(h) ⟺ tip - h + 1 ≥ depth ⟺ h ≤ tip - (depth - 1): scan
-        // the deep window downward for the deepest observed height that is
-        // still ahead of the committed checkpoint.
-        let Some(mut candidate) = self
-            .depth_tip
-            .checked_sub(self.depth.saturating_sub(1))
-        else {
-            return;
-        };
-        let committed = self.checkpoint.0.to_consensus_u32();
-        while candidate > committed {
-            if let Some(&hash) = self.observed_blocks.get(&candidate)
-                && let Ok(height) = Height::from_consensus(candidate)
-            {
-                self.checkpoint = (height, hash);
-                return;
-            }
-            candidate -= 1;
-        }
-    }
-
-    /// D5: purge/invalidation pass over the owned-output rows from a fork
-    /// height. Rows anchored at heights `>= fork_height` are purged
-    /// ([`chain_correctness::owned::partition_for_purge`]) together with
-    /// their stale block anchors (and the confirmed-seen memo entries of keys
-    /// with no surviving row) so the re-scan re-derives them; the checkpoint
-    /// survives
-    /// ([`chain_correctness::owned::plan_reorg_invalidation`]). Purging only
-    /// removes rows, so exactly-once dedupe on `(txid, vout)` stays intact.
-    pub fn invalidate_from(&mut self, fork_height: u32) -> Result<(), ChainIntegrityError> {
-        let checkpoint = ChainCheckpoint {
-            height: self.checkpoint.0.to_consensus_u32(),
-            block_hash: self.checkpoint.1,
-        };
-        let PurgePlan::PurgeAboveCheckpoint {
-            purge_from_height, ..
-        } = plan_reorg_invalidation(&checkpoint, fork_height)?;
-        let (kept, purged) = partition_for_purge(&self.owned_rows, purge_from_height);
-        let purged_keys: Vec<(Txid, u32)> = purged.iter().map(|r| (r.txid, r.vout)).collect();
-        let kept_keys: HashSet<(Txid, u32)> = kept.iter().map(|r| (r.txid, r.vout)).collect();
-        let kept_rows: Vec<OwnedOutputRow> = kept.into_iter().copied().collect();
-        // Only a key with NO surviving row lost its confirmation anchor; the
-        // re-scan then re-derives it. A key that still has a surviving row
-        // (e.g. a purged Spent row above a surviving Confirmed row) keeps its
-        // memo entry — its confirmation was never invalidated.
-        for key in purged_keys {
-            if !kept_keys.contains(&key) {
-                self.confirmed_seen.remove(&key);
-            }
-        }
-        self.owned_rows = kept_rows;
-        self.observed_blocks
-            .retain(|&height, _| height < purge_from_height);
-        // Held (shallow) discoveries and bundles above the purge line die
-        // with the old chain: they re-derive from the new chain on a later
-        // fold and can only ever confirm under a post-fork hash (D5).
-        self.pending_confirms
-            .retain(|pending| pending.height < purge_from_height);
-        self.pending_blocks
-            .retain(|(block, _)| block.height.to_consensus_u32() < purge_from_height);
-        // D5: the dead chain's tip dies with it — depth is measured against
-        // the surviving chain (everything below the fork) until the new
-        // chain grows past it. Without this clamp a shallow post-fork
-        // re-delivery confirms prematurely against the pre-fork tip.
-        self.depth_tip = self.depth_tip.min(purge_from_height.saturating_sub(1));
-        Ok(())
-    }
-
-    /// D5: record a derived confirmed spend as an owned row anchored at the
-    /// spend's confirming block, so a reorg of that block purges it.
-    pub fn record_spend(&mut self, spend: &SpendEvent, spend_height: u32) {
-        let Some(block_hash) = spend.block_hash else {
-            return;
-        };
-        self.owned_rows.push(OwnedOutputRow {
-            txid: spend.spent_outpoint.txid,
-            vout: spend.spent_outpoint.vout,
-            block_hash,
-            block_height: spend_height,
-            state: OutputState::Spent,
-        });
-    }
-
-    /// Fold one history-sweep discovery batch (the startup sweep, a reconnect
-    /// re-sweep, or a live silent-payments history delta — all are the
-    /// backend's history-sweep surface, the only place an unconfirmed
-    /// candidate may convert to a confirmation, CONTRACT rule 2).
-    ///
-    /// Height-0 batches emit [`MonitorEvent::Unconfirmed`] candidates only:
-    /// never checkpoints, never confirmations (D2). Confirmed batches emit
-    /// [`MonitorEvent::Confirmed`]; a confirmed height without a
-    /// backend-attested hash reports a [`ChainError::SweepFailed`] fact and
-    /// emits nothing for it (a confirmation without a hash can never commit,
-    /// D3/D4). Discoveries below the checkpoint are already reflected in it
-    /// and are never re-emitted; the checkpoint never regresses.
-    pub fn on_sweep_discovery(&mut self, discovery: &SweepDiscovery) -> Vec<MonitorEvent> {
-        if discovery.height == 0 {
-            let mut events = Vec::with_capacity(discovery.outputs.len());
-            for (txid, vout, output) in &discovery.outputs {
-                if !self.unconfirmed.contains(&(*txid, *vout)) {
-                    self.unconfirmed.push((*txid, *vout));
-                    self.unconfirmed_material
-                        .insert((*txid, *vout), output.clone());
-                    events.push(MonitorEvent::Unconfirmed(OutputEvent {
-                        txid: *txid,
-                        vout: *vout,
-                        block_hash: None,
-                        confirmation_depth: 0,
-                        spend: Some(output.clone()),
-                    }));
-                }
-            }
-            return events;
-        }
-
-        let Some(block_hash) = discovery.block_hash else {
-            return vec![Self::disconnected(ChainError::SweepFailed {
-                detail: format!(
-                    "confirmed discovery at height {} has no backend-attested block hash",
-                    discovery.height
-                ),
-            })];
-        };
-        let height = match Height::from_consensus(discovery.height) {
-            Ok(height) => height,
-            Err(e) => {
-                return vec![Self::disconnected(ChainError::Consistency {
-                    detail: format!(
-                        "invalid block height {} from backend: {e}",
-                        discovery.height
-                    ),
-                })];
-            }
-        };
-
-        if height < self.checkpoint.0 {
-            return Vec::new();
-        }
-
-        // The batch's block hash is a data-path attestation (D3/D4): the same
-        // height re-observed with a DIFFERENT hash forks the chain there —
-        // held pre-fork discoveries die with the old chain (D5) and a later
-        // re-sweep re-derives them under the post-fork hash only.
-        if let Some(&seen) = self.observed_blocks.get(&discovery.height)
-            && seen != block_hash
-            && let Err(e) = self.invalidate_from(discovery.height)
-        {
-            return vec![Self::disconnected(ChainError::Consistency {
-                detail: e.to_string(),
-            })];
-        }
-        self.observed_blocks.insert(discovery.height, block_hash);
-
-        // D5 depth buffer: this batch's height is a tip candidate; anything
-        // it makes deep drains first (older discoveries confirm before the
-        // current batch's, ascending height).
-        self.note_height(discovery.height);
-        let mut events = self.drain_deep();
-        let depth = self.depth_of(discovery.height);
-        for (txid, vout, output) in &discovery.outputs {
-            if !self.confirms(discovery.height) {
-                // D5: held inside the depth buffer — nothing is committed
-                // (no event, no row, no dedup memo, no checkpoint); a later
-                // fold or re-sweep confirms it under this same hash once it
-                // is deep. The spend material rides the buffer (WI-1/D-C).
-                if !self.confirmed_seen.contains(&(*txid, *vout))
-                    && !self
-                        .pending_confirms
-                        .iter()
-                        .any(|pending| pending.txid == *txid && pending.vout == *vout)
-                {
-                    self.pending_confirms.push(PendingConfirm {
-                        txid: *txid,
-                        vout: *vout,
-                        block_hash,
-                        height: discovery.height,
-                        output: output.clone(),
-                    });
-                }
-                continue;
-            }
-            if !self.confirmed_seen.insert((*txid, *vout)) {
-                continue;
-            }
-            // Unconfirmed→Confirmed conversion happens ONLY here, inside a
-            // history-sweep fold (CONTRACT rule 2); the candidate is drained.
-            if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (*txid, *vout)) {
-                self.unconfirmed.remove(pos);
-                self.unconfirmed_material.remove(&(*txid, *vout));
-            }
-            events.push(MonitorEvent::Confirmed(OutputEvent {
-                txid: *txid,
-                vout: *vout,
-                block_hash: Some(block_hash),
-                confirmation_depth: depth,
-                spend: Some(output.clone()),
-            }));
-            // D5 reserved schema: anchor the row at its confirming block.
-            self.owned_rows.push(OwnedOutputRow {
-                txid: *txid,
-                vout: *vout,
-                block_hash,
-                block_height: discovery.height,
-                state: OutputState::Confirmed,
-            });
-        }
-
-        // The checkpoint only ever commits onto a DEEP height (D5): a
-        // shallow tip block stays uncommitted so the re-sweep re-derives
-        // everything the depth buffer still holds.
-        if height > self.checkpoint.0 && self.confirms(discovery.height) {
-            self.checkpoint = (height, block_hash);
-        }
-        // D-G: spends held behind this fold's confirmations release now,
-        // appended after them (Confirmed-before-Spent across the gate).
-        self.release_held_spends(&mut events);
-        events
-    }
-
-    /// Map one confirmed pull-leg block (a [`BlockDataBundle`] from
-    /// [`ChainMonitorCore::block_data_stream`]) plus its confirmed spend facts
-    /// onto the unified stream, delegating the shared Confirmed-before-Spent
-    /// ordering to [`events_for_block`] (fixture semantics preserved:
-    /// same-block spend of an unconfirmed output confirms first; the dual
-    /// outpoints of a same-script sweep arrive as the COMPLETE outpoint set in
-    /// `spends`).
-    ///
-    /// D5: a bundle inside the depth buffer of the observed tip is held
-    /// WHOLE (its Confirmed and Spent facts together, so the ordering
-    /// invariant survives the deferral) and folds once the observed tip makes
-    /// it deep — earlier-held bundles drain first, ascending height.
-    pub fn on_confirmed_block(
-        &mut self,
-        block: &BlockDataBundle,
-        spends: &[SpendEvent],
-    ) -> Vec<MonitorEvent> {
-        if block.height < self.checkpoint.0 {
-            return Vec::new();
-        }
-
-        self.note_height(block.height.to_consensus_u32());
-        let mut events = self.drain_deep();
-        if self.confirms(block.height.to_consensus_u32()) {
-            events.extend(self.fold_block(block, spends));
-        } else {
-            self.pending_blocks.push((block.clone(), spends.to_vec()));
-        }
-        // D-G: spends held behind this fold's confirmations release now,
-        // appended after them (Confirmed-before-Spent across the gate).
-        self.release_held_spends(&mut events);
-        events
-    }
-
-    /// Fold one depth-passed block bundle + its confirmed spend facts onto
-    /// events and state. The emitted `Confirmed` events carry the adapter's
-    /// own truthful depth (the backend's bundle field is informational).
-    fn fold_block(&mut self, block: &BlockDataBundle, spends: &[SpendEvent]) -> Vec<MonitorEvent> {
-        let events = events_for_block(block, &self.unconfirmed, spends);
-        let depth = self.depth_of(block.height.to_consensus_u32());
-        let events = events
-            .into_iter()
-            .map(|event| match event {
-                MonitorEvent::Confirmed(mut output) => {
-                    output.confirmation_depth = depth;
-                    MonitorEvent::Confirmed(output)
-                }
-                other => other,
-            })
-            .collect::<Vec<_>>();
-        for event in &events {
-            match event {
-                MonitorEvent::Confirmed(output) => {
-                    self.confirmed_seen.insert((output.txid, output.vout));
-                    if let Some(pos) = self
-                        .unconfirmed
-                        .iter()
-                        .position(|&key| key == (output.txid, output.vout))
-                    {
-                        self.unconfirmed.remove(pos);
-                        self.unconfirmed_material.remove(&(output.txid, output.vout));
-                    }
-                    // D5 reserved schema: anchor the row at its block.
-                    self.owned_rows.push(OwnedOutputRow {
-                        txid: output.txid,
-                        vout: output.vout,
-                        block_hash: block.block_hash,
-                        block_height: block.height.to_consensus_u32(),
-                        state: OutputState::Confirmed,
-                    });
-                }
-                MonitorEvent::Spent(spent) => {
-                    // D5: the spend row anchors at the spend's block, so a
-                    // reorg of that block purges and re-derives it.
-                    self.owned_rows.push(OwnedOutputRow {
-                        txid: spent.spent_outpoint.txid,
-                        vout: spent.spent_outpoint.vout,
-                        block_hash: block.block_hash,
-                        block_height: block.height.to_consensus_u32(),
-                        state: OutputState::Spent,
-                    });
-                }
-                _ => {}
-            }
-        }
-        // Deep fold only (the caller gates on the depth buffer): the
-        // checkpoint commits onto this height.
-        if block.height > self.checkpoint.0 {
-            self.checkpoint = (block.height, block.block_hash);
-        }
-        events
-    }
-
-    /// WI-4 (t2 parity): does `txid` carry an OWNED mempool candidate?
-    #[must_use]
-    pub fn has_unconfirmed_candidate(&self, txid: Txid) -> bool {
-        self.unconfirmed.iter().any(|&(candidate, _)| candidate == txid)
-    }
-
-    /// WI-4 (t2 parity): a script-history inspection found `txid` — an OWNED
-    /// mempool candidate — confirmed at `height` under the backend-attested
-    /// `block_hash` (the tx confirmed between the subscribe response and the
-    /// inspection). Converts EVERY candidate vout of the tx (the dual-
-    /// outpoint shape converts whole) through the same D5 depth gate as the
-    /// discovery fold: a deep conversion emits `Confirmed` (the
-    /// unconfirmed→confirmed conversion happens only on a history-sweep
-    /// surface, CONTRACT rule 2); a shallow one is held with the buffer and
-    /// releases once the observed tip makes it deep. Never moves the
-    /// checkpoint backward: a candidate confirming below the checkpoint still
-    /// converts (the consumer never received its `Confirmed`), it just does
-    /// not re-commit the height.
-    pub fn on_candidate_confirmation(
-        &mut self,
-        txid: Txid,
-        height: u32,
-        block_hash: BlockHash,
-    ) -> Vec<MonitorEvent> {
-        let candidates: Vec<(u32, DiscoveredOutput)> = self
-            .unconfirmed
-            .iter()
-            .filter(|&&(candidate, _)| candidate == txid)
-            .filter_map(|&(_, vout)| {
-                self.unconfirmed_material
-                    .get(&(txid, vout))
-                    .map(|output| (vout, output.clone()))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        self.note_height(height);
-        let mut events = self.drain_deep();
-        let depth = self.depth_of(height);
-        for (vout, output) in candidates {
-            if !self.confirms(height) {
-                // D5: held inside the depth buffer — the conversion releases
-                // once deep (its material rides the buffer).
-                if !self.confirmed_seen.contains(&(txid, vout))
-                    && !self
-                        .pending_confirms
-                        .iter()
-                        .any(|pending| pending.txid == txid && pending.vout == vout)
-                {
-                    self.pending_confirms.push(PendingConfirm {
-                        txid,
-                        vout,
-                        output,
-                        block_hash,
-                        height,
-                    });
-                }
-                continue;
-            }
-            if !self.confirmed_seen.insert((txid, vout)) {
-                continue;
-            }
-            if let Some(pos) = self.unconfirmed.iter().position(|&key| key == (txid, vout)) {
-                self.unconfirmed.remove(pos);
-                self.unconfirmed_material.remove(&(txid, vout));
-            }
-            events.push(MonitorEvent::Confirmed(OutputEvent {
-                txid,
-                vout,
-                block_hash: Some(block_hash),
-                confirmation_depth: depth,
-                spend: Some(output),
-            }));
-            // D5 reserved schema: anchor the row at its confirming block.
-            self.owned_rows.push(OwnedOutputRow {
-                txid,
-                vout,
-                block_hash,
-                block_height: height,
-                state: OutputState::Confirmed,
-            });
-        }
-        // D-G: spends held behind this fold's conversions release now,
-        // appended after them (Confirmed-before-Spent across the gate).
-        self.release_held_spends(&mut events);
-        events
-    }
-
-    /// Map confirmed spend facts observed on the push leg (script-hash
-    /// monitoring) onto the stream. D-G depth gate (N2): a spend of an
-    /// output whose confirmation is still held inside the depth buffer is
-    /// held WITH the output — no `Spent` may precede its `Confirmed` — and
-    /// releases (in hold order) right after the fold that emits it. A spend
-    /// of an already-confirmed or untracked output releases immediately.
-    /// The glue passes only *confirmed* spends — mempool spends never
-    /// convert a candidate (CONTRACT rule 2) — and checks the COMPLETE
-    /// tracked outpoint set per script.
-    pub fn on_spends(&mut self, spends: Vec<SpendEvent>) -> Vec<MonitorEvent> {
-        let mut events = Vec::new();
-        for spend in spends {
-            let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
-            if self.output_held(&key) {
-                self.pending_spends.push(spend);
-                continue;
-            }
-            events.push(MonitorEvent::Spent(spend));
-        }
-        self.release_held_spends(&mut events);
-        events
-    }
-
-    /// D-G: is the output's confirmation still held inside the depth buffer
-    /// (a shallow history batch, a whole held block bundle, or an
-    /// unconfirmed mempool candidate)? An already-confirmed output is never
-    /// held.
-    fn output_held(&self, key: &(Txid, u32)) -> bool {
-        if self.confirmed_seen.contains(key) {
-            return false;
-        }
-        self.unconfirmed.contains(key)
-            || self
-                .pending_confirms
-                .iter()
-                .any(|pending| pending.txid == key.0 && pending.vout == key.1)
-            || self.pending_blocks.iter().any(|(block, _)| {
-                block
-                    .matched_outputs
-                    .iter()
-                    .any(|output| output.txid == key.0 && output.vout == key.1)
-            })
-    }
-
-    /// Release held spends whose output's `Confirmed` has been emitted,
-    /// preserving hold order, appended after `events` — Confirmed-before-
-    /// Spent survives the gate. Called on every fold entry point and after
-    /// [`Self::on_spends`].
-    fn release_held_spends(&mut self, events: &mut Vec<MonitorEvent>) {
-        let held = std::mem::take(&mut self.pending_spends);
-        if held.is_empty() {
-            return;
-        }
-        let mut still_held = Vec::new();
-        for spend in held {
-            let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
-            if self.confirmed_seen.contains(&key) {
-                events.push(MonitorEvent::Spent(spend));
-            } else {
-                still_held.push(spend);
-            }
-        }
-        self.pending_spends = still_held;
+impl std::ops::DerefMut for FrigateAdapter {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.fold
     }
 }
 
