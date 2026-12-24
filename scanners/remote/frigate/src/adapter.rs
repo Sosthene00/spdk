@@ -73,6 +73,24 @@ pub const fn frigate_capabilities() -> CapabilitySet {
     CapabilitySet::none().with_mempool_leg().with_push_stream()
 }
 
+/// Cumulative transaction-fetch failures (counted after each call's request
+/// retries were exhausted; NOT reset by successful fetches) tolerated in the
+/// monitor's history fold before the connection is treated as broken and the
+/// stream reports its fact. Total rather than consecutive: a server that
+/// fails intermittently would otherwise never cross the budget while
+/// silently dropping outputs (F-rev1214, N5 — same budget as
+/// [`crate::scanner::FrigateScanner`]).
+const MAX_TX_FETCH_FAILURES: u32 = 10;
+
+/// A queued re-fetch: a `get_transaction` skipped below the failure budget
+/// (N5), kept so the fetch is retried in-run instead of dropping the
+/// transaction silently. `height` is the entry's confirming block height
+/// (`0` = mempool candidate leg).
+struct PendingFetch {
+    tweak_key: PublicKey,
+    height: u32,
+}
+
 /// One pull-sweep discovery batch handed to [`FrigateAdapter`] by the network
 /// glue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +146,11 @@ pub struct FrigateAdapter {
     /// facts drain together in ascending height order, so
     /// Confirmed-before-Spent survives the deferral.
     pending_blocks: Vec<(BlockDataBundle, Vec<SpendEvent>)>,
+    /// D-G spend gate (N2): confirmed spends of outputs whose own
+    /// confirmation is still held inside the depth buffer. They release —
+    /// in hold order, appended after the output's `Confirmed` — on the
+    /// fold that emits it; no `Spent` may precede its `Confirmed`.
+    pending_spends: Vec<SpendEvent>,
 }
 
 impl FrigateAdapter {
@@ -146,6 +169,7 @@ impl FrigateAdapter {
             depth_tip: checkpoint.0.to_consensus_u32(),
             pending_confirms: Vec::new(),
             pending_blocks: Vec::new(),
+            pending_spends: Vec::new(),
         }
     }
 
@@ -483,6 +507,9 @@ impl FrigateAdapter {
         if height > self.checkpoint.0 && self.confirms(discovery.height) {
             self.checkpoint = (height, block_hash);
         }
+        // D-G: spends held behind this fold's confirmations release now,
+        // appended after them (Confirmed-before-Spent across the gate).
+        self.release_held_spends(&mut events);
         events
     }
 
@@ -514,6 +541,9 @@ impl FrigateAdapter {
         } else {
             self.pending_blocks.push((block.clone(), spends.to_vec()));
         }
+        // D-G: spends held behind this fold's confirmations release now,
+        // appended after them (Confirmed-before-Spent across the gate).
+        self.release_held_spends(&mut events);
         events
     }
 
@@ -576,12 +606,68 @@ impl FrigateAdapter {
     }
 
     /// Map confirmed spend facts observed on the push leg (script-hash
-    /// monitoring) onto the stream. The glue passes only *confirmed* spends —
-    /// mempool spends never convert a candidate (CONTRACT rule 2) — and checks
-    /// the COMPLETE tracked outpoint set per script.
-    #[must_use]
-    pub fn on_spends(spends: Vec<SpendEvent>) -> Vec<MonitorEvent> {
-        spends.into_iter().map(MonitorEvent::Spent).collect()
+    /// monitoring) onto the stream. D-G depth gate (N2): a spend of an
+    /// output whose confirmation is still held inside the depth buffer is
+    /// held WITH the output — no `Spent` may precede its `Confirmed` — and
+    /// releases (in hold order) right after the fold that emits it. A spend
+    /// of an already-confirmed or untracked output releases immediately.
+    /// The glue passes only *confirmed* spends — mempool spends never
+    /// convert a candidate (CONTRACT rule 2) — and checks the COMPLETE
+    /// tracked outpoint set per script.
+    pub fn on_spends(&mut self, spends: Vec<SpendEvent>) -> Vec<MonitorEvent> {
+        let mut events = Vec::new();
+        for spend in spends {
+            let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
+            if self.output_held(&key) {
+                self.pending_spends.push(spend);
+                continue;
+            }
+            events.push(MonitorEvent::Spent(spend));
+        }
+        self.release_held_spends(&mut events);
+        events
+    }
+
+    /// D-G: is the output's confirmation still held inside the depth buffer
+    /// (a shallow history batch, a whole held block bundle, or an
+    /// unconfirmed mempool candidate)? An already-confirmed output is never
+    /// held.
+    fn output_held(&self, key: &(Txid, u32)) -> bool {
+        if self.confirmed_seen.contains(key) {
+            return false;
+        }
+        self.unconfirmed.contains(key)
+            || self
+                .pending_confirms
+                .iter()
+                .any(|pending| pending.txid == key.0 && pending.vout == key.1)
+            || self.pending_blocks.iter().any(|(block, _)| {
+                block
+                    .matched_outputs
+                    .iter()
+                    .any(|output| output.txid == key.0 && output.vout == key.1)
+            })
+    }
+
+    /// Release held spends whose output's `Confirmed` has been emitted,
+    /// preserving hold order, appended after `events` — Confirmed-before-
+    /// Spent survives the gate. Called on every fold entry point and after
+    /// [`Self::on_spends`].
+    fn release_held_spends(&mut self, events: &mut Vec<MonitorEvent>) {
+        let held = std::mem::take(&mut self.pending_spends);
+        if held.is_empty() {
+            return;
+        }
+        let mut still_held = Vec::new();
+        for spend in held {
+            let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
+            if self.confirmed_seen.contains(&key) {
+                events.push(MonitorEvent::Spent(spend));
+            } else {
+                still_held.push(spend);
+            }
+        }
+        self.pending_spends = still_held;
     }
 }
 
@@ -771,6 +857,7 @@ impl ChainMonitor for FrigateMonitor {
             labels: self.labels.clone(),
             tracked_scripts: HashMap::new(),
             inspected_txids: HashMap::new(),
+            retry_fetches: HashMap::new(),
             // D1 provenance: the stream opens on the pull sweep, so the
             // first item is the extension fact with `via_push_stream = false`
             // (pull is truth); the leg switch to the push stream re-tags.
@@ -803,6 +890,11 @@ struct EventStream<'a> {
     /// re-inspection that observes the same txid at a DIFFERENT height is a
     /// reorg and must re-derive, never memo-skip.
     inspected_txids: HashMap<ElectrumScriptHash, HashMap<Txid, u32>>,
+    /// Transactions whose fetch was skipped below the failure budget (N5),
+    /// queued for in-run re-request: a skip must not be final. Keyed by
+    /// txid; `PendingFetch::height` is the entry's confirming block (0 =
+    /// mempool leg).
+    retry_fetches: HashMap<Txid, PendingFetch>,
     pending: VecDeque<MonitorEvent>,
     phase: Phase,
 }
@@ -855,7 +947,8 @@ async fn next_event(
 
 /// Fold one silent-payments history notification: group by height, fetch
 /// headers + transactions from the backend's own data path, and hand each
-/// batch to [`FrigateAdapter::on_sweep_discovery`].
+/// batch to [`FrigateAdapter::on_sweep_discovery`]. Fetches skipped below the
+/// failure budget are re-requested at the end of the fold (N5, in-run retry).
 async fn fold_history(
     state: &mut EventStream<'_>,
     driver: &mut FrigateWorker,
@@ -899,57 +992,167 @@ async fn fold_history(
         };
 
         for entry in entries {
-            let full_tx = match drive(driver, state.client.get_transaction(entry.tx_hash)).await {
-                Err(e) => return Err(io_lost(&e)),
-                Ok(Ok(full_tx)) => full_tx,
-                Ok(Err(e)) => {
-                    // Existing scanner fixture semantics: a single transaction
-                    // fetch failure skips that transaction (reported, not
-                    // fatal for the sweep).
-                    warn!(
-                        "Skipping transaction {} after fetch failure: {e}",
-                        entry.tx_hash
-                    );
-                    continue;
-                }
-            };
-            let discovered = match process_outputs(
-                &full_tx.tx,
-                &state.b_scan,
-                &state.sp_receiver,
-                &entry.tweak_key,
-            ) {
-                Ok(discovered) => discovered,
-                Err(e) => {
-                    warn!("Skipping malformed transaction {}: {e}", entry.tx_hash);
-                    continue;
-                }
-            };
-
-            if height > 0 {
-                // Subscribe the discovered scripts so the push leg can report
-                // spends (push is an optimization; the pull re-sweep still
-                // works without it).
-                subscribe_outputs(
-                    state.client,
-                    driver,
-                    &mut state.tracked_scripts,
-                    &discovered,
-                )
-                .await?;
-            }
-
-            let outputs: Vec<(Txid, u32)> = discovered
-                .keys()
-                .map(|outpoint| (outpoint.txid, outpoint.vout))
-                .collect();
-            for event in state.adapter.on_sweep_discovery(&SweepDiscovery {
+            fold_single_history_entry(
+                state,
+                driver,
                 height,
                 block_hash,
-                outputs,
-            }) {
-                state.pending.push_back(event);
+                entry.tx_hash,
+                entry.tweak_key,
+            )
+            .await?;
+        }
+    }
+
+    // N5: re-request fetches skipped earlier in the run so a recovered
+    // historical output is never silently dropped — a retry that succeeds is
+    // folded exactly like the original entry; one that fails again is
+    // re-queued for the next notification.
+    retry_pending_fetches(state, driver).await?;
+    Ok(())
+}
+
+/// Fold one silent-payments history entry (an entry of a history
+/// notification or a queued re-fetch): fetch the transaction, derive this
+/// wallet's outputs, subscribe their scripts, and hand the discovery batch
+/// to [`FrigateAdapter::on_sweep_discovery`].
+///
+/// N5 failure policy (mirrors [`crate::scanner::FrigateScanner`]): a
+/// transaction fetch that exhausts the client's retries is skipped and
+/// queued for in-run re-request — unless the cumulative-failure budget
+/// ([`MAX_TX_FETCH_FAILURES`]) is exceeded, in which case the stream
+/// reports its fact and ends. A transaction that cannot be processed is an
+/// immediate fact: re-fetching the same bytes cannot help, and skipping it
+/// silently would drop the output forever (CONTRACT rule 4).
+async fn fold_single_history_entry(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+    height: u32,
+    block_hash: Option<BlockHash>,
+    tx_hash: Txid,
+    tweak_key: PublicKey,
+) -> Result<(), MonitorEvent> {
+    let full_tx = match drive(driver, state.client.get_transaction(tx_hash)).await {
+        Err(e) => return Err(io_lost(&e)),
+        Ok(Ok(full_tx)) => full_tx,
+        Ok(Err(e)) => {
+            let failures = state.client.total_tx_fetch_failures();
+            if failures > MAX_TX_FETCH_FAILURES {
+                return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+                    detail: format!(
+                        "{failures} transaction-fetch failures (limit {MAX_TX_FETCH_FAILURES}); connection treated as broken"
+                    ),
+                }));
             }
+            warn!("Skipping transaction {tx_hash} after fetch failure: {e}");
+            // Queue for in-run retry (N5): a skipped fetch must not
+            // silently drop the transaction. Re-requested on every later
+            // history notification and before the sweep completes.
+            state
+                .retry_fetches
+                .insert(tx_hash, PendingFetch { tweak_key, height });
+            return Ok(());
+        }
+    };
+    let discovered = match process_outputs(
+        &full_tx.tx,
+        &state.b_scan,
+        &state.sp_receiver,
+        &tweak_key,
+    ) {
+        Ok(discovered) => discovered,
+        Err(e) => {
+            return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+                detail: format!("transaction {tx_hash} could not be processed: {e}"),
+            }));
+        }
+    };
+
+    if height > 0 {
+        // Subscribe the discovered scripts so the push leg can report
+        // spends (push is an optimization; the pull re-sweep still
+        // works without it).
+        subscribe_outputs(
+            state.client,
+            driver,
+            &mut state.tracked_scripts,
+            &discovered,
+        )
+        .await?;
+    }
+
+    let outputs: Vec<(Txid, u32)> = discovered
+        .keys()
+        .map(|outpoint| (outpoint.txid, outpoint.vout))
+        .collect();
+    for event in state.adapter.on_sweep_discovery(&SweepDiscovery {
+        height,
+        block_hash,
+        outputs,
+    }) {
+        state.pending.push_back(event);
+    }
+    Ok(())
+}
+
+/// Re-request every transaction fetch skipped below the failure budget (see
+/// [`fold_single_history_entry`]), grouped by confirming height so each
+/// height's header is fetched once and its continuity observed once. Called
+/// at the end of every history fold, so a skipped fetch is retried within
+/// the run — before the sweep completes, and on later live notifications.
+async fn retry_pending_fetches(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+) -> Result<(), MonitorEvent> {
+    let pending: Vec<(Txid, PendingFetch)> = std::mem::take(&mut state.retry_fetches)
+        .into_iter()
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut by_height: BTreeMap<u32, Vec<(Txid, PublicKey)>> = BTreeMap::new();
+    for (txid, fetch) in pending {
+        by_height
+            .entry(fetch.height)
+            .or_default()
+            .push((txid, fetch.tweak_key));
+    }
+    for (height, entries) in by_height {
+        let block_hash = if height == 0 {
+            None
+        } else {
+            let header = match drive(driver, state.client.get_block_header(height)).await {
+                Err(e) => return Err(io_lost(&e)),
+                Ok(Err(e)) => {
+                    warn!("header fetch still failing at {height} (retry fold): {e}");
+                    // Header still failing: keep the entries queued; the
+                    // next history notification retries them. The retry
+                    // path never aborts the stream — the main paths own
+                    // that policy.
+                    for (txid, tweak_key) in entries {
+                        state
+                            .retry_fetches
+                            .insert(txid, PendingFetch { tweak_key, height });
+                    }
+                    continue;
+                }
+                Ok(Ok(header)) => header,
+            };
+            if let Err(e) = state.adapter.observe_block(BlockLink {
+                height,
+                hash: header.header.block_hash(),
+                parent_hash: header.header.prev_blockhash,
+            }) {
+                return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+                    detail: format!(
+                        "D5 chain-continuity check failed at height {height} (retry fold): {e}"
+                    ),
+                }));
+            }
+            Some(header.header.block_hash())
+        };
+        for (txid, tweak_key) in entries {
+            fold_single_history_entry(state, driver, height, block_hash, txid, tweak_key).await?;
         }
     }
     Ok(())
@@ -998,7 +1201,8 @@ async fn run_sweep(
                     // ordering holds (CONTRACT rule 1).
                     for script_hash in state.tracked_scripts.keys().copied().collect::<Vec<_>>() {
                         let spends = confirmed_spends(state, driver, script_hash).await?;
-                        state.pending.extend(FrigateAdapter::on_spends(spends));
+                        let events = state.adapter.on_spends(spends);
+                        state.pending.extend(events);
                     }
                     info!("pull sweep from checkpoint complete");
                     return Ok(());
@@ -1045,7 +1249,8 @@ async fn live_step(
             Notification::ScriptHash(sh) => {
                 let spends = confirmed_spends(state, driver, sh.script_hash()).await?;
                 if !spends.is_empty() {
-                    state.pending.extend(FrigateAdapter::on_spends(spends));
+                    let events = state.adapter.on_spends(spends);
+                    state.pending.extend(events);
                     return Ok(());
                 }
             }
@@ -1133,7 +1338,25 @@ async fn confirmed_spends(
             .await
             .map_err(|err| io_lost(&err))?
             {
-                Ok(header) => Some(header.header.block_hash()),
+                Ok(header) => {
+                    // The spend's own block is a backend data-path
+                    // observation (D5): it advances the depth tip and is
+                    // continuity-checked, so the spend's confirmation depth
+                    // is measured truthfully against the observed chain.
+                    if let Err(e) = state.adapter.observe_block(BlockLink {
+                        height: confirmation_height.to_consensus_u32(),
+                        hash: header.header.block_hash(),
+                        parent_hash: header.header.prev_blockhash,
+                    }) {
+                        return Err(FrigateAdapter::disconnected(ChainError::Consistency {
+                            detail: format!(
+                                "D5 chain-continuity check failed at spend height {}: {e}",
+                                confirmation_height.to_consensus_u32()
+                            ),
+                        }));
+                    }
+                    Some(header.header.block_hash())
+                }
                 Err(e) => {
                     return Err(FrigateAdapter::disconnected(ChainError::FetchFailed {
                         detail: format!(
@@ -1147,7 +1370,9 @@ async fn confirmed_spends(
                 spent_outpoint: input.previous_output,
                 spent_by: txid,
                 block_hash,
-                confirmation_depth: 1,
+                // Real depth (N2): the spend's block measured against the
+                // observed tip — never a hardcoded 1.
+                confirmation_depth: state.adapter.depth_of(confirmed_at),
             };
             // D5: anchor the spend row at its block so a reorg of that
             // block purges and re-derives it.
@@ -2070,5 +2295,70 @@ mod tests {
             "held post-fork discovery drains on the new chain, got {events:?}"
         );
         assert!(matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(2)));
+    }
+
+    /// D-G depth-gated spends (N2): a spend of an output whose confirmation
+    /// is still held inside the depth buffer is held WITH the output — no
+    /// `Spent` may precede its `Confirmed`. The output confirms at tip-1
+    /// (height 9, tip 10) and is spent at the tip (height 10): both facts
+    /// shallow, both held. When the tip advances so the output is 6 deep,
+    /// the held facts drain IN ORDER — `Confirmed` (under its own hash,
+    /// truthful depth) first, then the `Spent` with the truthful depth it
+    /// was reported with.
+    #[test]
+    fn shallow_output_spend_never_precedes_its_confirmed() {
+        let mut adapter = FrigateAdapter::new((h(0), hash(0)));
+
+        // Tip observed at 10; the output confirms at tip-1 (height 9).
+        adapter
+            .observe_block(BlockLink {
+                height: 10,
+                hash: hash(10),
+                parent_hash: hash(9),
+            })
+            .expect("honest tip observation");
+        assert!(
+            adapter
+                .on_sweep_discovery(&discovery(9, Some(hash(9)), vec![(txid(1), 0)]))
+                .is_empty(),
+            "a 2-conf discovery is held inside the depth buffer"
+        );
+
+        // The spend is confirmed at the tip (height 10, 1 conf). The OUTPUT
+        // is still held, so the spend must be held with it.
+        let events = adapter.on_spends(vec![SpendEvent {
+            spent_outpoint: outpoint(1, 0),
+            spent_by: txid(2),
+            block_hash: Some(hash(10)),
+            confirmation_depth: 1,
+        }]);
+        assert!(
+            events.is_empty(),
+            "N2: no Spent may precede the still-held output's Confirmed, got {events:?}"
+        );
+
+        // The tip advances to 14: height 9 is 6 deep — the held facts drain
+        // in order, Confirmed then its Spent.
+        adapter
+            .observe_block(BlockLink {
+                height: 14,
+                hash: hash(14),
+                parent_hash: hash(13),
+            })
+            .expect("honest tip observation");
+        let events = adapter.on_sweep_discovery(&discovery(14, Some(hash(14)), vec![]));
+        assert_eq!(events.len(), 2, "Confirmed then its Spent, in order");
+        assert!(
+            matches!(&events[0], MonitorEvent::Confirmed(o)
+                if o.txid == txid(1) && o.block_hash == Some(hash(9)) && o.confirmation_depth == 6),
+            "first event must be the deep Confirmed, got {:?}",
+            events[0]
+        );
+        assert!(
+            matches!(&events[1], MonitorEvent::Spent(s)
+                if s.spent_outpoint == outpoint(1, 0) && s.confirmation_depth == 1),
+            "second event must be the held Spent with its truthful depth, got {:?}",
+            events[1]
+        );
     }
 }

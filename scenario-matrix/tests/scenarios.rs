@@ -1368,3 +1368,170 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
         "checkpoint = deepest deep block, never the shallow tip"
     );
 }
+
+/// S16 — depth-gated spends on the unified monitor (N2, D-G; plan WI-2). A
+/// spend of an output whose confirmation is still held in the depth buffer
+/// is held WITH the output: no `Spent` may reach the consumer before the
+/// output's `Confirmed`, and on the drain the order holds. The payment
+/// confirms at height 5 — 1 conf at tip 6, inside the DEFAULT depth-6
+/// buffer; the spender sits at height 6 and the sweep derives its spend
+/// fact, but both stay held. When the chain grows to 12 and the consumer
+/// reconnects, the re-sweep drains `Confirmed` (truthful depth 8, the
+/// payment's own hash) BEFORE any `Spent`, and the re-derived spend carries
+/// the REAL confirmation depth of its block (7 at tip 12), never a
+/// hardcoded 1.
+#[tokio::test]
+async fn s16_shallow_output_spend_never_precedes_confirmed() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let spender = spend_tx(outpoint);
+
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
+    let mut script = ElectrumScript::default().with_chain(12);
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    txs.insert(
+        spender.compute_txid(),
+        bitcoin::consensus::serialize(&spender),
+    );
+    script.txs = txs;
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
+    let spend_history = vec![HistoryEntry {
+        txid: spender.compute_txid(),
+        height: 6,
+    }];
+    script
+        .script_history
+        .insert(script_hash.clone(), spend_history.clone());
+    // No rewrite staged: the truth is unchanged, so the reconnect re-sweep
+    // re-derives the same spend (the second get_history serves this).
+    script.rewritten_history.insert(script_hash, spend_history);
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect");
+    // DEFAULT depth 6 — the shallow case is the point of the scenario.
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // Hold window: the payment is 1-conf shallow and its spend is held with
+    // it. No behavioral event may flow (only the leg-opening Extension fact).
+    let nothing = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let event = futures::StreamExt::next(&mut events)
+                .await
+                .expect("stream ended while holding");
+            if !matches!(event, MonitorEvent::Extension(_)) {
+                break event;
+            }
+        }
+    })
+    .await;
+    assert!(
+        nothing.is_err(),
+        "D-G: a spend of a still-held output must be held with it, got {nothing:?}"
+    );
+    drop(events);
+    assert_eq!(
+        monitor.checkpoint().0,
+        height(0),
+        "the checkpoint never commits onto a shallow height"
+    );
+
+    // The chain grows past the depth buffer: reconnect (consumer policy,
+    // D6) and drain the held facts. Confirmed must precede every Spent.
+    fixture.append_sp_history(vec![SpHistoryEntry {
+        height: 12,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }]);
+    let mut events = monitor.events().expect("reconnect events stream");
+    // Skip the pull-leg opening fact, then collect behaviorals until the
+    // pull→push leg-switch fact ends the sweep.
+    let opening = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
+        .await
+        .expect("liveness timeout (fixture misbehaved)")
+        .expect("reconnect stream opens with the pull-leg fact");
+    assert!(
+        matches!(opening, MonitorEvent::Extension(_)),
+        "expected the pull-leg Extension fact, got {opening:?}"
+    );
+    let mut behavioral = Vec::new();
+    loop {
+        let event = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
+            .await
+            .expect("liveness timeout (fixture misbehaved)")
+            .expect("stream ended before the leg switch");
+        if matches!(event, MonitorEvent::Extension(_)) {
+            break;
+        }
+        behavioral.push(event);
+    }
+    let MonitorEvent::Confirmed(confirmed) = &behavioral[0] else {
+        panic!(
+            "the held output's Confirmed must drain before any Spent, got {:?}",
+            behavioral[0]
+        )
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(
+        confirmed.confirmation_depth, 8,
+        "truthful D5 depth: block 5 at tip 12 is 8 deep"
+    );
+    assert_eq!(
+        confirmed.block_hash,
+        Some(chain_headers(12)[4].block_hash()),
+        "confirms under its own block hash, never the tip block"
+    );
+    let spents: Vec<_> = behavioral
+        .iter()
+        .filter_map(|event| match event {
+            MonitorEvent::Spent(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !spents.is_empty(),
+        "the held spend fact must surface after the Confirmed, got {behavioral:?}"
+    );
+    for spent in &spents {
+        assert_eq!(spent.spent_outpoint, outpoint, "the payment's outpoint");
+    }
+    // Real depth, not the hardcoded 1: the spender's block 6 is 7 deep at
+    // tip 12, anchored under its own block hash.
+    let last = spents.last().expect("non-empty above");
+    assert_eq!(
+        last.confirmation_depth, 7,
+        "the spend carries its block's REAL confirmation depth"
+    );
+    assert_eq!(
+        last.block_hash,
+        Some(chain_headers(12)[5].block_hash()),
+        "the spend anchors under its own block hash"
+    );
+}
