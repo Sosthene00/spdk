@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bitcoin::absolute::Height;
 use bitcoin::blockdata::constants::genesis_block;
@@ -28,8 +28,9 @@ use futures::{Stream, StreamExt as _, stream};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{
-    BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer, LocalScanCore,
-    MatchedInput, MatchedOutput, MonitorSession, spender_unattested as core_spender_unattested,
+    BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer,
+    LocalScanCore, MatchedInput, MatchedOutput, MonitorSession,
+    spender_unattested as core_spender_unattested,
 };
 
 use crate::{BlindbitBackend, BlindbitClient};
@@ -55,12 +56,25 @@ pub const DEFAULT_EMPTY_TIP_DELTA: u32 = 10;
 /// The blindbit-v1 backend as a [`ChainMonitorCore`]: pull-shaped truth leg
 /// over the full tweak index, with capability probe, backend-verified tip
 /// and graded empty signal integrated.
-#[derive(Debug)]
+///
+/// Cheaply cloneable (WI-7): every clone shares ONE matcher state (the
+/// rolling owned-outpoint set inside the `Arc`'d [`LocalScanCore`]) and ONE
+/// graded empty counter, so the live-delta leg ([`crate::live::
+/// BlindbitLiveSource`]) and the pull core are the same matching instance.
+#[derive(Debug, Clone)]
 pub struct BlindbitMonitor {
+    inner: Arc<BlindbitMonitorInner>,
+}
+
+/// The shared state behind [`BlindbitMonitor`].
+#[derive(Debug, Clone)]
+struct BlindbitMonitorInner {
     /// WI-6: the pull core is the shared `LocalScanCore` over this crate's
     /// backend — ONE matching implementation (full tweak index, no
     /// cut-through), carrying the rolling owned-outpoint set so newly
-    /// created silent-payment outputs are actually discoverable.
+    /// created silent-payment outputs are actually discoverable. The
+    /// matcher is `Arc`-shared (WI-7): the live leg matches with the same
+    /// rolling state.
     core: LocalScanCore<BlindbitBackend>,
     client: BlindbitClient,
     dust_limit: Amount,
@@ -69,13 +83,15 @@ pub struct BlindbitMonitor {
     /// the graded empty-signal geometry; a bare height is never a
     /// checkpoint (D4).
     provisional_tip: Height,
-    consecutive_empty: AtomicU32,
+    /// Interior-mutable so the shared `Arc` state can grade the rolling
+    /// empty signal through `&self`; clones share ONE counter.
+    consecutive_empty: Arc<Mutex<u32>>,
     empty_warn_after: u32,
     empty_fail_after: u32,
     empty_tip_delta: u32,
 }
 
-impl BlindbitMonitor {
+impl BlindbitMonitorInner {
     /// Probe the server's capability and chain identity, then connect.
     ///
     /// Refuses to scan blindly (D6) with [`ChainError::CapabilityRefused`]
@@ -160,26 +176,13 @@ impl BlindbitMonitor {
             dust_limit,
             caps: CapabilitySet::none().with_verified_tip_with_hash(),
             provisional_tip: info.height,
-            consecutive_empty: AtomicU32::new(0),
+            consecutive_empty: Arc::new(Mutex::new(0)),
             empty_warn_after: DEFAULT_EMPTY_WARN_AFTER,
             empty_fail_after: DEFAULT_EMPTY_FAIL_AFTER,
             empty_tip_delta: DEFAULT_EMPTY_TIP_DELTA,
         })
     }
 
-    /// Builder: override the graded empty-signal thresholds (D6).
-    #[must_use]
-    pub const fn with_empty_signal_thresholds(
-        mut self,
-        warn_after: u32,
-        fail_after: u32,
-        tip_delta: u32,
-    ) -> Self {
-        self.empty_warn_after = warn_after;
-        self.empty_fail_after = fail_after;
-        self.empty_tip_delta = tip_delta;
-        self
-    }
 
     /// Backend-verified tip `(height, block_hash)` (D4).
     ///
@@ -228,34 +231,6 @@ impl BlindbitMonitor {
         Ok((height, new_utxos.block_hash))
     }
 
-    /// Connect, verify the tip and bind a [`MonitorSession`] whose
-    /// checkpoint commits on the backend-verified hash (D4). The session is
-    /// returned unswept: the consumer runs the one-shot startup sweep over
-    /// the remaining range via [`ChainMonitorCore::block_data_stream`]
-    /// (full tweak index) before consuming live events.
-    pub async fn connect_and_bind(
-        client: BlindbitClient,
-        dust_limit: Amount,
-        expected_network: Network,
-        b_scan: SecretKey,
-        sp_receiver: SpReceiver,
-        owned_outpoints: HashSet<OutPoint>,
-    ) -> Result<MonitorSession<Self>, ChainError> {
-        let mut monitor = Self::connect(
-            client,
-            dust_limit,
-            expected_network,
-            b_scan,
-            sp_receiver,
-            owned_outpoints,
-        )
-        .await?;
-        let (height, hash) = monitor.verified_tip().await?;
-        // The backend-attested tip arms the session's pull leg (D4/D-D).
-        monitor.core.set_verified_tip((height, hash));
-        Ok(MonitorSession::new(monitor, (height, hash)))
-    }
-
     /// Cut-through stream for **live deltas only** (`/tweaks`).
     ///
     /// The shared contract reserves cut-through for live deltas; history
@@ -275,6 +250,12 @@ impl BlindbitMonitor {
                 self.live_bundle(height, true, tip).await
             })
         }))
+    }
+
+    /// The sync tip view of the armed pull core (D4) — the trait-level
+    /// `verified_tip` of the wrapped [`LocalScanCore`].
+    fn verified_tip_sync(&self) -> Option<(Height, BlockHash)> {
+        self.core.verified_tip()
     }
 
     /// D5 tip for depth attribution: the backend-attested tip when reachable,
@@ -373,10 +354,14 @@ impl BlindbitMonitor {
         matched_inputs: &[MatchedInput],
     ) -> Result<(), ChainError> {
         if !matched_outputs.is_empty() || !matched_inputs.is_empty() {
-            self.consecutive_empty.store(0, Ordering::Relaxed);
+            *self.consecutive_empty.lock().expect("empty-signal lock") = 0;
             return Ok(());
         }
-        let empty = self.consecutive_empty.fetch_add(1, Ordering::Relaxed) + 1;
+        let empty = {
+            let mut counter = self.consecutive_empty.lock().expect("empty-signal lock");
+            *counter += 1;
+            *counter
+        };
         if empty == self.empty_warn_after {
             log::warn!("blindbit monitor: {empty} consecutive zero-match blocks (graded signal)");
         }
@@ -397,11 +382,163 @@ impl BlindbitMonitor {
 
 impl ChainMonitorCore for BlindbitMonitor {
     fn capabilities(&self) -> &CapabilitySet {
+        self.inner.capabilities()
+    }
+
+    fn verified_tip(&self) -> Option<(Height, BlockHash)> {
+        self.inner.verified_tip_sync()
+    }
+
+    fn block_data_stream(
+        &self,
+        range: RangeInclusive<Height>,
+    ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
+        self.inner.block_data_stream(range)
+    }
+}
+
+impl BlindbitMonitor {
+    /// Probe the server's capability and chain identity, then connect
+    /// (see [`BlindbitMonitorInner::connect`]).
+    pub async fn connect(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+    ) -> Result<Self, ChainError> {
+        let inner = BlindbitMonitorInner::connect(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+        )
+        .await?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Builder: override the graded empty-signal thresholds (D6). The
+    /// rebuilt shared state keeps the SAME `Arc`'d matcher, so the rolling
+    /// owned-outpoint set survives the override.
+    #[must_use]
+    pub fn with_empty_signal_thresholds(
+        self,
+        warn_after: u32,
+        fail_after: u32,
+        tip_delta: u32,
+    ) -> Self {
+        let mut inner = (*self.inner).clone();
+        inner.empty_warn_after = warn_after;
+        inner.empty_fail_after = fail_after;
+        inner.empty_tip_delta = tip_delta;
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Backend-verified tip `(height, block_hash)` (D4) — see
+    /// [`BlindbitMonitorInner::verified_tip`].
+    pub async fn verified_tip(&self) -> Result<(Height, BlockHash), ChainError> {
+        self.inner.verified_tip().await
+    }
+
+    /// Connect, verify the tip and bind a [`MonitorSession`] whose
+    /// checkpoint commits on the backend-verified hash (D4). The session is
+    /// returned unswept and WITHOUT a live leg: the consumer runs the
+    /// one-shot startup sweep over the remaining range via
+    /// [`ChainMonitorCore::block_data_stream`] (full tweak index) before
+    /// consuming live events.
+    pub async fn connect_and_bind(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+    ) -> Result<MonitorSession<Self>, ChainError> {
+        Self::bind_session(Self::connect(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+        )
+        .await?, false)
+        .await
+    }
+
+    /// Like [`BlindbitMonitor::connect_and_bind`], with the WI-7 live leg
+    /// folded in: a [`crate::live::BlindbitLiveSource`] sharing this
+    /// monitor's matcher, tagged
+    /// [`BackendExtension::Blindbit`]` { cut_through: true }` (D1). Polling
+    /// ownership per D-H: consumer-driven ticks, NO internal timer — each
+    /// `events()` call is one live tick (the stream ends on a quiet tick).
+    pub async fn connect_and_bind_with_live(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+    ) -> Result<MonitorSession<Self>, ChainError> {
+        Self::bind_session(Self::connect(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+        )
+        .await?, true)
+        .await
+    }
+
+    /// Shared binding: verify the tip, arm the session's pull leg (D4/D-D)
+    /// and optionally fold the live source in (WI-7/D1).
+    async fn bind_session(
+        monitor: Self,
+        with_live: bool,
+    ) -> Result<MonitorSession<Self>, ChainError> {
+        let mut monitor = monitor;
+        let (height, hash) = monitor.verified_tip().await?;
+        {
+            // Still uniquely held here: arm the pull leg before sharing.
+            let inner = Arc::make_mut(&mut monitor.inner);
+            inner.core.set_verified_tip((height, hash));
+        }
+        let mut session = MonitorSession::new(monitor.clone(), (height, hash));
+        if with_live {
+            session = session.with_live_source(
+                Box::new(crate::live::BlindbitLiveSource::new(monitor)),
+                BackendExtension::Blindbit { cut_through: true },
+            );
+        }
+        Ok(session)
+    }
+
+    /// Cut-through stream for **live deltas only** (`/tweaks`) — see
+    /// [`BlindbitMonitorInner::live_delta_stream`].
+    pub fn live_delta_stream(
+        &self,
+        range: RangeInclusive<Height>,
+    ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
+        self.inner.live_delta_stream(range)
+    }
+}
+
+impl ChainMonitorCore for BlindbitMonitorInner {
+    fn capabilities(&self) -> &CapabilitySet {
         &self.caps
     }
 
     fn verified_tip(&self) -> Option<(Height, BlockHash)> {
-        self.core.verified_tip()
+        self.verified_tip_sync()
     }
 
     fn block_data_stream(
@@ -414,26 +551,28 @@ impl ChainMonitorCore for BlindbitMonitor {
         // graded empty signal.
         let inner = self.core.block_data_stream(range);
         Box::pin(
-            stream::once(async move { (self.depth_tip().await, inner) }).flat_map(move |(tip, inner)| {
-                inner.then(move |item| async move {
-                    match item {
-                        Ok(bundle) => {
-                            let bundle = BlockDataBundle {
-                                confirmation_depth: DepthBuffer::new(tip)
-                                    .confirmations(bundle.height.to_consensus_u32()),
-                                ..bundle
-                            };
-                            self.grade_empty_range(
-                                bundle.height,
-                                &bundle.matched_outputs,
-                                &bundle.matched_inputs,
-                            )?;
-                            Ok(bundle)
+            stream::once(async move { (self.depth_tip().await, inner) }).flat_map(
+                move |(tip, inner)| {
+                    inner.then(move |item| async move {
+                        match item {
+                            Ok(bundle) => {
+                                let bundle = BlockDataBundle {
+                                    confirmation_depth: DepthBuffer::new(tip)
+                                        .confirmations(bundle.height.to_consensus_u32()),
+                                    ..bundle
+                                };
+                                self.grade_empty_range(
+                                    bundle.height,
+                                    &bundle.matched_outputs,
+                                    &bundle.matched_inputs,
+                                )?;
+                                Ok(bundle)
+                            }
+                            Err(fact) => Err(fact),
                         }
-                        Err(fact) => Err(fact),
-                    }
-                })
-            }),
+                    })
+                },
+            ),
         )
     }
 }
@@ -451,10 +590,14 @@ mod tests {
     use bitcoin::secp256k1::XOnlyPublicKey;
     use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
     use futures::StreamExt as _;
-    use spdk_core::monitor::{ChainError, ChainMonitorCore as _};
+    use spdk_core::monitor::{
+        BackendExtension, ChainError, ChainMonitor as _, ChainMonitorCore as _, MonitorEvent,
+        MonitorSession,
+    };
 
     use super::{BlindbitMonitor, spender_unattested};
     use crate::BlindbitClient;
+    use crate::live::BlindbitLiveSource;
     use crate::utils::input_hashes_map;
 
     /// Drive async client code on a tokio reactor (reqwest requires one);
@@ -474,20 +617,26 @@ mod tests {
 
     /// Minimal mock blindbit server: canned status+JSON per request path
     /// (query stripped), records every requested path. No new dependencies.
+    /// Routes are MUTABLE (WI-7): a test can advance the mock tip (chain
+    /// advance) by swapping routes between live ticks.
     struct MockServer {
         port: u16,
         requests: Arc<Mutex<Vec<String>>>,
+        routes: Arc<Mutex<HashMap<String, (u16, String)>>>,
     }
 
     fn spawn_mock(routes: Vec<(String, u16, String)>) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let route_map: HashMap<String, (u16, String)> = routes
-            .into_iter()
-            .map(|(path, status, body)| (path, (status, body)))
-            .collect();
+        let route_map: Arc<Mutex<HashMap<String, (u16, String)>>> = Arc::new(Mutex::new(
+            routes
+                .into_iter()
+                .map(|(path, status, body)| (path, (status, body)))
+                .collect(),
+        ));
         let seen = Arc::clone(&requests);
+        let served = Arc::clone(&route_map);
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut buf = [0u8; 8192];
@@ -497,7 +646,9 @@ mod tests {
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
                 let path = path.split('?').next().unwrap_or_default().to_owned();
                 seen.lock().expect("lock").push(path.clone());
-                let (status, body) = route_map
+                let (status, body) = served
+                    .lock()
+                    .expect("lock")
                     .get(&path)
                     .cloned()
                     .unwrap_or((404, "{}".to_owned()));
@@ -509,7 +660,26 @@ mod tests {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        MockServer { port, requests }
+        MockServer {
+            port,
+            requests,
+            routes: route_map,
+        }
+    }
+
+    impl MockServer {
+        /// Swap in new routes (a chain advance between live ticks). Routes
+        /// not mentioned keep serving.
+        fn update_routes(&self, routes: Vec<(String, u16, String)>) {
+            let mut map = self.routes.lock().expect("lock");
+            for (path, status, body) in routes {
+                map.insert(path, (status, body));
+            }
+        }
+
+        fn requested(&self) -> Vec<String> {
+            self.requests.lock().expect("lock").clone()
+        }
     }
 
     fn info_json(
@@ -579,6 +749,7 @@ mod tests {
         let server = spawn_mock(vec![
             ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
             ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":101}"#.to_owned()),
             ("/tweak-index/100".to_owned(), 200, "[]".to_owned()),
             ("/tweak-index/101".to_owned(), 200, "[]".to_owned()),
             ("/filter/new-utxos/100".to_owned(), 200, filter_json(HASH_A, 100)),
@@ -595,7 +766,7 @@ mod tests {
         assert_eq!(bundles.len(), 2, "one bundle per block");
         assert!(bundles.iter().all(Result::is_ok), "no facts expected: {bundles:?}");
 
-        let requests = server.requests.lock().expect("lock").clone();
+        let requests = server.requested();
         assert!(
             requests.contains(&"/tweak-index/100".to_owned())
                 && requests.contains(&"/tweak-index/101".to_owned()),
@@ -608,6 +779,49 @@ mod tests {
         assert!(
             !requests.iter().any(|path| path.starts_with("/spent-index/")),
             "no spend probe with no owned outpoints, got {requests:?}"
+        );
+
+        // WI-7 extension: the full session surface — the synthesized startup
+        // sweep (pull leg over checkpoint+1..=verified_tip) plus the folded
+        // live source — never touches `/tweaks/` either. HISTORY is the
+        // full tweak index; cut-through serves live deltas only.
+        let mut monitor = monitor;
+        let (tip_height, tip_hash) = block_on(monitor.verified_tip()).expect("verified tip");
+        {
+            let inner = std::sync::Arc::make_mut(&mut monitor.inner);
+            inner.core.set_verified_tip((tip_height, tip_hash));
+        }
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let live = BlindbitLiveSource::new(monitor.clone());
+        let mut session = MonitorSession::new(monitor, (height(99), hash_a))
+            .with_live_source(
+                Box::new(live),
+                BackendExtension::Blindbit { cut_through: true },
+            );
+        session.startup_sweep().expect("sweep");
+
+        let stream = session.events().expect("events after sweep");
+        let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        // The pull leg matched nothing; the live leg's first observation is
+        // the connect-time tip report (rule 11) under the session's
+        // cut-through tag — then the quiet stream ends.
+        assert_eq!(
+            events,
+            vec![
+                MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+                MonitorEvent::Tip { height: tip_height, block_hash: tip_hash },
+            ],
+            "pull leg + live tip report, got {events:?}"
+        );
+
+        let requests = server.requested();
+        assert!(
+            requests.iter().any(|path| path == "/tweak-index/101"),
+            "the session sweep goes through the full index, got {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|path| path.starts_with("/tweaks/")),
+            "history (pull leg or sweep) never touches /tweaks/, got {requests:?}"
         );
     }
 
@@ -991,5 +1205,257 @@ mod tests {
             !requests.contains(&"/spent-index/100".to_owned()),
             "/spent-index only on filter-matched blocks, got {requests:?}"
         );
+    }
+
+    // ---- WI-7 (CM7): the blindbit live leg ----
+
+    /// Mock routes for one live-delta stretch: block 901 carries the
+    /// matching cut-through tweak with the derived output key planted in
+    /// its new-utxo filter; every block 901..=tip gets cut-through + filter
+    /// routes (empty tweaks, empty filters for the non-matching ones).
+    fn live_delta_routes(
+        tip: u32,
+        output_key: &XOnlyPublicKey,
+        tweak: &str,
+    ) -> Vec<(String, u16, String)> {
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let out_txid = Txid::from_byte_array([0xaa; 32]);
+        let utxo = format!(
+            r#"{{"txid":"{out_txid}","vout":0,"value":1000,"scriptpubkey":"5120{output_key}","block_height":901,"block_hash":"{HASH_A}","timestamp":0,"spent":false}}"#
+        );
+        let new_utxo_data = gcs_filter_hex(&hash_a, &[output_key.serialize().to_vec()]);
+        let mut routes = Vec::new();
+        for block in 901..=tip {
+            let (tweaks_body, utxo_body) = if block == 901 {
+                (format!("[\"{tweak}\"]"), format!("[{utxo}]"))
+            } else {
+                ("[]".to_owned(), "[]".to_owned())
+            };
+            let new_utxo = if block == 901 {
+                filter_json_data(HASH_A, block, &new_utxo_data)
+            } else {
+                filter_json_data(HASH_A, block, "00")
+            };
+            routes.push((format!("/tweaks/{block}"), 200, tweaks_body));
+            routes.push((format!("/filter/new-utxos/{block}"), 200, new_utxo));
+            routes.push((
+                format!("/filter/spent/{block}"),
+                200,
+                filter_json_data(HASH_A, block, "00"),
+            ));
+            routes.push((format!("/utxos/{block}"), 200, utxo_body));
+        }
+        routes
+    }
+
+    /// Receiver + tweak fixture shared by the live-leg tests: block 901's
+    /// tweak derives an output key planted in the block's new-utxo filter.
+    fn live_fixture() -> (
+        bitcoin::secp256k1::SecretKey,
+        silentpayments::receiving::Receiver,
+        XOnlyPublicKey,
+        bitcoin::secp256k1::PublicKey,
+    ) {
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use silentpayments::receiving::{Label, Receiver};
+        use silentpayments::utils::receiving::calculate_ecdh_shared_secret;
+        use silentpayments::{Network as SpNetwork, SpVersion};
+
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .unwrap();
+        let tweak_sk = SecretKey::from_slice(&[0x03; 32]).unwrap();
+        let tweak = tweak_sk.public_key(&secp);
+        let secret = calculate_ecdh_shared_secret(&tweak, &scan_sk);
+        let output_key = receiver
+            .generate_output_keys_from_shared_secret(&secret)
+            .expect("output keys")
+            .into_values()
+            .next()
+            .expect("one output key");
+        (scan_sk, receiver, output_key, tweak)
+    }
+
+    /// WI-7 acceptance: a tip advance emits a delta `Confirmed` under the
+    /// cut-through tag. Each `events()` call is ONE consumer-driven tick
+    /// (D-H — no internal timer): a quiet tick ends the stream with no
+    /// facts, an advance drains the D5 depth-gated delta then reports Tip.
+    #[test]
+    fn live_tip_advance_emits_cut_through_delta() {
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+
+        // Tip 900 with the checkpoint AT the tip: the pull leg is empty and
+        // the live leg is the whole story.
+        let mut routes = vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ];
+        routes.extend(live_delta_routes(906, &output_key, &tweak.to_string()));
+        let server = spawn_mock(routes);
+
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut session = block_on(BlindbitMonitor::connect_and_bind_with_live(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect and bind");
+        session.startup_sweep().expect("sweep");
+
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let hash_b: BlockHash = HASH_B.parse().expect("hash");
+
+        // Tick 1 (quiet): the connect-time tip report under the cut-through
+        // tag, then the stream ends.
+        let stream = session.events().expect("events after sweep");
+        let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        assert_eq!(
+            events,
+            vec![
+                MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+                MonitorEvent::Tip { height: height(900), block_hash: hash_a },
+            ],
+            "connect-time tip report under the cut-through tag, got {events:?}"
+        );
+
+        // Chain advance 900 -> 906. Block 901 carries the matching
+        // cut-through tweak; at tip 906 it is exactly 6 deep — the D5 gate
+        // releases it. Blocks 902..=906 are shallow and carry nothing.
+        server.update_routes(vec![
+            ("/block-height".to_owned(), 200, r#"{"block_height":906}"#.to_owned()),
+            ("/filter/new-utxos/906".to_owned(), 200, filter_json(HASH_B, 906)),
+            ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
+        ]);
+
+        // Tick 2 (advance): the delta Confirmed, then the new tip fact.
+        let stream = session.events().expect("events after advance");
+        let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        assert_eq!(
+            events.len(),
+            3,
+            "Extension + delta Confirmed + Tip, got {events:?}"
+        );
+        assert_eq!(
+            events[0],
+            MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+            "every events() stream opens with the session's cut-through tag"
+        );
+        let spdk_core::monitor::OutputEvent {
+            txid,
+            vout,
+            block_hash,
+            confirmation_depth,
+            spend,
+        } = match &events[1] {
+            MonitorEvent::Confirmed(out) => out,
+            other => panic!("expected the delta Confirmed, got {other:?}"),
+        };
+        assert_eq!((*txid, *vout), (Txid::from_byte_array([0xaa; 32]), 0));
+        assert_eq!(*block_hash, Some(hash_a), "the delta's confirming block");
+        assert_eq!(
+            *confirmation_depth, 6,
+            "truthful D5 depth against the new tip"
+        );
+        let spend = spend.as_ref().expect("real spend material rides the delta");
+        let expected_spk: Vec<u8> = [0x51u8, 0x20]
+            .into_iter()
+            .chain(output_key.serialize())
+            .collect();
+        assert_eq!(spend.txout.script_pubkey.as_bytes(), expected_spk);
+        assert_eq!(
+            events[2],
+            MonitorEvent::Tip { height: height(906), block_hash: hash_b },
+            "the advance reports the new tip after its drain"
+        );
+
+        // The live leg served cut-through `/tweaks/` per new block and
+        // NEVER the full index.
+        let requests = server.requested();
+        for block in 901..=906 {
+            assert!(
+                requests.contains(&format!("/tweaks/{block}")),
+                "cut-through serves the live delta, got {requests:?}"
+            );
+        }
+        assert!(
+            !requests.iter().any(|path| path.starts_with("/tweak-index/")),
+            "live deltas never touch the full index, got {requests:?}"
+        );
+    }
+
+    /// Rule 11 on the live leg: a same-height re-observation with a
+    /// different hash is a reorg of the observed view — a terminal
+    /// `Disconnected` fact, never silently resolved (D6).
+    #[test]
+    fn live_source_reports_reorg_observation() {
+        let server = spawn_mock(vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ]);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let (scan_sk, receiver, _output_key, _tweak) = live_fixture();
+        let mut session = block_on(BlindbitMonitor::connect_and_bind_with_live(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect and bind");
+        session.startup_sweep().expect("sweep");
+
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let stream = session.events().expect("events after sweep");
+        let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        assert_eq!(
+            events,
+            vec![
+                MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+                MonitorEvent::Tip { height: height(900), block_hash: hash_a },
+            ],
+            "connect-time tip report, got {events:?}"
+        );
+
+        // Reorg: same height 900, different hash on BOTH attesting
+        // endpoints (the verified tip itself moved).
+        server.update_routes(vec![
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_B, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_B, 900)),
+        ]);
+
+        let stream = session.events().expect("events after reorg");
+        let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        assert_eq!(events.len(), 2, "Extension + terminal fact, got {events:?}");
+        assert_eq!(
+            events[0],
+            MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true })
+        );
+        match &events[1] {
+            MonitorEvent::Disconnected(ChainError::Consistency { detail }) => {
+                assert!(
+                    detail.contains("reorg of the observed view"),
+                    "the reorg fact names the observed-view conflict: {detail}"
+                );
+            }
+            other => panic!("expected a terminal reorg fact, got {other:?}"),
+        }
     }
 }

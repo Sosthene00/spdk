@@ -62,7 +62,9 @@ async fn resolve_tweak_source(
     )
 }
 
-#[derive(Debug)]
+/// Clone shares the reqwest handle; WI-7: a cloned backend (via a cloned
+/// `BlindbitMonitor`) drives the SAME `Arc`'d matcher rolling state.
+#[derive(Debug, Clone)]
 pub struct BlindbitBackend {
     client: BlindbitClient,
 }

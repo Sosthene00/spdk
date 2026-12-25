@@ -13,8 +13,12 @@
 //!   push leg execute only while the consumer polls, no task is spawned, and
 //!   dropping the stream cancels all I/O (D1 execution-model ruling — the
 //!   lifecycle of the existing scanner is preserved, not its `tokio::spawn`).
-//! - [`FrigateCore`] implements [`ChainMonitorCore`], the pull-shaped truth
-//!   leg yielding [`BlockDataBundle`]s for a closed height range.
+//! - There is no separate pull-shaped `FrigateCore` (WI-8, D-I): the second
+//!   engine had already drifted from the monitor (hardcoded depth, no
+//!   continuity check, faked capabilities) and had no callers, so it was
+//!   deleted; the monitor is the ONE frigate engine on the unified surface.
+//!   Frigate declares no `VerifiedTipWithHash` pull core of its own — its
+//!   truth leg is the monitor's own pull re-sweep (CONTRACT rule 5).
 //!
 //! Semantics (D2): push is an optimization, pull is truth — every stream
 //! starts with the pull re-sweep from the checkpoint; height-0 (mempool)
@@ -28,14 +32,13 @@
 //! are preserved verbatim.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ops::RangeInclusive;
 use std::pin::Pin;
 
 use crate::client::{FrigateClient, FrigateWorker};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::{BlockHash, Network, OutPoint, ScriptBuf, Txid};
-use electrum_streaming_client::notification::{Notification, SpNotification};
+use electrum_streaming_client::notification::Notification;
 use electrum_streaming_client::response::TxTweak;
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
 use futures::StreamExt as _;
@@ -45,9 +48,11 @@ use log::{info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
 pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
-    BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitor, ChainMonitorCore,
-    MatchedOutput, MonitorEvent, MonitorFold, SpendEvent, probe_chain_identity,
+    BackendExtension, CapabilitySet, ChainError, ChainMonitor, MonitorEvent, MonitorFold,
+    SpendEvent, probe_chain_identity,
 };
+#[cfg(test)]
+use spdk_core::monitor::BlockDataBundle;
 use spdk_core::scanner::DiscoveredOutput;
 
 use chain_correctness::continuity::BlockLink;
@@ -1070,243 +1075,6 @@ async fn confirmed_spends(
     Ok(spends)
 }
 
-/// Pull-shaped core leg for frigate (the "truth" leg, D2): yields
-/// [`BlockDataBundle`]s for a closed height range by subscribing from the
-/// range start and folding the returned history, one ascending height per
-/// item. Failures surface as `Err(ChainError)` items on the stream and end it
-/// — never swallowed (D6). `matched_inputs` is empty: frigate observes spends
-/// through script-hash monitoring, not block scans; spends ride the
-/// [`ChainMonitor`] surface as [`MonitorEvent::Spent`]. Height-0 entries are
-/// excluded from bundles: candidates ride the [`ChainMonitor`] surface as
-/// [`MonitorEvent::Unconfirmed`] (D2).
-pub struct FrigateCore {
-    client: AsyncMutex<FrigateClient>,
-    driver: AsyncMutex<FrigateWorker>,
-    b_scan: SecretKey,
-    sp_receiver: SpReceiver,
-    labels: Option<Vec<u32>>,
-    caps: CapabilitySet,
-}
-
-impl FrigateCore {
-    /// Connect to the frigate electrum backend.
-    pub async fn connect(
-        host_url: String,
-        b_scan: SecretKey,
-        sp_receiver: SpReceiver,
-        labels: Option<Vec<u32>>,
-    ) -> Result<Self, ChainError> {
-        let (client, driver) = connect_client(&host_url).await?;
-        Ok(Self {
-            client: AsyncMutex::new(client),
-            driver: AsyncMutex::new(driver),
-            b_scan,
-            sp_receiver,
-            labels,
-            caps: frigate_capabilities(),
-        })
-    }
-}
-
-impl ChainMonitorCore for FrigateCore {
-    fn capabilities(&self) -> &CapabilitySet {
-        &self.caps
-    }
-
-    fn block_data_stream(
-        &self,
-        range: RangeInclusive<Height>,
-    ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
-        let state = CoreStream {
-            client: &self.client,
-            driver: &self.driver,
-            b_scan: self.b_scan,
-            sp_receiver: self.sp_receiver.clone(),
-            labels: self.labels.clone(),
-            start: *range.start(),
-            end: *range.end(),
-            subscribed: false,
-            pending: VecDeque::new(),
-            done: false,
-        };
-        Box::pin(unfold(state, |mut state| async move {
-            let item = next_bundle(&mut state).await;
-            item.map(|bundle| (bundle, state))
-        }))
-    }
-}
-
-struct CoreStream<'a> {
-    client: &'a AsyncMutex<FrigateClient>,
-    driver: &'a AsyncMutex<FrigateWorker>,
-    b_scan: SecretKey,
-    sp_receiver: SpReceiver,
-    labels: Option<Vec<u32>>,
-    start: Height,
-    end: Height,
-    subscribed: bool,
-    pending: VecDeque<Result<BlockDataBundle, ChainError>>,
-    done: bool,
-}
-
-/// Drive the core pull stream one step: subscribe on first poll, fold history
-/// into per-height bundles, stop after `range.end()`.
-async fn next_bundle(state: &mut CoreStream<'_>) -> Option<Result<BlockDataBundle, ChainError>> {
-    loop {
-        if let Some(item) = state.pending.pop_front() {
-            if item.is_err() {
-                // Fail-fast: an error fact ends the pull stream (D6).
-                state.done = true;
-            }
-            return Some(item);
-        }
-        if state.done {
-            return None;
-        }
-        match pull_history(state).await {
-            Ok(true) => {}
-            Ok(false) => state.done = true,
-            Err(fact) => {
-                state.pending.push_back(Err(fact));
-            }
-        }
-    }
-}
-
-/// Subscribe from the range start and queue one bundle per confirmed height
-/// bucket. Returns `Ok(false)` once the sweep reached progress `1.0`.
-async fn pull_history(state: &mut CoreStream<'_>) -> Result<bool, ChainError> {
-    let client_mutex = state.client;
-    let driver_mutex = state.driver;
-    let mut client = client_mutex.lock().await;
-    let mut driver = driver_mutex.lock().await;
-    if !state.subscribed {
-        let subscribe_params = request::SpSubscribe {
-            scan_priv_key: state.b_scan,
-            spend_pub_key: state.sp_receiver.receiving_code().m_pubkey(),
-            start: Some(request::SpSubscribeStart::Point(
-                state.start.to_consensus_u32().into(),
-            )),
-            labels: state.labels.clone(),
-        };
-        if let Err(e) = drive(&mut driver, client.subscribe(subscribe_params))
-            .await
-            .map_err(|err| io_chain(&err))?
-        {
-            return Err(ChainError::SubscribeFailed {
-                detail: format!("silent-payments subscribe failed: {e}"),
-            });
-        }
-        state.subscribed = true;
-    }
-
-    loop {
-        match drive(&mut driver, client.events.next())
-            .await
-            .map_err(|err| io_chain(&err))?
-        {
-            Some(Event::Notification(Notification::SpSubscribe(notification))) => {
-                if !enqueue_core_history(state, &mut client, &mut driver, notification).await? {
-                    return Ok(false);
-                }
-            }
-            Some(_) => {}
-            None => {
-                return Err(ChainError::ConnectionLost {
-                    detail: "event stream closed during the pull sweep".to_owned(),
-                });
-            }
-        }
-    }
-}
-
-/// Queue one [`BlockDataBundle`] per confirmed height in `notification`.
-///
-/// `Ok(false)` means the sweep is finished (progress `1.0`, or the range end
-/// was reached). Height-0 entries are skipped: candidates ride the
-/// [`ChainMonitor`] surface.
-async fn enqueue_core_history(
-    state: &mut CoreStream<'_>,
-    client: &mut FrigateClient,
-    driver: &mut FrigateWorker,
-    notification: SpNotification,
-) -> Result<bool, ChainError> {
-    let mut by_height: BTreeMap<u32, Vec<TxTweak>> = BTreeMap::new();
-    for entry in notification.history {
-        if entry.height == 0 {
-            continue;
-        }
-        by_height.entry(entry.height).or_default().push(entry);
-    }
-
-    for (height, entries) in by_height {
-        let height = Height::from_consensus(height).map_err(|e| ChainError::Consistency {
-            detail: format!("invalid block height from backend: {e}"),
-        })?;
-        let header = drive(driver, client.get_block_header(height.to_consensus_u32()))
-            .await
-            .map_err(|err| io_chain(&err))?
-            .map_err(|e| ChainError::SweepFailed {
-                detail: format!("block header fetch at height {height} failed: {e}"),
-            })?;
-        let block_hash = header.header.block_hash();
-
-        let mut tweaks = Vec::new();
-        let mut matched_outputs = Vec::new();
-        for entry in &entries {
-            tweaks.push(entry.tweak_key);
-            let full_tx = match drive(driver, client.get_transaction(entry.tx_hash)).await {
-                Err(e) => return Err(io_chain(&e)),
-                Ok(Ok(full_tx)) => full_tx,
-                Ok(Err(e)) => {
-                    // Existing scanner fixture semantics: skip the transaction,
-                    // keep the sweep moving.
-                    warn!(
-                        "Skipping transaction {} after fetch failure: {e}",
-                        entry.tx_hash
-                    );
-                    continue;
-                }
-            };
-            let discovered = match process_outputs(
-                &full_tx.tx,
-                &state.b_scan,
-                &state.sp_receiver,
-                &entry.tweak_key,
-            ) {
-                Ok(discovered) => discovered,
-                Err(e) => {
-                    warn!("Skipping malformed transaction {}: {e}", entry.tx_hash);
-                    continue;
-                }
-            };
-            for (outpoint, output) in discovered {
-                matched_outputs.push(MatchedOutput {
-                    txid: outpoint.txid,
-                    vout: outpoint.vout,
-                    // WI-1/D-C: the real spend material flows through — no
-                    // `PublicKey` conversion that loses the spendable scalar.
-                    spend: Some(output),
-                });
-            }
-        }
-
-        state.pending.push_back(Ok(BlockDataBundle {
-            height,
-            block_hash,
-            tweaks,
-            matched_outputs,
-            matched_inputs: Vec::new(),
-            confirmation_depth: 1,
-        }));
-        if height >= state.end {
-            return Ok(false);
-        }
-    }
-
-    Ok(notification.progress < 1.0)
-}
-
 /// Connect and take the socket driver. [`FrigateClient::connect`] negotiates
 /// the version with the driver, then puts it back; nothing else polls it.
 async fn connect_client(host_url: &str) -> Result<(FrigateClient, FrigateWorker), ChainError> {
@@ -1334,12 +1102,6 @@ fn io_lost(err: &std::io::Error) -> MonitorEvent {
     FrigateAdapter::disconnected(ChainError::ConnectionLost {
         detail: format!("electrum connection ended: {err}"),
     })
-}
-
-fn io_chain(err: &std::io::Error) -> ChainError {
-    ChainError::ConnectionLost {
-        detail: format!("electrum connection ended: {err}"),
-    }
 }
 
 /// Track discovered outpoints and subscribe each new script once.

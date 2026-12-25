@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use anyhow::Result;
 use bitcoin::absolute::Height;
@@ -43,7 +44,7 @@ pub fn spender_unattested() -> Txid {
 /// the matcher — a receive-then-spend inside one sweep is discovered.
 pub struct LocalScanCore<B: ChainBackend + Send + Sync> {
     backend: B,
-    matcher: SpMatcher,
+    matcher: Arc<SpMatcher>,
     dust_limit: Amount,
     with_cutthrough: bool,
     /// Backend-attested tip (D4): arms the session's pull leg
@@ -54,12 +55,32 @@ pub struct LocalScanCore<B: ChainBackend + Send + Sync> {
     caps: CapabilitySet,
 }
 
+/// WI-7: the shared matcher lives behind an `Arc` so every leg of a backend
+/// (the pull core AND the live-delta leg) matches with ONE rolling
+/// owned-outpoint state — a live delta can spend what the pull sweep
+/// discovered, and clones of the backend share the same matching state.
+impl<B: ChainBackend + Send + Sync> Clone for LocalScanCore<B>
+where
+    B: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            matcher: Arc::clone(&self.matcher),
+            dust_limit: self.dust_limit,
+            with_cutthrough: self.with_cutthrough,
+            tip: self.tip,
+            caps: self.caps,
+        }
+    }
+}
+
 impl<B: ChainBackend + Send + Sync> LocalScanCore<B> {
     /// Bind a backend and matcher inputs. The core uses the FULL block-data
     /// flavor (`with_cutthrough` as given — blindbit's truth leg passes
     /// `false`, cut-through is reserved for live deltas).
     #[must_use]
-    pub const fn new(
+    pub fn new(
         backend: B,
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
@@ -69,7 +90,7 @@ impl<B: ChainBackend + Send + Sync> LocalScanCore<B> {
     ) -> Self {
         Self {
             backend,
-            matcher: SpMatcher::new(b_scan, sp_receiver, owned_outpoints),
+            matcher: Arc::new(SpMatcher::new(b_scan, sp_receiver, owned_outpoints)),
             dust_limit,
             with_cutthrough,
             tip: None,
@@ -94,7 +115,7 @@ impl<B: ChainBackend + Send + Sync> LocalScanCore<B> {
     /// The shared matcher (rolling owned-outpoint state included) — exposed
     /// for backends whose extra legs (live deltas) run their own block data.
     #[must_use]
-    pub const fn matcher(&self) -> &SpMatcher {
+    pub fn matcher(&self) -> &SpMatcher {
         &self.matcher
     }
 
