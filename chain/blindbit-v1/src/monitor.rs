@@ -461,7 +461,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
     ) -> Result<MonitorSession<Self>, ChainError> {
-        Self::bind_session(Self::connect(
+        let monitor = Self::connect(
             client,
             dust_limit,
             expected_network,
@@ -469,8 +469,9 @@ impl BlindbitMonitor {
             sp_receiver,
             owned_outpoints,
         )
-        .await?, false)
-        .await
+        .await?;
+        let (height, hash) = monitor.verified_tip().await?;
+        Self::resume_session(monitor, (height, hash), false).await
     }
 
     /// Like [`BlindbitMonitor::connect_and_bind`], with the WI-7 live leg
@@ -487,7 +488,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
     ) -> Result<MonitorSession<Self>, ChainError> {
-        Self::bind_session(Self::connect(
+        let monitor = Self::connect(
             client,
             dust_limit,
             expected_network,
@@ -495,24 +496,80 @@ impl BlindbitMonitor {
             sp_receiver,
             owned_outpoints,
         )
-        .await?, true)
-        .await
+        .await?;
+        let (height, hash) = monitor.verified_tip().await?;
+        Self::resume_session(monitor, (height, hash), true).await
+    }
+
+    /// WI-9 (rule 5 reconnect): bind a session whose pull leg re-sweeps from
+    /// a CONSUMER-supplied checkpoint — the persisted checkpoint of an
+    /// earlier session (`MonitorSession::checkpoint`). The tip is verified
+    /// exactly as in [`Self::connect_and_bind`] (the pull leg runs
+    /// `checkpoint+1..=verified_tip` through the shared fold); the supplied
+    /// checkpoint's hash itself was committed on observed hashes by the
+    /// earlier session, and re-verifying it against the data path is the
+    /// consumer's mandatory resume step (D4). Without a live leg.
+    pub async fn connect_and_resume(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+        checkpoint: (Height, BlockHash),
+    ) -> Result<MonitorSession<Self>, ChainError> {
+        let monitor = Self::connect(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+        )
+        .await?;
+        Self::resume_session(monitor, checkpoint, false).await
+    }
+
+    /// Like [`BlindbitMonitor::connect_and_resume`], with the WI-7 live leg
+    /// folded in (see [`Self::connect_and_bind_with_live`]).
+    pub async fn connect_and_resume_with_live(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+        checkpoint: (Height, BlockHash),
+    ) -> Result<MonitorSession<Self>, ChainError> {
+        let monitor = Self::connect(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+        )
+        .await?;
+        Self::resume_session(monitor, checkpoint, true).await
     }
 
     /// Shared binding: verify the tip, arm the session's pull leg (D4/D-D)
-    /// and optionally fold the live source in (WI-7/D1).
-    async fn bind_session(
-        monitor: Self,
+    /// and optionally fold the live source in (WI-7/D1). The session
+    /// checkpoint is the CALLER's (`connect_and_bind` passes the
+    /// backend-verified tip; `connect_and_resume` the consumer's persisted
+    /// checkpoint, WI-9).
+    async fn resume_session(
+        mut monitor: Self,
+        checkpoint: (Height, BlockHash),
         with_live: bool,
     ) -> Result<MonitorSession<Self>, ChainError> {
-        let mut monitor = monitor;
         let (height, hash) = monitor.verified_tip().await?;
         {
             // Still uniquely held here: arm the pull leg before sharing.
             let inner = Arc::make_mut(&mut monitor.inner);
             inner.core.set_verified_tip((height, hash));
         }
-        let mut session = MonitorSession::new(monitor.clone(), (height, hash));
+        let mut session = MonitorSession::new(monitor.clone(), checkpoint);
         if with_live {
             session = session.with_live_source(
                 Box::new(crate::live::BlindbitLiveSource::new(monitor)),
@@ -822,6 +879,63 @@ mod tests {
         assert!(
             !requests.iter().any(|path| path.starts_with("/tweaks/")),
             "history (pull leg or sweep) never touches /tweaks/, got {requests:?}"
+        );
+    }
+
+    /// WI-9: `connect_and_resume` binds the session at the CONSUMER's
+    /// checkpoint and the pull leg re-sweeps `checkpoint+1..=verified_tip`
+    /// through the shared fold (rule-5 reconnect on the public surface).
+    #[test]
+    fn resume_session_rebinds_at_consumer_checkpoint_and_resweeps() {
+        let mut routes = vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":105}"#.to_owned()),
+        ];
+        for h in 100..=105u32 {
+            let h_str = h.to_string();
+            routes.push((format!("/tweak-index/{h_str}"), 200, "[]".to_owned()));
+            routes.push((
+                format!("/filter/new-utxos/{h_str}"),
+                200,
+                filter_json(HASH_A, h),
+            ));
+            routes.push((format!("/filter/spent/{h_str}"), 200, filter_json(HASH_A, h)));
+            routes.push((format!("/utxos/{h_str}"), 200, "[]".to_owned()));
+        }
+        let server = spawn_mock(routes);
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let (scan_sk, receiver) = test_scan_secret();
+        let mut session = block_on(BlindbitMonitor::connect_and_resume(
+            BlindbitClient::new(&url(server.port)).expect("client"),
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            (height(99), hash_a),
+        ))
+        .expect("resume session");
+        assert_eq!(
+            session.checkpoint(),
+            (height(99), hash_a),
+            "the session binds at the CONSUMER checkpoint, never a fresh tip"
+        );
+        session.startup_sweep().expect("sweep");
+        let events: Vec<_> =
+            block_on(session.events().expect("events").collect::<Vec<_>>());
+        // The pull leg sweeps 100..=105 (empty, no live source): no facts.
+        assert!(events.is_empty(), "quiet resume, got {events:?}");
+
+        let requested = server.requested();
+        assert!(
+            requested.iter().any(|p| p == "/tweak-index/100")
+                && requested.iter().any(|p| p == "/tweak-index/105"),
+            "the resume pull leg re-sweeps checkpoint+1..=verified_tip through the full index, got {requested:?}"
+        );
+        assert!(
+            !requested.iter().any(|p| p.starts_with("/tweaks/")),
+            "the resume pull leg never touches cut-through, got {requested:?}"
         );
     }
 

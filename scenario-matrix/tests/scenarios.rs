@@ -2,13 +2,14 @@
 //!
 //! Each named scenario asserts a CONSUMER-VISIBLE contract (event
 //! sequences, checkpoint safety) over the real wire clients against the fake
-//! servers. Scenarios that document CURRENT (pre-unification) behavior which
-//! VIOLATES the contract are marked `#[ignore = "<violated clause>"]` —
-//! they are the integration card's checklist, not bugs to fix here.
+//! servers. The matrix is fully green (WI-9): every scenario runs on the
+//! unified surface — backend-parametric where the contract is shared — and
+//! the ONLY scanner-driven scenarios are the `legacy_`-prefixed S7–S11
+//! counterparts (deprecated `FrigateScanner`, D-B).
 //!
-//! See README.md for the scenario → clause → observable matrix.
+//! See README.md for the scenario → backend → clause → observable matrix.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -441,8 +442,10 @@ async fn s6_identity_probe_refusal() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenarios 7–12: electrum/frigate side (push stream), real FrigateScanner
-// against the fake electrum server.
+// Scenarios 7–12: electrum/frigate side (push stream), real wire clients
+// against the fake electrum server. `legacy_*` scenarios drive the raw
+// FrigateScanner (kept behind the prefix per D-B until Dana migrates); the
+// unprefixed unified scenarios drive `FrigateMonitor`.
 // ---------------------------------------------------------------------------
 
 struct Wallet {
@@ -619,12 +622,14 @@ fn extend_header(prev: BlockHash, height: u32, salt: u32) -> Header {
     }
 }
 
-/// S7 — mandatory startup sweep delivers confirmed scan events with the
-/// block hash of the header path, then [`frigate::FrigateEvent::CaughtUp`]
-/// at progress 1.0. The stream stays open after catch-up. Contract: D2
-/// (one-shot mandatory startup sweep), D1 (single event stream shape).
+/// LEGACY S7 — the pre-unification scanner surface (D-B keeps
+/// `FrigateScanner` until Dana migrates): mandatory startup sweep delivers
+/// confirmed scan events with the block hash of the header path, then
+/// [`frigate::FrigateEvent::CaughtUp`] at progress 1.0. The stream stays
+/// open after catch-up. Contract: D2 (one-shot mandatory startup sweep),
+/// D1 (single event stream shape). The UNIFIED version is `s7_` below.
 #[tokio::test]
-async fn s7_startup_sweep_delivers_confirmed_events_then_closes() {
+async fn legacy_s7_startup_sweep_delivers_confirmed_events_then_closes() {
     let wallet = wallet();
     let (tweak, payment, _outpoint, _out_script) =
         fabricate_payment(&wallet.b_scan, &wallet.b_spend);
@@ -679,10 +684,11 @@ async fn s7_startup_sweep_delivers_confirmed_events_then_closes() {
     );
 }
 
-/// S8 — height-0 (mempool) rows in the subscription history are confined to
-/// candidates: they NEVER produce confirmed scan events. Contract: D2.
+/// LEGACY S8 — scanner surface (D-B): height-0 (mempool) rows in the
+/// subscription history are confined to candidates: they NEVER produce
+/// confirmed scan events. Contract: D2. The UNIFIED version is `s8_` below.
 #[tokio::test]
-async fn s8_height_0_mempool_rows_never_confirm() {
+async fn legacy_s8_height_0_mempool_rows_never_confirm() {
     let wallet = wallet();
     let secp = Secp256k1::new();
     let (tweak, payment, _outpoint, _script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
@@ -728,11 +734,11 @@ async fn s8_height_0_mempool_rows_never_confirm() {
     );
 }
 
-/// S9 — subscribe-time sweep failure is terminal: the consumer sees the
-/// event stream close with no partial data. Contract: D2
-/// (terminal-on-sweep-failure).
+/// LEGACY S9 — scanner surface (D-B): subscribe-time sweep failure is
+/// terminal: the consumer sees the event stream close with no partial data.
+/// Contract: D2. The UNIFIED version is `s9_` below.
 #[tokio::test]
-async fn s9_subscribe_time_sweep_failure_is_terminal() {
+async fn legacy_s9_subscribe_time_sweep_failure_is_terminal() {
     let wallet = wallet();
     let script = ElectrumScript::default().with_chain(10);
     let mut script = script;
@@ -763,10 +769,11 @@ async fn s9_subscribe_time_sweep_failure_is_terminal() {
     );
 }
 
-/// S10 — mid-sweep connection loss surfaces as a closed event stream (the
-/// trait reports facts; terminality is consumer policy). Contract: D6.
+/// LEGACY S10 — scanner surface (D-B): mid-sweep connection loss surfaces
+/// as a closed event stream (the trait reports facts; terminality is
+/// consumer policy). Contract: D6. The UNIFIED version is `s10_` below.
 #[tokio::test]
-async fn s10_connection_loss_surfaces_as_closed_stream() {
+async fn legacy_s10_connection_loss_surfaces_as_closed_stream() {
     let wallet = wallet();
     let secp = Secp256k1::new();
     let (tweak, payment, _outpoint, _script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
@@ -823,12 +830,13 @@ async fn s10_connection_loss_surfaces_as_closed_stream() {
     );
 }
 
-/// S11 — history rewrite/reorg on a script hash: when the server's history
-/// for a script changes between queries (staged rewrite: mempool →
-/// confirmed), the consumer's re-sweep recomputes from the new truth.
-/// Contract: D2 (unconfirmed→confirmed only in the history sweep), D5.
+/// LEGACY S11 — scanner surface (D-B): history rewrite/reorg on a script
+/// hash: when the server's history for a script changes between queries
+/// (staged rewrite: mempool → confirmed), the consumer's re-sweep recomputes
+/// from the new truth. Contract: D2 (unconfirmed→confirmed only in the
+/// history sweep), D5. The UNIFIED version is `s11_` below.
 #[tokio::test]
-async fn s11_history_rewrite_recomputed_on_resweep() {
+async fn legacy_s11_history_rewrite_recomputed_on_resweep() {
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Debug));
     let wallet = wallet();
     let secp = Secp256k1::new();
@@ -1928,5 +1936,1005 @@ async fn s18_header_reorg_same_height_different_hash_invalidates_and_rederives()
         monitor.checkpoint(),
         (height(13), b13.block_hash()),
         "the checkpoint commits onto the re-derived height under the live hash"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WI-9: the unified surface. S1–S6 gain BlindbitMonitor/session variants
+// (`s*b`), S7–S11 are ported to `FrigateMonitor` (unprefixed), and the raw
+// `FrigateScanner` versions stay behind the `legacy_` prefix above (D-B:
+// the scanner is kept until Dana migrates). Where the contract is SHARED
+// across backends, the assertion lives in ONE backend-parametric helper
+// over the unified `MonitorEvent` stream.
+// ---------------------------------------------------------------------------
+
+/// The failure-facts clause (CONTRACT rules 4/8), backend-parametric: the
+/// failure fact surfaces as ONE terminal `Disconnected(ChainError)` stream
+/// item and the stream ends — no events follow, no silent retry. Both the
+/// blindbit session scenarios (`s4b`) and the `FrigateMonitor` scenarios
+/// (`s9`, `s10`) drive this helper, so the shared clause cannot drift.
+async fn assert_disconnected_fact_then_stream_end(
+    events: &mut Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>,
+) -> ChainError {
+    loop {
+        let event = next_monitor_event(events)
+            .await
+            .expect("stream ended without the failure fact");
+        if let MonitorEvent::Disconnected(err) = event {
+            assert!(
+                next_monitor_event(events).await.is_none(),
+                "no events may follow the terminal failure fact (CONTRACT rule 4)"
+            );
+            return err;
+        }
+    }
+}
+
+/// The blindbit session constructor shared by the `s*b` variants: a
+/// [`backend_blindbit_v1::BlindbitMonitor`] session re-bound from a
+/// consumer checkpoint (WI-9 rule-5 reconnect surface).
+async fn blindbit_resume_session(
+    url: &str,
+    wallet: &Wallet,
+    checkpoint: (Height, BlockHash),
+) -> Result<
+    spdk_core::monitor::MonitorSession<backend_blindbit_v1::BlindbitMonitor>,
+    spdk_core::monitor::ChainError,
+> {
+    backend_blindbit_v1::BlindbitMonitor::connect_and_resume(
+        backend_blindbit_v1::BlindbitClient::new(url).expect("client"),
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet.b_scan,
+        wallet.sp_receiver.clone(),
+        HashSet::new(),
+        checkpoint,
+    )
+    .await
+}
+
+/// Drain one session's pull leg to completion (liveness-bounded reads; the
+/// stream ends when the sweep is done — no live source is bound).
+async fn drain_pull_leg(session_events: &mut Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>) {
+    while next_monitor_event(session_events).await.is_some() {}
+}
+
+/// S1b — blindbit SESSION variant of S1 (D3/D4/D5/D-K on the unified
+/// surface): the consumer's session checkpoint commits on observed hashes
+/// (deep EMPTY heights included, D-K); a repoint ABOVE the checkpoint
+/// survives: the mandatory resume verification reads the checkpoint height
+/// from the backend's own data path, the re-bound session re-attests the
+/// repointed tip, and the live tick reports the new tip as a FACT — no
+/// abort, no silent rescan from 0.
+#[tokio::test]
+async fn s1b_blindbit_session_repoint_above_checkpoint_resumes_safely() {
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+
+    // Session 1: sweep AA 1..=60 from the genesis checkpoint.
+    let fixture = BlindbitFixture::start(BlindbitScript::new_chain(60, 0xAA));
+    let mut session = blindbit_resume_session(&fixture.url, &wallet, (height(0), genesis))
+        .await
+        .expect("resume session bound");
+    session.startup_sweep().expect("one-shot startup sweep gate");
+    {
+        let mut events = session.events().expect("events stream after sweep");
+        drain_pull_leg(&mut events).await;
+    }
+    let checkpoint = session.checkpoint();
+    assert!(
+        checkpoint.0 > height(0),
+        "deep empty heights commit (D-K), got {checkpoint:?}"
+    );
+    assert_eq!(
+        checkpoint.1,
+        derived_hash(0xAA, checkpoint.0.to_consensus_u32()),
+        "hash-backed commits on the AA chain (D3), got {checkpoint:?}"
+    );
+    drop(session);
+
+    // The instance is re-pointed: BB chain forking ABOVE the checkpoint at
+    // 61; the shared prefix 1..=60 is identical.
+    let mut repointed = BlindbitScript::new_chain(70, 0xBB);
+    for h in 1..=60u32 {
+        repointed.blocks.insert(
+            h,
+            scenario_matrix::BlindbitBlock {
+                hash: derived_hash(0xAA, h),
+                full_tweaks: vec![],
+                cut_through_tweaks: vec![],
+            },
+        );
+    }
+    let fixture = BlindbitFixture::start(repointed);
+
+    // MANDATORY first step of every resume (D4): verify the checkpoint hash
+    // against a block observed in the backend's own data path.
+    {
+        let backend = backend_blindbit_v1::BlindbitBackend::new(
+            backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client"),
+        );
+        let mut stream = backend
+            .get_block_data_for_range(checkpoint.0..=checkpoint.0, Amount::from_sat(0), false);
+        let block = stream.next().await.expect("block data").expect("ok");
+        let observed = ObservedBlock {
+            height: block.blkheight().to_consensus_u32(),
+            hash: block.blkhash(),
+        };
+        verify_resume(
+            &ChainCheckpoint {
+                height: checkpoint.0.to_consensus_u32(),
+                block_hash: checkpoint.1,
+            },
+            &observed,
+        )
+        .expect("shared prefix survives a repoint above the checkpoint");
+    }
+
+    // Re-bind (rule 5): the SAME consumer checkpoint, the repointed tip
+    // re-attested, the live leg folded in; the live tick reports the new
+    // tip as a fact.
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let mut live = backend_blindbit_v1::BlindbitMonitor::connect_and_resume_with_live(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet.b_scan,
+        wallet.sp_receiver,
+        HashSet::new(),
+        checkpoint,
+    )
+    .await
+    .expect("re-bind on the repointed chain");
+    assert_eq!(
+        live.checkpoint(),
+        checkpoint,
+        "the re-bound session resumes from the consumer checkpoint"
+    );
+    live.startup_sweep().expect("one-shot gate");
+    let mut events = live.events().expect("events stream after sweep");
+    // The pull leg re-sweeps the forked segment (quiet), then the live
+    // tick's first observation is the connect-time tip report (rule 11).
+    let tip_fact = loop {
+        match next_stream_event(&mut events).await {
+            MonitorEvent::Tip { height, block_hash } => break (height, block_hash),
+            MonitorEvent::Extension(_) | MonitorEvent::CaughtUp => {}
+            other => panic!("no abort on a repoint above the checkpoint, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        tip_fact,
+        (height(70), derived_hash(0xBB, 70)),
+        "the repointed tip is attested in the data path and reported as a fact"
+    );
+    // A quiet tick ends the stream — never an abort, never a rescan from 0.
+    assert!(
+        next_monitor_event(&mut events).await.is_none(),
+        "the quiet tick ends the stream without facts"
+    );
+}
+
+/// S2b — blindbit SESSION variant of S2: a repoint AT/BELOW the consumer's
+/// session checkpoint (a reorg across the checkpoint) is a LOUD abort: the
+/// mandatory resume verification reads the checkpoint height from the
+/// backend's own data path and the hash mismatch is a typed failure —
+/// never a silent rescan from 0 (D4/D5).
+#[tokio::test]
+async fn s2b_blindbit_session_reorg_across_checkpoint_is_a_loud_abort() {
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+
+    // Session 1 on the AA chain 1..=60; the consumer persists its
+    // hash-backed session checkpoint.
+    let fixture = BlindbitFixture::start(BlindbitScript::new_chain(60, 0xAA));
+    let mut session = blindbit_resume_session(&fixture.url, &wallet, (height(0), genesis))
+        .await
+        .expect("resume session bound");
+    session.startup_sweep().expect("one-shot gate");
+    {
+        let mut events = session.events().expect("events stream");
+        drain_pull_leg(&mut events).await;
+    }
+    let checkpoint = session.checkpoint();
+    assert!(checkpoint.0 > height(0), "hash-backed commits (D-K)");
+    drop(session);
+
+    // The instance is re-pointed to the BB chain forking at 30 — BELOW the
+    // checkpoint. The checkpoint height is re-landed under a different hash.
+    let mut repointed = BlindbitScript::new_chain(70, 0xBB);
+    for h in 1..=29u32 {
+        repointed.blocks.insert(
+            h,
+            scenario_matrix::BlindbitBlock {
+                hash: derived_hash(0xAA, h),
+                full_tweaks: vec![],
+                cut_through_tweaks: vec![],
+            },
+        );
+    }
+    let fixture = BlindbitFixture::start(repointed);
+
+    // Mandatory resume verification (D4): the data-path observation of the
+    // checkpoint height no longer matches the committed hash.
+    let backend = backend_blindbit_v1::BlindbitBackend::new(
+        backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client"),
+    );
+    let mut stream = backend
+        .get_block_data_for_range(checkpoint.0..=checkpoint.0, Amount::from_sat(0), false);
+    let block = stream.next().await.expect("block data").expect("ok");
+    let observed = ObservedBlock {
+        height: block.blkheight().to_consensus_u32(),
+        hash: block.blkhash(),
+    };
+    let err = verify_resume(
+        &ChainCheckpoint {
+            height: checkpoint.0.to_consensus_u32(),
+            block_hash: checkpoint.1,
+        },
+        &observed,
+    )
+    .expect_err("a reorg across the checkpoint must abort loudly");
+    assert!(
+        matches!(err, ChainIntegrityError::CheckpointMismatch { .. }),
+        "typed loud abort, never a silent rescan from 0, got {err:?}"
+    );
+}
+
+/// S3b — blindbit SESSION variant of S3: a stale instance serves old-chain
+/// residue above the new tip. The monitor reports FACTS only: connect-time
+/// `verified_tip` attests the residue tip (the residue is internally
+/// consistent — the filter endpoints agree), so the LOUD gate is the
+/// consumer's mandatory resume verification cross-checked against the live
+/// chain's parent links → `HashContinuityBreak`, scan aborted (D4/D5).
+#[tokio::test]
+async fn s3b_blindbit_session_stale_residue_refuses_resume() {
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+
+    // Consumer checkpoint on the AA chain 1..=50 (deep commits, D-K).
+    let fixture = BlindbitFixture::start(BlindbitScript::new_chain(50, 0xAA));
+    let mut session = blindbit_resume_session(&fixture.url, &wallet, (height(0), genesis))
+        .await
+        .expect("resume session bound");
+    session.startup_sweep().expect("one-shot gate");
+    {
+        let mut events = session.events().expect("events stream");
+        drain_pull_leg(&mut events).await;
+    }
+    let checkpoint = session.checkpoint();
+    assert_eq!(
+        checkpoint.1,
+        derived_hash(0xAA, checkpoint.0.to_consensus_u32()),
+        "hash-backed commits on the AA chain, got {checkpoint:?}"
+    );
+    drop(session);
+    let cp = checkpoint.0.to_consensus_u32();
+
+    // Stale instance: BB chain tip 70 whose {cp}..=70 — the checkpoint height
+    // INCLUDED — are OLD-chain (AA) residue. That inclusion is the trap:
+    // the checkpoint hash itself still verifies against the residue.
+    let mut stale = BlindbitScript::new_chain(70, 0xBB);
+    for h in cp..=70u32 {
+        stale.blocks.insert(
+            h,
+            scenario_matrix::BlindbitBlock {
+                hash: derived_hash(0xAA, h), // stale residue
+                full_tweaks: vec![],
+                cut_through_tweaks: vec![],
+            },
+        );
+    }
+    let fixture = BlindbitFixture::start(stale);
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let monitor = backend_blindbit_v1::BlindbitMonitor::connect(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet.b_scan,
+        wallet.sp_receiver,
+        HashSet::new(),
+    )
+    .await
+    .expect("facts only: connect attests what the data path serves");
+    let (tip, hash) = monitor.verified_tip().await.expect("attested tip");
+    assert_eq!(
+        (tip, hash),
+        (height(70), derived_hash(0xAA, 70)),
+        "the residue tip is internally consistent: the monitor reports the fact, the consumer verifies"
+    );
+
+    // The residue continues the OLD chain: hash verification of the
+    // checkpoint height alone PASSES (the trap)…
+    let backend = monitor_data_path(&fixture.url);
+    let mut stream =
+        backend.get_block_data_for_range(height(cp)..=height(cp), Amount::from_sat(0), false);
+    let block = stream.next().await.expect("block data").expect("ok");
+    let observed = ObservedBlock {
+        height: block.blkheight().to_consensus_u32(),
+        hash: block.blkhash(),
+    };
+    assert_eq!(observed.hash, derived_hash(0xAA, cp));
+    assert!(
+        verify_resume(
+            &ChainCheckpoint {
+                height: checkpoint.0.to_consensus_u32(),
+                block_hash: checkpoint.1,
+            },
+            &observed,
+        )
+        .is_ok(),
+        "the residue continues the old chain — bare hash verification alone passes"
+    );
+
+    // …but the residue contradicts the live chain's own parent links
+    // (live chain says the parent of 56 is BB-55): hash continuity breaks,
+    // typed error, scan aborted.
+    let mut stream =
+        backend.get_block_data_for_range(height(55)..=height(58), Amount::from_sat(0), false);
+    let mut collected: Vec<(u32, BlockHash)> = Vec::new();
+    while let Some(item) = stream.next().await {
+        let b = item.expect("block data");
+        collected.push((b.blkheight().to_consensus_u32(), b.blkhash()));
+    }
+    let links: Vec<BlockLink> = collected
+        .iter()
+        .map(|(h, hash)| BlockLink {
+            height: *h,
+            hash: *hash,
+            parent_hash: derived_hash(0xBB, h - 1),
+        })
+        .collect();
+    assert!(
+        matches!(
+            validate_chain(&links),
+            Err(ChainIntegrityError::HashContinuityBreak { .. })
+        ),
+        "the residue contradicts the live chain's parent links — loud abort"
+    );
+}
+
+/// The backend data-path handle used by the `s*b` resume verifications.
+fn monitor_data_path(url: &str) -> backend_blindbit_v1::BlindbitBackend {
+    backend_blindbit_v1::BlindbitBackend::new(
+        backend_blindbit_v1::BlindbitClient::new(url).expect("client"),
+    )
+}
+
+/// S4b — blindbit SESSION variant of S4 (D-J on the unified surface):
+/// empty-but-valid index data grades through the SESSION pull leg's shared
+/// [`spdk_core::monitor::ZeroMatchGate`] — the consumer keeps scanning
+/// through the warn range, then the hard-fail surfaces as ONE loud
+/// `Disconnected(Consistency)` fact and the stream ends; never silently
+/// swallowed as "no payments". Shared failure-fact assertion:
+/// [`assert_disconnected_fact_then_stream_end`] (backend-parametric).
+#[tokio::test]
+async fn s4b_blindbit_session_empty_but_valid_is_a_graded_zero_match() {
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+    let mut script = BlindbitScript::new_chain(400, 0xCC);
+    script.empty_but_valid = true;
+    let fixture = BlindbitFixture::start(script);
+
+    let mut session = blindbit_resume_session(&fixture.url, &wallet, (height(0), genesis))
+        .await
+        .expect("resume session bound");
+    session.startup_sweep().expect("one-shot gate");
+    let mut events = session.events().expect("events stream after sweep");
+    // The pull leg sweeps 1..=400 through the shared fold: warn first
+    // (the consumer keeps scanning), then hard-fail past the tip-movement
+    // limit (144) — mid-sweep, before the mis-configured tail is silently
+    // reported empty.
+    let err = assert_disconnected_fact_then_stream_end(&mut events).await;
+    eprintln!("S4B-DEBUG fact: {err:?}");
+    let (index_hits, _) = fixture.flavor_hits();
+    eprintln!("S4B-DEBUG index_hits: {}", index_hits.len());
+    assert!(
+        index_hits.len() < 400,
+        "the graded signal aborted the sweep at {} served blocks, never reaching the mis-configured tail",
+        index_hits.len()
+    );
+}
+
+/// S5b — blindbit SESSION variant of S5 (flavor routing on the unified
+/// surface): the session pull leg (the resume re-sweep) drives the FULL
+/// `/tweak-index` only; the WI-7 live tick drives `/tweaks` only — live
+/// deltas never touch the full index and history never touches
+/// cut-through.
+#[tokio::test]
+async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
+    use bitcoin::secp256k1::PublicKey;
+
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+    let tweak_a = PublicKey::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[1u8; 32]).expect("sk"),
+    );
+    let tweak_b = PublicKey::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[2u8; 32]).expect("sk"),
+    );
+    let mut script = BlindbitScript::new_chain(10, 0xDD);
+    let block = script.blocks.get_mut(&5).expect("block 5");
+    block.full_tweaks = vec![tweak_a, tweak_b];
+    block.cut_through_tweaks = vec![tweak_a]; // dust-filtered cut-through
+    let fixture = BlindbitFixture::start(script);
+
+    // Pure pull session: the resume re-sweep drives the full index only.
+    let mut session = blindbit_resume_session(&fixture.url, &wallet, (height(0), genesis))
+        .await
+        .expect("resume session bound");
+    session.startup_sweep().expect("one-shot gate");
+    {
+        let mut events = session.events().expect("events stream");
+        drain_pull_leg(&mut events).await;
+    }
+    drop(session);
+    let (mut index_hits, cut_hits) = fixture.flavor_hits();
+    assert_eq!(
+        cut_hits,
+        Vec::<u32>::new(),
+        "history never touches cut-through"
+    );
+    // The backend fetch stream is `buffered(CONCURRENT_FILTER_REQUESTS)`:
+    // hit ORDER is nondeterministic under load — compare as a set.
+    index_hits.sort_unstable();
+    assert_eq!(
+        index_hits,
+        (1..=10).collect::<Vec<u32>>(),
+        "one full-index hit per swept block, got {index_hits:?}"
+    );
+
+    // Live session bound at the tip (pull leg empty), two consumer ticks
+    // (D-H): first observation, then a staged chain advance 11..=12.
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let mut live = backend_blindbit_v1::BlindbitMonitor::connect_and_bind_with_live(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet.b_scan,
+        wallet.sp_receiver,
+        HashSet::new(),
+    )
+    .await
+    .expect("live session bound at the verified tip");
+    live.startup_sweep().expect("one-shot gate");
+    {
+        let mut events = live.events().expect("events stream");
+        drain_pull_leg(&mut events).await; // first tick: the Tip{10} report
+    }
+    fixture.update(|script| {
+        script.tip = 12;
+        for h in 11..=12u32 {
+            script.blocks.insert(
+                h,
+                scenario_matrix::BlindbitBlock {
+                    hash: derived_hash(0xDD, h),
+                    full_tweaks: vec![tweak_a, tweak_b],
+                    cut_through_tweaks: vec![tweak_a],
+                },
+            );
+        }
+    });
+    {
+        let mut events = live.events().expect("second tick");
+        // The session re-sweeps 11..=12 from its checkpoint (rule 5, full
+        // index), then the live tick folds the cut-through deltas and
+        // reports the new tip as a fact.
+        let tip_fact = loop {
+            match next_stream_event(&mut events).await {
+                MonitorEvent::Tip { height, block_hash } => break (height, block_hash),
+                MonitorEvent::Extension(_) | MonitorEvent::CaughtUp => {}
+                other => panic!("unexpected event on the live tick, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            tip_fact,
+            (height(12), derived_hash(0xDD, 12)),
+            "the advanced tip is reported as a fact"
+        );
+        assert!(
+            next_monitor_event(&mut events).await.is_none(),
+            "the quiet tick ends the stream"
+        );
+    }
+    let (mut index_hits, mut cut_hits) = fixture.flavor_hits();
+    index_hits.sort_unstable();
+    cut_hits.sort_unstable();
+    assert_eq!(
+        cut_hits,
+        vec![11, 12],
+        "live deltas hit the cut-through endpoint only, got {cut_hits:?}"
+    );
+    assert_eq!(
+        index_hits,
+        (1..=10).collect::<Vec<u32>>(),
+        "the live tick drives NO full-index hits: the pull leg stayed at its armed tip, the deltas came from cut-through alone"
+    );
+}
+
+/// S6b — blindbit SESSION variant of S6: the identity and flavor refusals
+/// are the monitor's CONNECT-TIME probe on the unified surface (D4/D6) —
+/// a wrong self-reported network, no usable tweak flavor, or a genesis
+/// contradiction refuse to scan with typed errors; a matching identity
+/// probes clean and the session binds.
+#[tokio::test]
+async fn s6b_blindbit_session_identity_probe_refusal() {
+    let genesis = genesis_block(Network::Regtest).block_hash();
+
+    // (a) matching self-report → connect succeeds, the session binds.
+    let wallet_a = wallet();
+    let ok = BlindbitScript::new_chain(10, 0xEE);
+    let fixture = BlindbitFixture::start(ok);
+    let mut session = blindbit_resume_session(&fixture.url, &wallet_a, (height(0), genesis))
+        .await
+        .expect("matching identity probes clean");
+    session.startup_sweep().expect("one-shot gate");
+    drop(session);
+
+    // (b) wrong self-reported network → typed refusal, no scan.
+    let wallet_b = wallet();
+    let mut wrong_net = BlindbitScript::new_chain(10, 0xEE);
+    wrong_net.network = "main".to_owned();
+    let fixture = BlindbitFixture::start(wrong_net);
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let err = backend_blindbit_v1::BlindbitMonitor::connect(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet_b.b_scan,
+        wallet_b.sp_receiver,
+        HashSet::new(),
+    )
+    .await
+    .expect_err("wrong self-reported network refuses to scan");
+    assert!(
+        matches!(err, ChainError::Consistency { .. }),
+        "typed identity refusal, got {err:?}"
+    );
+
+    // (c) no usable tweak flavor → refuse to scan blindly (D6).
+    let wallet_c = wallet();
+    let mut no_flavor = BlindbitScript::new_chain(10, 0xEE);
+    no_flavor.tweaks_full_basic = false;
+    no_flavor.tweaks_full_with_dust_filter = false;
+    no_flavor.tweaks_cut_through_with_dust_filter = false;
+    let fixture = BlindbitFixture::start(no_flavor);
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let err = backend_blindbit_v1::BlindbitMonitor::connect(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet_c.b_scan,
+        wallet_c.sp_receiver,
+        HashSet::new(),
+    )
+    .await
+    .expect_err("no usable flavor refuses to scan");
+    assert!(
+        matches!(err, ChainError::CapabilityRefused { .. }),
+        "typed capability refusal, got {err:?}"
+    );
+
+    // (d) genesis contradiction → the block-0 attestation disagrees with
+    // the expected chain's genesis → typed refusal.
+    let wallet_d = wallet();
+    let mut bad_genesis = BlindbitScript::new_chain(10, 0xEE);
+    bad_genesis.blocks.insert(
+        0,
+        scenario_matrix::BlindbitBlock {
+            hash: derived_hash(0x11, 0),
+            full_tweaks: vec![],
+            cut_through_tweaks: vec![],
+        },
+    );
+    let fixture = BlindbitFixture::start(bad_genesis);
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let err = backend_blindbit_v1::BlindbitMonitor::connect(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet_d.b_scan,
+        wallet_d.sp_receiver,
+        HashSet::new(),
+    )
+    .await
+    .expect_err("genesis contradiction refuses to scan");
+    assert!(
+        matches!(err, ChainError::Consistency { .. }),
+        "typed genesis refusal, got {err:?}"
+    );
+}
+
+/// S7 — the unified counterpart of legacy S7 (WI-9): the mandatory startup
+/// sweep on [`frigate::FrigateMonitor`] delivers the confirmed payment with
+/// the block hash of the header path (D3/D4), the D-E `CaughtUp` fact ends
+/// the sweep BEFORE the live leg opens (the pull→push leg-switch
+/// `Extension` fact, D1), and the stream STAYS OPEN after catch-up. The
+/// legacy name said "`then_closes`" — the stream never closes; the rename
+/// pins the real behavior. Contract: D1, D2, D3, D-E.
+#[tokio::test]
+async fn s7_startup_sweep_delivers_confirmed_events_then_stays_live() {
+    let wallet = wallet();
+    let (tweak, payment, outpoint, _out_script) =
+        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let script = ElectrumScript::default().with_chain(10);
+    let headers = script.headers.clone();
+    let hash_at = move |h: u32| headers[&h].block_hash();
+    let mut script = script;
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&Secp256k1::new()),
+    }];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    script.txs = txs;
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after sweep");
+
+    // Behavioral: the sweep confirms the payment under its OWN block hash
+    // from the header path (D3/D4).
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("the sweep emits the payment confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the payment, got {confirmed:?}");
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(
+        confirmed.block_hash,
+        Some(hash_at(5)),
+        "block hash from the header path"
+    );
+
+    // Facts (D-E): CaughtUp ends the sweep BEFORE the live leg opens.
+    let mut caught_up = false;
+    loop {
+        match next_stream_event(&mut events).await {
+            MonitorEvent::CaughtUp => caught_up = true,
+            MonitorEvent::Extension(_) if caught_up => break,
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            other => panic!("unexpected event between sweep and live leg: {other:?}"),
+        }
+    }
+    assert!(caught_up, "CaughtUp precedes the live leg");
+
+    // The stream stays open after catch-up (the live leg waits for pushes) —
+    // the legacy S7 name ("then_closes") was stale.
+    let quiet =
+        tokio::time::timeout(Duration::from_millis(500), futures::StreamExt::next(&mut events))
+            .await;
+    assert!(
+        quiet.is_err(),
+        "the stream stays open after catch-up, got {quiet:?}"
+    );
+}
+
+/// S8 — the unified counterpart of legacy S8 (WI-9): height-0 (mempool)
+/// rows in the silent-payments history are confined to candidates on
+/// [`frigate::FrigateMonitor`] — `Unconfirmed` events (the backend declares
+/// `mempool_leg`), never `Confirmed`, and the sweep still completes.
+/// Contract: D2.
+#[tokio::test]
+async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, _outpoint, _script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let mempool_entry = SpHistoryEntry {
+        height: 0,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    };
+
+    let script = ElectrumScript::default().with_chain(10);
+    let mut script = script;
+    script.sp_history = vec![mempool_entry];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    script.txs = txs;
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after sweep");
+
+    // Consume the whole sweep (up to the pull→push leg switch): mempool
+    // rows are candidates, never confirmations.
+    let mut saw_candidate = false;
+    let mut caught_up = false;
+    loop {
+        match next_stream_event(&mut events).await {
+            MonitorEvent::Unconfirmed(_) => saw_candidate = true,
+            MonitorEvent::Confirmed(_) => {
+                panic!("height-0 mempool rows must not produce Confirmed events");
+            }
+            MonitorEvent::CaughtUp => caught_up = true,
+            MonitorEvent::Extension(_) if caught_up => break,
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            other => panic!("unexpected event during the sweep: {other:?}"),
+        }
+    }
+    assert!(
+        saw_candidate,
+        "the mempool row is reported as an Unconfirmed candidate (mempool_leg declared)"
+    );
+    assert!(caught_up, "the sweep still finishes");
+}
+
+/// S9 — the unified counterpart of legacy S9 (WI-9): a subscribe-time sweep
+/// failure on [`frigate::FrigateMonitor`] delivers no scan data — the
+/// refusal is ONE terminal `Disconnected(ChainError)` fact and the stream
+/// ends (no retry, no partial data). Contract: D2 + rules 4/8.
+#[tokio::test]
+async fn s9_subscribe_time_sweep_failure_is_a_disconnected_fact() {
+    let wallet = wallet();
+    let script = ElectrumScript::default().with_chain(10);
+    let mut script = script;
+    script.fail_subscribe = true;
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after sweep");
+
+    // The FIRST behavioral event is the fact itself: no scan data precedes
+    // the refusal.
+    let fact = next_monitor_event(&mut events)
+        .await
+        .expect("the refusal must surface");
+    assert!(
+        matches!(fact, MonitorEvent::Disconnected(_)),
+        "a refused subscribe delivers no scan data, got {fact:?}"
+    );
+    assert!(
+        next_monitor_event(&mut events).await.is_none(),
+        "no events follow the failure fact (rules 4/8)"
+    );
+}
+
+/// S10 — the unified counterpart of legacy S10 (WI-9): a mid-sweep
+/// connection loss on [`frigate::FrigateMonitor`] delivers the block-5
+/// `Confirmed`, then ONE `Disconnected` fact ends the stream — block 6 is
+/// never confirmed. Facts only; terminality is consumer policy. Contract:
+/// D6.
+#[tokio::test]
+async fn s10_connection_loss_surfaces_as_disconnected_then_closed_stream() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, _outpoint, _script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let script = ElectrumScript::default().with_chain(10);
+    let headers = script.headers.clone();
+    let hash_at = move |h: u32| headers[&h].block_hash();
+    let mut script = script;
+    // Two confirmed payments, one in each of blocks 5 and 6; the fixture
+    // drops the connection when the header for block 6 is requested.
+    script.drop_header_at = Some(6);
+    script.sp_history = vec![
+        SpHistoryEntry {
+            height: 5,
+            txid: payment.compute_txid(),
+            tweak_key: tweak.public_key(&secp),
+        },
+        SpHistoryEntry {
+            height: 6,
+            txid: payment.compute_txid(),
+            tweak_key: tweak.public_key(&secp),
+        },
+    ];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    script.txs = txs;
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after sweep");
+
+    // Block 5 is delivered before the drop.
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("the sweep emits the block-5 confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for block 5, got {confirmed:?}");
+    };
+    assert_eq!(
+        confirmed.block_hash,
+        Some(hash_at(5)),
+        "block 5 is delivered before the drop"
+    );
+
+    // The drop: a Disconnected fact ends the stream; block 6 is NEVER
+    // confirmed.
+    loop {
+        let event = next_monitor_event(&mut events)
+            .await
+            .expect("the connection loss must surface as a fact");
+        match event {
+            MonitorEvent::Disconnected(_) => break,
+            MonitorEvent::Confirmed(_) => {
+                panic!("the block-6 payment is never confirmed after the drop");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        next_monitor_event(&mut events).await.is_none(),
+        "no events follow the Disconnected fact"
+    );
+}
+
+/// S11 — the unified counterpart of legacy S11 (WI-9): on
+/// [`frigate::FrigateMonitor`], a mempool spender (height-0 row in the
+/// script history) is NOT a confirmed spend — only confirmed history rows
+/// produce spends. The scenario stops at the pull→push leg switch: the
+/// staged rewrite of the history is S13's in-stream re-inspection.
+/// Contract: D2 (unconfirmed→confirmed only in the history sweep), D5.
+#[tokio::test]
+async fn s11_history_rewrite_mempool_spender_is_not_a_confirmed_spend() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let spender = spend_tx(outpoint);
+    let spender_txid = spender.compute_txid();
+
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
+
+    // First query: the spender is in the mempool (height 0) → NOT a spend.
+    let script = ElectrumScript::default().with_chain(10);
+    let mut script = script;
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    txs.insert(spender_txid, bitcoin::consensus::serialize(&spender));
+    script.txs = txs;
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
+    script.script_history.insert(
+        script_hash.clone(),
+        vec![HistoryEntry {
+            txid: spender_txid,
+            height: 0, // mempool: not a confirmed spend
+        }],
+    );
+    script.rewritten_history.insert(
+        script_hash.clone(),
+        vec![HistoryEntry {
+            txid: spender_txid,
+            height: 7, // the staged rewrite — consumed by S13, not here
+        }],
+    );
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after sweep");
+
+    // The payment confirms from the silent-payments history…
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("the sweep emits the payment confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the payment, got {confirmed:?}");
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+
+    // …and the height-0 history row produces NO spend. Stop at the pull→push
+    // leg switch (the staged rewrite is S13's re-inspection, not this view).
+    let mut caught_up = false;
+    loop {
+        match next_stream_event(&mut events).await {
+            MonitorEvent::CaughtUp => caught_up = true,
+            MonitorEvent::Extension(_) if caught_up => break,
+            MonitorEvent::Spent(_) => {
+                panic!("a height-0 history row is not a confirmed spend");
+            }
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            other => panic!("unexpected event during the sweep: {other:?}"),
+        }
+    }
+    assert!(caught_up, "the sweep still finishes");
+    drop(events);
+    assert_eq!(
+        fixture.history_queries(),
+        1,
+        "only the sweep's own pull inspection ran; the mempool row produced no spend"
     );
 }

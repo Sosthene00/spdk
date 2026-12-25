@@ -30,7 +30,10 @@ pub struct BlindbitBlock {
 }
 
 /// Scriptable fixture state.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
+// The excessive bools mirror the wire shape of the blindbit `/info`
+// response the fixture scripts; splitting them would obscure the mapping.
+#[expect(clippy::struct_excessive_bools)]
 pub struct BlindbitScript {
     /// Tip served by `/block-height`.
     pub tip: u32,
@@ -42,10 +45,35 @@ pub struct BlindbitScript {
     /// Flavor misconfiguration: index endpoints answer empty-but-valid (`[]`)
     /// while `/info` still advertises full flavor.
     pub empty_but_valid: bool,
+    /// Self-reported network in `/info` (identity probe, D4). Defaults to
+    /// `"regtest"`; another value stages a wrong-network refusal.
+    pub network: String,
+    /// Flavor flags served by `/info` (D6 probe). Defaults to all `true`;
+    /// all-false stages the "no usable flavor" refusal.
+    pub tweaks_full_basic: bool,
+    pub tweaks_full_with_dust_filter: bool,
+    pub tweaks_cut_through_with_dust_filter: bool,
     /// Requests recorded for endpoint-routing assertions.
     pub tweak_index_hits: VecDeque<u32>,
     /// Requests recorded for endpoint-routing assertions.
     pub cut_through_hits: VecDeque<u32>,
+}
+
+impl Default for BlindbitScript {
+    fn default() -> Self {
+        Self {
+            tip: 0,
+            blocks: BTreeMap::new(),
+            hash_at_height_1: None,
+            empty_but_valid: false,
+            network: "regtest".to_owned(),
+            tweaks_full_basic: true,
+            tweaks_full_with_dust_filter: true,
+            tweaks_cut_through_with_dust_filter: true,
+            tweak_index_hits: VecDeque::new(),
+            cut_through_hits: VecDeque::new(),
+        }
+    }
 }
 
 impl BlindbitScript {
@@ -100,6 +128,13 @@ impl BlindbitFixture {
             url: format!("http://{addr}"),
             script,
         }
+    }
+
+    /// Mutate the running fixture's script (staged, test-actioned only —
+    /// never on a timer): stage chain advances/re-points between live ticks.
+    pub fn update(&self, mutate: impl FnOnce(&mut BlindbitScript)) {
+        let mut s = self.script.lock().expect("script lock");
+        mutate(&mut s);
     }
 
     /// Recorded endpoint hits: `(tweak-index hits, cut-through hits)`.
@@ -160,12 +195,12 @@ fn route(path: &str, script: &Arc<Mutex<BlindbitScript>>) -> (String, String) {
     }
     if path == "/info" {
         return reply(&json!({
-            "network": "regtest",
+            "network": s.network,
             "height": s.tip,
             "tweaks_only": false,
-            "tweaks_full_basic": true,
-            "tweaks_full_with_dust_filter": true,
-            "tweaks_cut_through_with_dust_filter": true,
+            "tweaks_full_basic": s.tweaks_full_basic,
+            "tweaks_full_with_dust_filter": s.tweaks_full_with_dust_filter,
+            "tweaks_cut_through_with_dust_filter": s.tweaks_cut_through_with_dust_filter,
         }));
     }
 
@@ -251,12 +286,44 @@ fn filter_reply(s: &BlindbitScript, height: &str, kind: &str) -> (String, String
             reply(&json!({
                 "block_hash": hash.to_string(),
                 "block_height": h,
-                "data": format!("{item_count:02x}"),
+                "data": gcs_filter_hex(&hash, item_count),
                 "filter_type": i32::from(kind == "spent"),
             }))
         }
         None => not_found(),
     }
+}
+
+/// Well-formed fake BIP-158 filter content, hex-encoded.
+///
+/// The consumer runs real GCS `match_any` against this content keyed by the
+/// block hash: a bare count varint is a TRUNCATED filter and makes every
+/// query fail with an I/O EOF, so the body is a real Golomb-Rice coded set
+/// built with the same keys the reader derives (`k0`/`k1` from the block
+/// hash, BIP-158 P=19, M=784931). The elements are filler
+/// (block-hash-derived, never a receiver candidate key), so the filter is
+/// queryable but matches nothing.
+fn gcs_filter_hex(hash: &BlockHash, item_count: u64) -> String {
+    let bytes = hash.as_byte_array();
+    let k0 = u64::from_le_bytes(bytes[0..8].try_into().expect("8 byte slice"));
+    let k1 = u64::from_le_bytes(bytes[8..16].try_into().expect("8 byte slice"));
+    let mut content = Vec::new();
+    {
+        let mut writer =
+            bitcoin::bip158::GcsFilterWriter::new(&mut content, k0, k1, 784_931, 19);
+        for i in 0..item_count {
+            let mut element = *bytes;
+            element[0] = u8::try_from(i).expect("filter item count fits a byte");
+            writer.add_element(&element);
+        }
+        writer.finish().expect("gcs filter build");
+    }
+    let mut hex = String::with_capacity(content.len() * 2);
+    for byte in content {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn block_hash(s: &BlindbitScript, h: u32) -> Option<BlockHash> {
