@@ -70,15 +70,14 @@ where
     }
 }
 
-/// Common setup: fake server + [`FrigateMonitor`] over it; returns the
-/// collected events up to the end of the pull sweep. The monitor runs at
-/// confirm depth 1 so the vector's `BLOCK_N` discovery confirms on fold —
+/// Common setup: fake server + [`FrigateMonitor`] over it. The monitor runs
+/// at confirm depth 1 so the vector's `BLOCK_N` discovery confirms on fold —
 /// the fetch-recovery contracts are orthogonal to the D5 depth gate.
-async fn run_monitor_opts(
+async fn setup_monitor(
     sp_history: Vec<serde_json::Value>,
     script_history: Vec<serde_json::Value>,
     opts: FixtureOpts,
-) -> Vec<MonitorEvent> {
+) -> (FrigateMonitor, bitcoin::Txid) {
     let (funding, _tweak) = funding_transaction();
     let funding_txid = funding.compute_txid();
 
@@ -122,6 +121,17 @@ async fn run_monitor_opts(
     monitor
         .startup_sweep()
         .expect("one-shot startup sweep gate");
+    (monitor, funding_txid)
+}
+
+/// Common setup: fake server + [`FrigateMonitor`] over it; returns the
+/// collected events up to the end of the pull sweep.
+async fn run_monitor_opts(
+    sp_history: Vec<serde_json::Value>,
+    script_history: Vec<serde_json::Value>,
+    opts: FixtureOpts,
+) -> Vec<MonitorEvent> {
+    let (mut monitor, _funding_txid) = setup_monitor(sp_history, script_history, opts).await;
     let mut stream = monitor.events().expect("events stream after startup sweep");
     collect_until_leg_switch(&mut stream).await
 }
@@ -258,5 +268,133 @@ async fn t7m_monitor_intermittent_fetch_failures_disconnect() {
     assert!(
         message.contains("transaction-fetch"),
         "Disconnected must name the transaction-fetch failure budget; got: {message}"
+    );
+}
+
+/// F6M (CM-FIX grok F6): a failed IN-RUN retry withholds `CaughtUp` and
+/// freezes the header-leg checkpoint below the queued height — a reconnect
+/// re-delivers the tx.
+///
+/// The funding tx F confirmed at `BLOCK_N`; the FIRST TWO
+/// `blockchain.transaction.get` CALLS for F fail (the initial fold AND the
+/// N5 in-run retry — 6 cumulative failed requests, below the budget of 10,
+/// so the stream stays up). F stays queued in `retry_fetches`. A header
+/// notification then drives the header leg one block past `BLOCK_N`.
+///
+/// Consumer-visible contracts pinned:
+///
+/// * no `CaughtUp` while the queue still holds F — `CaughtUp` is a
+///   readiness fact, not a sweep-end marker (scanner.rs retry-before-
+///   `CaughtUp` parity);
+/// * the header-leg checkpoint commit stays strictly BELOW `BLOCK_N`, so a
+///   reconnect re-subscribes from there instead of past the tx;
+/// * on the reconnect (fetches now succeed) F's `Confirmed` IS delivered,
+///   and with the queue drained `CaughtUp` reports readiness again.
+#[tokio::test]
+async fn f6m_failed_in_run_retry_withholds_caughtup_and_freezes_checkpoint_below_queued_fetch() {
+    let (funding, _tweak) = funding_transaction();
+    let funding_txid = funding.compute_txid();
+    let sp_history = vec![tweak_entry_hex(BLOCK_N, &funding_txid, tweak_hex())];
+    let script_history = vec![confirmed_history_entry(&funding_txid, BLOCK_N)];
+
+    // Two full gettx CALLS fail (2 * REQUEST_ATTEMPTS failed requests = 6
+    // cumulative, below the budget of 10): the initial fold and the N5
+    // in-run retry both fail, F stays queued, and the stream stays up.
+    let mut fail_gettx_requests = HashMap::new();
+    fail_gettx_requests.insert(funding_txid.to_string(), 2 * REQUEST_ATTEMPTS);
+
+    let (mut monitor, _) = setup_monitor(
+        sp_history,
+        script_history,
+        FixtureOpts {
+            fail_gettx_requests,
+            // One header notification at BLOCK_N + 1 whose parent is the
+            // header the history fold itself observed at BLOCK_N: the header
+            // leg observes past the queued height, and an unfixed commit
+            // would move the checkpoint past it.
+            header_push: vec![fixture::header_notification(
+                &fixture::advanced_header_hex(),
+                BLOCK_N + 1,
+            )],
+            ..FixtureOpts::default()
+        },
+    )
+    .await;
+
+    // Stream 1: the sweep (fetch fails, F queued), the leg switch, then the
+    // header leg driving one block past BLOCK_N. Collect until the header
+    // leg's `Tip` fact for the advanced height.
+    let mut stream = monitor.events().expect("events stream after startup sweep");
+    let mut events = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(60), stream.next()).await {
+            Ok(Some(event)) => {
+                let header_tip_past_queued =
+                    matches!(&event, MonitorEvent::Tip { height, .. }
+                        if height.to_consensus_u32() > BLOCK_N);
+                events.push(event);
+                if header_tip_past_queued {
+                    break;
+                }
+            }
+            Ok(None) => panic!(
+                "stream ended before the header leg ran past BLOCK_N; got {events:#?}"
+            ),
+            Err(elapsed) => {
+                panic!("timed out waiting for monitor events ({elapsed}); got {events:#?}")
+            }
+        }
+    }
+
+    // The queue holds F: `CaughtUp` is withheld.
+    assert!(
+        !events.iter().any(|event| matches!(event, MonitorEvent::CaughtUp)),
+        "`CaughtUp` emitted while a re-fetch is still queued — a consumer persisting \
+         the checkpoint from here lets header progress move past the tx forever; \
+         events: {events:#?}"
+    );
+
+    drop(stream);
+
+    // The header-leg commit never moves the checkpoint PAST the queued
+    // height: a reconnect re-subscribes strictly below it and re-delivers F.
+    let checkpoint_height = monitor.checkpoint().0.to_consensus_u32();
+    assert!(
+        checkpoint_height < BLOCK_N,
+        "checkpoint committed past the queued fetch's height ({checkpoint_height} >= {BLOCK_N}): \
+         a reconnect re-subscribes from there and never re-delivers the tx; events: {events:#?}"
+    );
+
+    // Reconnect (consumer policy, D6): the stream re-sweeps from the frozen
+    // checkpoint, the history re-delivers F, and the fetch now succeeds.
+    let mut stream = monitor.events().expect("reconnect events stream");
+    let mut events = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(60), stream.next()).await {
+            Ok(Some(event)) => {
+                let caught_up = matches!(event, MonitorEvent::CaughtUp);
+                events.push(event);
+                if caught_up {
+                    break;
+                }
+            }
+            Ok(None) => panic!("reconnect stream ended before `CaughtUp`; got {events:#?}"),
+            Err(elapsed) => panic!(
+                "timed out waiting for reconnect events ({elapsed}); got {events:#?}"
+            ),
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, MonitorEvent::Confirmed(output)
+                if output.txid == funding_txid && output.vout == 0)),
+        "the reconnect sweep never re-delivered the tx whose fetch had failed: \
+         the checkpoint moved past its height; events: {events:#?}"
+    );
+    // Readiness reports again once the queue drained.
+    assert!(
+        events.iter().any(|event| matches!(event, MonitorEvent::CaughtUp)),
+        "`CaughtUp` never re-reported after the queued fetch drained; events: {events:#?}"
     );
 }

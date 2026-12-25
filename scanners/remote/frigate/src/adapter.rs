@@ -562,7 +562,16 @@ async fn fold_single_history_entry(
 ) -> Result<(), MonitorEvent> {
     let full_tx = match drive(driver, state.client.get_transaction(tx_hash)).await {
         Err(e) => return Err(io_lost(&e)),
-        Ok(Ok(full_tx)) => full_tx,
+        Ok(Ok(full_tx)) => {
+            // A queued re-fetch for this txid is now resolved: drop it so a
+            // stale entry cannot hold the checkpoint below its height after
+            // the tx itself folded (scanner.rs parity). CM-FIX grok F6: a
+            // queued fetch freezes the header-leg checkpoint commit below
+            // its confirming height, so a resolved entry must leave the
+            // queue.
+            state.retry_fetches.remove(&tx_hash);
+            full_tx
+        },
         Ok(Err(e)) => {
             let failures = state.client.total_tx_fetch_failures();
             if failures > MAX_TX_FETCH_FAILURES {
@@ -687,6 +696,34 @@ async fn retry_pending_fetches(
     Ok(())
 }
 
+/// CM-FIX grok F6 readiness gate for the end of the pull sweep: `CaughtUp`
+/// is a readiness FACT, and a sweep with queued re-fetches (N5) is not ready
+/// — emitting it would license the consumer to persist a checkpoint that
+/// header progress can then move past the tx's height, so a reconnect
+/// re-subscribes past it and the sweep never re-delivers the tx (the legacy
+/// scanner's retry-before-CaughtUp rule). Withhold `CaughtUp` while the
+/// queue drains; a budget-exhausted queue is not readiness either — it is a
+/// broken connection (N5's terminal semantics). `false` = withhold (the
+/// fetches retry on later history legs), `Err` = terminal fact.
+fn caught_up_gate(state: &EventStream<'_>) -> Result<bool, MonitorEvent> {
+    if state.retry_fetches.is_empty() {
+        return Ok(true);
+    }
+    let failures = state.client.total_tx_fetch_failures();
+    if failures > MAX_TX_FETCH_FAILURES {
+        return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+            detail: format!(
+                "{failures} transaction-fetch failures (limit {MAX_TX_FETCH_FAILURES}); connection treated as broken"
+            ),
+        }));
+    }
+    warn!(
+        "pull sweep complete with {} queued re-fetch(es) — `CaughtUp` withheld until they drain",
+        state.retry_fetches.len()
+    );
+    Ok(false)
+}
+
 /// Subscribe from `checkpoint().height` and fold history notifications
 /// until the backend reports progress `1.0`. Runs on startup AND on every
 /// reconnect (push is an optimization, pull is truth).
@@ -797,8 +834,14 @@ async fn run_sweep(
                     // and the stream is live. `CaughtUp` is a readiness FACT
                     // after the last sweep-derived fact, before the live
                     // leg's opening `Extension` fact; terminality and
-                    // recovery stay consumer policy (D6).
-                    state.pending.push_back(MonitorEvent::CaughtUp);
+                    // recovery stay consumer policy (D6). CM-FIX grok F6:
+                    // readiness is gated on the N5 re-fetch queue — see
+                    // [`caught_up_gate`].
+                    match caught_up_gate(state) {
+                        Ok(true) => state.pending.push_back(MonitorEvent::CaughtUp),
+                        Ok(false) => {}
+                        Err(fact) => return Err(fact),
+                    }
                     return Ok(());
                 }
             }
@@ -899,7 +942,37 @@ fn fold_headers(
         }
         let drained = state.adapter.drain_deep();
         state.pending.extend(drained);
-        state.adapter.commit_deep_observed();
+        // CM-FIX grok F6: never header-commit the checkpoint PAST a height
+        // that still has a queued fetch. A checkpoint at or above the queued
+        // tx's confirming height means a reconnect re-subscribes from there
+        // and the sweep never re-delivers the tx (the legacy scanner's
+        // retry-before-CaughtUp rule, scanner.rs:381-384). The commit is
+        // deferred, not dropped: once the queued fetch drains (its entry
+        // leaves `retry_fetches`), later header folds resume committing and
+        // the fold's commit never regresses. Mempool legs (height 0) have no
+        // confirming block to be jumped past, so they do not cap the commit.
+        // Implementation: temporarily clamp the depth-buffer tip to the
+        // highest commitable candidate — `queued_height - 1 + (depth - 1)` —
+        // so the fold's own commit logic scans only heights strictly below
+        // the queued one; the true tip is restored immediately after (the
+        // drain above already ran on it).
+        let queued_ceiling = state
+            .retry_fetches
+            .values()
+            .map(|fetch| fetch.height)
+            .filter(|height| *height > 0)
+            .min()
+            .map(|min_queued| min_queued.saturating_sub(1));
+        match queued_ceiling {
+            None => state.adapter.commit_deep_observed(),
+            Some(ceiling) => {
+                let true_tip = state.adapter.depth_tip;
+                state.adapter.depth_tip = true_tip
+                    .min(ceiling.saturating_add(state.adapter.depth.saturating_sub(1)));
+                state.adapter.commit_deep_observed();
+                state.adapter.depth_tip = true_tip;
+            }
+        }
         state.pending.push_back(MonitorEvent::Tip {
             height: Height::from_consensus(height).map_err(|e| {
                 FrigateAdapter::disconnected(ChainError::Consistency {

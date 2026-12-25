@@ -73,6 +73,28 @@ const GENESIS_HEADER_HEX: &str = "0100000000000000000000000000000000000000000000
 /// txid exhausts exactly one `get_transaction` call.
 pub const REQUEST_ATTEMPTS: u32 = 3;
 
+/// A block header at `BLOCK_N + 1` whose parent is the fixture's
+/// well-known genesis header (CM-FIX grok F6): pushed as a header
+/// notification after the silent-payments subscribe response, it drives the
+/// header leg one block past the history height, so a scenario can observe
+/// what header-leg checkpoint commits do about a still-queued fetch.
+pub fn advanced_header_hex() -> String {
+    let genesis: bitcoin::block::Header =
+        bitcoin::consensus::deserialize(&hex_decode(GENESIS_HEADER_HEX))
+            .expect("well-known genesis header parses");
+    let advanced = bitcoin::block::Header {
+        prev_blockhash: genesis.block_hash(),
+        ..genesis
+    };
+    hex_encode(&consensus_serialize(&advanced))
+}
+
+/// The `blockchain.headers.subscribe` notification params for `hex` at
+/// `height` (see [`Fixture::header_push`]).
+pub fn header_notification(hex: &str, height: u32) -> Value {
+    json!({"hex": hex, "height": height})
+}
+
 pub fn hex_decode(hex: &str) -> Vec<u8> {
     (0..hex.len())
         .step_by(2)
@@ -196,6 +218,10 @@ pub struct Fixture {
     fail_gettx_requests: HashMap<String, u32>,
     /// Txids whose `blockchain.transaction.get` requests fail ALWAYS.
     fail_gettx_always: HashSet<String>,
+    /// Raw JSON-RPC notifications pushed right after the silent-payments
+    /// subscribe response on EVERY connection (CM-FIX grok F6): lets a
+    /// scenario drive the header leg past the history height.
+    header_push: Vec<Value>,
 }
 
 /// Test-scenario knobs for [`run_scanner_opts`].
@@ -205,6 +231,9 @@ pub struct FixtureOpts {
     pub fail_gettx_always: HashSet<String>,
     /// Extra transactions the server serves on `blockchain.transaction.get`.
     pub extra_txs: Vec<Transaction>,
+    /// Notifications pushed right after the silent-payments subscribe
+    /// response (see [`Fixture::header_push`]).
+    pub header_push: Vec<Value>,
 }
 
 /// One `TxTweak` entry for the SP-subscribe notification: `tweak_key` is a
@@ -310,6 +339,7 @@ async fn serve(socket: TcpStream, fixture: Fixture) {
             }
         }
 
+        let is_sp_subscribe = method == "blockchain.silentpayments.subscribe";
         let out = match handle(&fixture, &method, &request["params"]) {
             Ok((result, notification)) => {
                 let mut out = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
@@ -324,6 +354,26 @@ async fn serve(socket: TcpStream, fixture: Fixture) {
         };
         if writer.write_all(out.as_bytes()).await.is_err() {
             return;
+        }
+        // CM-FIX grok F6: scenario-pushed notifications (header leg) ride
+        // right after the silent-payments subscribe response, so a header
+        // notification is already queued while the sweep folds the history.
+        if is_sp_subscribe {
+            for notification in &fixture.header_push {
+                // Electrum wire shape: notification params are a one-element
+                // positional array; the client's derived deserializer maps
+                // element 0 onto `HeaderNotification::param_0`.
+                let out = json!({
+                    "jsonrpc": "2.0",
+                    "method": "blockchain.headers.subscribe",
+                    "params": [notification],
+                })
+                .to_string()
+                    + "\n";
+                if writer.write_all(out.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
         }
         if writer.flush().await.is_err() {
             return;
@@ -396,6 +446,7 @@ async fn run_scanner_opts(
         txs,
         fail_gettx_requests: opts.fail_gettx_requests,
         fail_gettx_always: opts.fail_gettx_always,
+        header_push: opts.header_push,
     };
     let _ = env_logger::try_init();
     let url = spawn_fake_server(fixture).await;
@@ -431,6 +482,7 @@ pub fn build_fixture(
         txs,
         fail_gettx_requests: opts.fail_gettx_requests,
         fail_gettx_always: opts.fail_gettx_always,
+        header_push: opts.header_push,
     }
 }
 
