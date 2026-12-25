@@ -14,6 +14,7 @@ pub mod error;
 pub mod fold;
 pub mod events;
 pub mod integrity;
+pub mod local;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ pub use core::{
     MonitorSession,
 };
 pub use error::ChainError;
+pub use local::{LocalScanCore, spender_unattested};
 pub use fold::{MonitorFold, SweepDiscovery};
 pub use events::{BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block};
 pub use integrity::{

@@ -16,7 +16,6 @@ bitcoin.workspace = true
 futures.workspace = true
 log.workspace = true
 tokio.workspace = true
-rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -27,6 +26,7 @@ serde_json.workspace = true
 
 [features]
 default = ["rayon"]
+rayon = ["spdk-core/rayon"]
 
 [lints]
 workspace = true

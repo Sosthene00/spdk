@@ -14,8 +14,13 @@ async-trait.workspace = true
 bitcoin.workspace = true
 chain-correctness = { path = "../chain-correctness" }
 futures.workspace = true
+log.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 silentpayments.workspace = true
+
+[features]
+rayon = ["dep:rayon"]
 
 [lints]
 workspace = true

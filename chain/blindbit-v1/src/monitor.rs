@@ -21,15 +21,15 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bitcoin::absolute::Height;
-use bitcoin::hashes::Hash as _;
 use bitcoin::blockdata::constants::genesis_block;
-use bitcoin::secp256k1::XOnlyPublicKey;
+use bitcoin::secp256k1::SecretKey;
 use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
 use futures::{Stream, StreamExt as _, stream};
-use spdk_core::chain::{ChainBackend as _, UtxoData};
+use silentpayments::receiving::Receiver as SpReceiver;
+use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{
-    BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer, MatchedInput,
-    MatchedOutput, MonitorSession,
+    BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer, LocalScanCore,
+    MatchedInput, MatchedOutput, MonitorSession, spender_unattested as core_spender_unattested,
 };
 
 use crate::{BlindbitBackend, BlindbitClient};
@@ -39,7 +39,7 @@ use crate::{BlindbitBackend, BlindbitClient};
 /// "spender unattested by this backend" marker on `MatchedInput::spent_by`.
 #[must_use]
 pub fn spender_unattested() -> Txid {
-    Txid::from_byte_array([0u8; 32])
+    core_spender_unattested()
 }
 
 /// Graded empty signal (D6): warn after this many consecutive zero-match
@@ -57,12 +57,14 @@ pub const DEFAULT_EMPTY_TIP_DELTA: u32 = 10;
 /// and graded empty signal integrated.
 #[derive(Debug)]
 pub struct BlindbitMonitor {
-    backend: BlindbitBackend,
+    /// WI-6: the pull core is the shared `LocalScanCore` over this crate's
+    /// backend — ONE matching implementation (full tweak index, no
+    /// cut-through), carrying the rolling owned-outpoint set so newly
+    /// created silent-payment outputs are actually discoverable.
+    core: LocalScanCore<BlindbitBackend>,
     client: BlindbitClient,
     dust_limit: Amount,
     caps: CapabilitySet,
-    scan_key_set: HashSet<XOnlyPublicKey>,
-    owned_outpoints: HashSet<OutPoint>,
     /// Provisional tip reported by the capability probe. Used **only** for
     /// the graded empty-signal geometry; a bare height is never a
     /// checkpoint (D4).
@@ -90,7 +92,8 @@ impl BlindbitMonitor {
         client: BlindbitClient,
         dust_limit: Amount,
         expected_network: Network,
-        scan_keys: Vec<XOnlyPublicKey>,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
     ) -> Result<Self, ChainError> {
         let info = client.info().await.map_err(|e| ChainError::ConnectionLost {
@@ -141,13 +144,21 @@ impl BlindbitMonitor {
             }
         }
 
+        let backend = BlindbitBackend::new(client.clone());
         Ok(Self {
-            backend: BlindbitBackend::new(client.clone()),
+            core: LocalScanCore::new(
+                backend,
+                b_scan,
+                sp_receiver,
+                owned_outpoints,
+                dust_limit,
+                // Full tweak index on the truth leg; cut-through is
+                // reserved for live deltas (`live_delta_stream`).
+                false,
+            ),
             client,
             dust_limit,
             caps: CapabilitySet::none().with_verified_tip_with_hash(),
-            scan_key_set: scan_keys.into_iter().collect(),
-            owned_outpoints,
             provisional_tip: info.height,
             consecutive_empty: AtomicU32::new(0),
             empty_warn_after: DEFAULT_EMPTY_WARN_AFTER,
@@ -226,13 +237,22 @@ impl BlindbitMonitor {
         client: BlindbitClient,
         dust_limit: Amount,
         expected_network: Network,
-        scan_keys: Vec<XOnlyPublicKey>,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
     ) -> Result<MonitorSession<Self>, ChainError> {
-        let monitor =
-            Self::connect(client, dust_limit, expected_network, scan_keys, owned_outpoints)
-                .await?;
+        let mut monitor = Self::connect(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+        )
+        .await?;
         let (height, hash) = monitor.verified_tip().await?;
+        // The backend-attested tip arms the session's pull leg (D4/D-D).
+        monitor.core.set_verified_tip((height, hash));
         Ok(MonitorSession::new(monitor, (height, hash)))
     }
 
@@ -252,7 +272,7 @@ impl BlindbitMonitor {
         // carries its truthful confirmation count against that tip.
         Box::pin(stream::once(self.depth_tip()).flat_map(move |tip| {
             stream::iter(start..=end).then(move |height| async move {
-                self.bundle(height, true, tip).await
+                self.live_bundle(height, true, tip).await
             })
         }))
     }
@@ -273,11 +293,11 @@ impl BlindbitMonitor {
         }
     }
 
-    /// Pull one block through the existing backend and map it onto a
-    /// [`BlockDataBundle`]. `cut_through` selects the tweak flavor: `false`
-    /// is the full `/tweak-index` (truth leg, sweeps), `true` the
-    /// cut-through (live deltas only).
-    async fn bundle(
+    /// Pull one LIVE block through the cut-through endpoint and map it onto
+    /// a [`BlockDataBundle`]. Matching goes through the shared matcher held
+    /// by the local scan core (WI-6) — one matching implementation for the
+    /// pull core and the live leg.
+    async fn live_bundle(
         &self,
         height: u32,
         cut_through: bool,
@@ -285,7 +305,8 @@ impl BlindbitMonitor {
     ) -> Result<BlockDataBundle, ChainError> {
         let block_height = Height::from_consensus(height).expect("range bounds are heights");
         let data = self
-            .backend
+            .core
+            .backend()
             .get_block_data_for_range(
                 block_height..=block_height,
                 self.dust_limit,
@@ -302,8 +323,29 @@ impl BlindbitMonitor {
         let block_hash = data.blkhash();
         let tweaks = data.tweaks();
 
-        let matched_outputs = self.matched_outputs(block_height).await?;
-        let matched_inputs = self.matched_inputs(block_height, block_hash).await?;
+        let (outs, ins) = self
+            .core
+            .matcher()
+            .match_block(self.core.backend(), &data)
+            .await
+            .map_err(|e| ChainError::FetchFailed {
+                detail: format!("block {block_height} match failed: {e:#}"),
+            })?;
+        let matched_outputs: Vec<MatchedOutput> = outs
+            .into_iter()
+            .map(|(outpoint, out)| MatchedOutput {
+                txid: outpoint.txid,
+                vout: outpoint.vout,
+                spend: Some(out),
+            })
+            .collect();
+        let matched_inputs: Vec<MatchedInput> = ins
+            .into_iter()
+            .map(|outpoint| MatchedInput {
+                outpoint,
+                spent_by: spender_unattested(),
+            })
+            .collect();
         self.grade_empty_range(block_height, &matched_outputs, &matched_inputs)?;
 
         Ok(BlockDataBundle {
@@ -318,74 +360,6 @@ impl BlindbitMonitor {
             // the mempool sentinel never counts a confirmation.
             confirmation_depth: DepthBuffer::new(depth_tip).confirmations(height),
         })
-    }
-
-    /// Map the existing `utxos` primitive onto matched outputs: rows whose
-    /// taproot output key is one of the configured scan candidates.
-    async fn matched_outputs(
-        &self,
-        block_height: Height,
-    ) -> Result<Vec<MatchedOutput>, ChainError> {
-        if self.scan_key_set.is_empty() {
-            return Ok(Vec::new());
-        }
-        let utxos = self
-            .client
-            .utxos(block_height)
-            .await
-            .map_err(|e| ChainError::FetchFailed {
-                detail: format!("utxo fetch for block {block_height} failed: {e}"),
-            })?;
-        Ok(utxos
-            .into_iter()
-            // Non-taproot rows cannot be silent-payment outputs; skipping
-            // them is a mapping decision, not a swallowed chain error.
-            .filter_map(|response| UtxoData::try_from(response).ok())
-            .filter(|utxo| self.scan_key_set.contains(&utxo.output_key))
-            .map(|utxo| MatchedOutput {
-                txid: utxo.txid,
-                vout: utxo.vout,
-                // WI-1/D-C: the blindbit wire attests *that* the output key
-                // matched a scan candidate, but carries no tweak arithmetic —
-                // no spend material is fabricated (the old `PublicKey` tweak
-                // — here the even-parity output key, elsewhere the
-                // unrecoverable public point — had a different meaning per
-                // backend and is gone). The shared matcher (WI-6) restores
-                // real spend material on this path.
-                spend: None,
-            })
-            .collect())
-    }
-
-    /// Map the existing `detect_spent_outpoints` primitive onto matched
-    /// inputs. blindbit cannot attest the spending transaction, so
-    /// `spent_by` carries the all-zeros marker (`spender_unattested`).
-    async fn matched_inputs(
-        &self,
-        block_height: Height,
-        block_hash: BlockHash,
-    ) -> Result<Vec<MatchedInput>, ChainError> {
-        if self.owned_outpoints.is_empty() {
-            return Ok(Vec::new());
-        }
-        let spent = self
-            .backend
-            .detect_spent_outpoints(
-                block_height,
-                block_hash,
-                self.owned_outpoints.clone(),
-            )
-            .await
-            .map_err(|e| ChainError::FetchFailed {
-                detail: format!("spent-index check for block {block_height} failed: {e}"),
-            })?;
-        Ok(spent
-            .into_iter()
-            .map(|outpoint| MatchedInput {
-                outpoint,
-                spent_by: spender_unattested(),
-            })
-            .collect())
     }
 
     /// Graded empty signal (D6): zero-match blocks warn first, then
@@ -426,21 +400,41 @@ impl ChainMonitorCore for BlindbitMonitor {
         &self.caps
     }
 
+    fn verified_tip(&self) -> Option<(Height, BlockHash)> {
+        self.core.verified_tip()
+    }
+
     fn block_data_stream(
         &self,
         range: RangeInclusive<Height>,
     ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
-        let start = range.start().to_consensus_u32();
-        let end = range.end().to_consensus_u32();
-        // Full tweak index on every item: this is the truth leg the shared
-        // contract's one-shot startup sweep is synthesized from. D5 depth
-        // attribution: one tip fetch per stream, then every bundle carries
-        // its truthful confirmation count against that tip.
-        Box::pin(stream::once(self.depth_tip()).flat_map(move |tip| {
-            stream::iter(start..=end).then(move |height| async move {
-                self.bundle(height, false, tip).await
-            })
-        }))
+        // The pull core is the shared `LocalScanCore` (WI-6): full tweak
+        // index, shared matcher, rolling owned-outpoint set. This wrapper
+        // only adds the blindbit-specific D5 depth attribution and the
+        // graded empty signal.
+        let inner = self.core.block_data_stream(range);
+        Box::pin(
+            stream::once(async move { (self.depth_tip().await, inner) }).flat_map(move |(tip, inner)| {
+                inner.then(move |item| async move {
+                    match item {
+                        Ok(bundle) => {
+                            let bundle = BlockDataBundle {
+                                confirmation_depth: DepthBuffer::new(tip)
+                                    .confirmations(bundle.height.to_consensus_u32()),
+                                ..bundle
+                            };
+                            self.grade_empty_range(
+                                bundle.height,
+                                &bundle.matched_outputs,
+                                &bundle.matched_inputs,
+                            )?;
+                            Ok(bundle)
+                        }
+                        Err(fact) => Err(fact),
+                    }
+                })
+            }),
+        )
     }
 }
 
@@ -544,13 +538,35 @@ mod tests {
         format!("http://127.0.0.1:{port}")
     }
 
+    /// Deterministic test scan secret + silentpayments receiver.
+    fn test_scan_secret() -> (bitcoin::secp256k1::SecretKey, silentpayments::receiving::Receiver) {
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use silentpayments::receiving::{Label, Receiver};
+        use silentpayments::{Network as SpNetwork, SpVersion};
+
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .unwrap();
+        (scan_sk, receiver)
+    }
+
     fn connect_monitor(port: u16, network: Network) -> BlindbitMonitor {
         let client = BlindbitClient::new(&url(port)).expect("client");
+        let (scan_sk, receiver) = test_scan_secret();
         block_on(BlindbitMonitor::connect(
             client,
             Amount::from_sat(1_000),
             network,
-            Vec::new(),
+            scan_sk,
+            receiver,
             HashSet::new(),
         ))
         .expect("connect")
@@ -608,7 +624,8 @@ mod tests {
             client,
             Amount::from_sat(1_000),
             Network::Bitcoin,
-            Vec::new(),
+            test_scan_secret().0,
+            test_scan_secret().1,
             HashSet::new(),
         ))
         .expect_err("must refuse");
@@ -728,84 +745,12 @@ mod tests {
             client,
             Amount::from_sat(1_000),
             Network::Bitcoin,
-            Vec::new(),
+            test_scan_secret().0,
+            test_scan_secret().1,
             HashSet::new(),
         ))
         .expect_err("must refuse");
         assert!(matches!(err, ChainError::Consistency { .. }), "got {err:?}");
-    }
-
-    /// Existing `utxos` and `detect_spent_outpoints` primitives map onto
-    /// matched outputs/inputs; blindbit cannot attest the spender, marked
-    /// by the all-zeros txid.
-    #[test]
-    fn matched_outputs_and_inputs_are_mapped() {
-        // Even-parity scan key: the secp generator's x coordinate.
-        let key_bytes: [u8; 32] = [
-            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
-            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
-            0x16, 0xf8, 0x17, 0x98,
-        ];
-        let out_txid = Txid::from_byte_array([0xaa; 32]);
-        let owned = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 3);
-        let hash_a: BlockHash = HASH_A.parse().expect("hash");
-
-        let xonly = XOnlyPublicKey::from_slice(&key_bytes).expect("xonly");
-        let utxo = format!(
-            r#"{{"txid":"{out_txid}","vout":0,"value":1000,"scriptpubkey":"5120{xonly}","block_height":100,"block_hash":"{HASH_A}","timestamp":0,"spent":false}}"#
-        );
-        let hash_map = input_hashes_map(&HashSet::from([owned]), hash_a).expect("hashes");
-        let input_hash = hash_map
-            .iter()
-            .find(|(_, op)| **op == owned)
-            .expect("owned outpoint")
-            .0;
-        let spent_index = format!(
-            r#"{{"block_hash":"{HASH_A}","data":["{}"]}}"#,
-            hex::encode(input_hash)
-        );
-
-        let server = spawn_mock(vec![
-            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
-            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
-            ("/tweak-index/100".to_owned(), 200, "[]".to_owned()),
-            ("/filter/new-utxos/100".to_owned(), 200, filter_json(HASH_A, 100)),
-            ("/filter/spent/100".to_owned(), 200, filter_json(HASH_A, 100)),
-            ("/utxos/100".to_owned(), 200, format!("[{utxo}]")),
-            ("/spent-index/100".to_owned(), 200, spent_index),
-        ]);
-        let client = BlindbitClient::new(&url(server.port)).expect("client");
-        let monitor = block_on(BlindbitMonitor::connect(
-            client,
-            Amount::from_sat(1_000),
-            Network::Bitcoin,
-            vec![xonly],
-            HashSet::from([owned]),
-        ))
-        .expect("connect");
-
-        let item = block_on(monitor.block_data_stream(height(100)..=height(100)).next());
-        let bundle = item.expect("stream item").expect("bundle");
-        assert_eq!(
-            bundle.matched_outputs.len(),
-            1,
-            "utxo matched: {:?}",
-            bundle.matched_outputs
-        );
-        assert_eq!(bundle.matched_outputs[0].txid, out_txid);
-        assert_eq!(bundle.matched_outputs[0].vout, 0);
-        assert!(
-            bundle.matched_outputs[0].spend.is_none(),
-            "blindbit attests the match only: no spend material is fabricated \
-             (the per-backend PublicKey tweak is gone; WI-6 restores real material)"
-        );
-        assert_eq!(bundle.matched_inputs.len(), 1, "spend mapped");
-        assert_eq!(bundle.matched_inputs[0].outpoint, owned);
-        assert_eq!(
-            bundle.matched_inputs[0].spent_by,
-            spender_unattested(),
-            "spender unattested by the blindbit wire"
-        );
     }
 
     // ---- D5 depth attribution (t_be59f872) ----
@@ -881,6 +826,170 @@ mod tests {
             bundle.confirmation_depth, 3,
             "3 confirmations at tip 102, got {}",
             bundle.confirmation_depth
+        );
+    }
+    // ---- WI-6 (CM6): /utxos and /spent-index only on filter-matched blocks ----
+
+    /// BIP-158 GCS over `items` keyed by `block_hash` (`M=784_931`, `P=19` — the
+    /// `BlockFilter` parameters), hex-encoded for the mock filter `data` field.
+    fn gcs_filter_hex(block_hash: &BlockHash, items: &[Vec<u8>]) -> String {
+        use bitcoin::bip158::GcsFilterWriter;
+
+        let hash = block_hash.to_byte_array();
+        let k0 = u64::from_le_bytes(hash[0..8].try_into().expect("8 bytes"));
+        let k1 = u64::from_le_bytes(hash[8..16].try_into().expect("8 bytes"));
+        let mut content = Vec::new();
+        {
+            let mut writer = GcsFilterWriter::new(&mut content, k0, k1, 784_931, 19);
+            for item in items {
+                writer.add_element(item);
+            }
+            writer.finish().expect("gcs encode");
+        }
+        hex::encode(content)
+    }
+
+    fn filter_json_data(hash: &str, height: u32, data: &str) -> String {
+        format!(
+            r#"{{"block_hash":"{hash}","block_height":{height},"data":"{data}","filter_type":0}}"#
+        )
+    }
+
+    /// Mock routes for a two-block stretch: block 100 carries NO tweaks (its
+    /// filters cannot match), block 101 carries one tweak whose derived
+    /// candidate keys are planted in the new-utxo filter, and the owned
+    /// outpoint hash in the spent filter.
+    fn filter_gated_routes(
+        output_key: XOnlyPublicKey,
+        tweak: &str,
+        owned_input_hash: &[u8],
+    ) -> Vec<(String, u16, String)> {
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let out_txid = Txid::from_byte_array([0xaa; 32]);
+        let utxo = format!(
+            r#"{{"txid":"{out_txid}","vout":0,"value":1000,"scriptpubkey":"5120{output_key}","block_height":101,"block_hash":"{HASH_A}","timestamp":0,"spent":false}}"#
+        );
+        let new_utxo_data = gcs_filter_hex(&hash_a, &[output_key.serialize().to_vec()]);
+        let spent_data = gcs_filter_hex(&hash_a, &[owned_input_hash.to_vec()]);
+        vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/tweak-index/100".to_owned(), 200, "[]".to_owned()),
+            ("/filter/new-utxos/100".to_owned(), 200, filter_json(HASH_A, 100)),
+            ("/filter/spent/100".to_owned(), 200, filter_json(HASH_A, 100)),
+            ("/tweak-index/101".to_owned(), 200, format!("[\"{tweak}\"]")),
+            ("/filter/new-utxos/101".to_owned(), 200, filter_json_data(HASH_A, 101, &new_utxo_data)),
+            ("/filter/spent/101".to_owned(), 200, filter_json_data(HASH_A, 101, &spent_data)),
+            ("/utxos/101".to_owned(), 200, format!("[{utxo}]")),
+            (
+                "/spent-index/101".to_owned(),
+                200,
+                format!(
+                    r#"{{"block_hash":"{HASH_A}","data":["{}"]}}"#,
+                    hex::encode(owned_input_hash)
+                ),
+            ),
+        ]
+    }
+
+    /// WI-6 acceptance: `/utxos` and `/spent-index` are fetched only on
+    /// filter-matched blocks (the shared matcher gates on the block filters),
+    /// and a matched output carries REAL spend material (no fixed scan-key
+    /// set: newly created silent-payment outputs are discoverable).
+    #[test]
+    fn utxos_and_spent_index_fetched_only_on_filter_matched_blocks() {
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use silentpayments::receiving::{Label, Receiver};
+        use silentpayments::utils::receiving::calculate_ecdh_shared_secret;
+        use silentpayments::{Network as SpNetwork, SpVersion};
+
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .unwrap();
+
+        let tweak_sk = SecretKey::from_slice(&[0x03; 32]).unwrap();
+        let tweak = tweak_sk.public_key(&secp);
+        let secret = calculate_ecdh_shared_secret(&tweak, &scan_sk);
+        let output_key = receiver
+            .generate_output_keys_from_shared_secret(&secret)
+            .expect("output keys")
+            .into_values()
+            .next()
+            .expect("one output key");
+
+        let owned = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 3);
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let owned_input_hash = *input_hashes_map(&HashSet::from([owned]), hash_a)
+            .expect("hashes")
+            .keys()
+            .next()
+            .expect("one hash");
+
+        let server = spawn_mock(filter_gated_routes(
+            output_key,
+            &tweak.to_string(),
+            &owned_input_hash,
+        ));
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let monitor = block_on(BlindbitMonitor::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::from([owned]),
+        ))
+        .expect("connect");
+
+        let bundles: Vec<_> =
+            block_on(monitor.block_data_stream(height(100)..=height(101)).collect::<Vec<_>>());
+        assert_eq!(bundles.len(), 2, "one bundle per block: {bundles:?}");
+        let bundle_100 = bundles[0].as_ref().expect("block 100 bundle ok");
+        let bundle_101 = bundles[1].as_ref().expect("block 101 bundle ok");
+
+        assert!(
+            bundle_100.matched_outputs.is_empty() && bundle_100.matched_inputs.is_empty(),
+            "no tweaks and no spend filter match on block 100: {bundle_100:?}"
+        );
+        assert_eq!(bundle_101.matched_outputs.len(), 1, "{bundle_101:?}");
+        let matched = &bundle_101.matched_outputs[0];
+        assert_eq!((matched.txid, matched.vout), (Txid::from_byte_array([0xaa; 32]), 0));
+        let spend = matched
+            .spend
+            .as_ref()
+            .expect("the shared matcher restores real spend material");
+        assert_eq!(spend.txout.value, Amount::from_sat(1000));
+        let expected_spk: Vec<u8> = [0x51u8, 0x20]
+            .into_iter()
+            .chain(output_key.serialize())
+            .collect();
+        assert_eq!(
+            spend.txout.script_pubkey.as_bytes(),
+            expected_spk,
+            "p2tr script of the matched output key"
+        );
+        assert_eq!(bundle_101.matched_inputs.len(), 1, "{bundle_101:?}");
+        assert_eq!(bundle_101.matched_inputs[0].outpoint, owned);
+        assert_eq!(bundle_101.matched_inputs[0].spent_by, spender_unattested());
+
+        let requests = server.requests.lock().expect("lock");
+        assert!(requests.contains(&"/utxos/101".to_owned()), "{requests:?}");
+        assert!(requests.contains(&"/spent-index/101".to_owned()), "{requests:?}");
+        assert!(
+            !requests.contains(&"/utxos/100".to_owned()),
+            "/utxos only on filter-matched blocks, got {requests:?}"
+        );
+        assert!(
+            !requests.contains(&"/spent-index/100".to_owned()),
+            "/spent-index only on filter-matched blocks, got {requests:?}"
         );
     }
 }
