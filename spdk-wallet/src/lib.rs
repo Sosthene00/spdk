@@ -15,7 +15,7 @@
 //! ```
 //! use futures::StreamExt as _;
 //! use spdk_wallet::{
-//!     backend_blindbit_v1::{BlindbitClient, BlindbitMonitor},
+//!     backend_blindbit_v1::{BindPoint, BlindbitClient, BlindbitMonitor},
 //!     bitcoin::{Amount, Network, secp256k1::SecretKey},
 //!     client::{SpClient, SpendKey},
 //!     monitor::{ChainMonitor, MonitorEvent},
@@ -29,7 +29,11 @@
 //!     SpClient::new(scan_sk, SpendKey::Secret(spend_sk), Network::Signet).unwrap();
 //!
 //! // Probe the server's capability + chain identity, verify the tip, bind
-//! // the session (live leg folded in — one matching instance behind it).
+//! // the session as a BIRTH wallet (live leg folded in — one matching
+//! // instance behind it): the sweep covers the FULL history from genesis,
+//! // or from the wallet birthday via `BindPoint::Birth(Some(birthday))`.
+//! // A tip-bind never scans history; an already-caught-up wallet binds
+//! // with `BindPoint::CaughtUp` or resumes via `connect_and_resume*`.
 //! let mut session = BlindbitMonitor::connect_and_bind_with_live(
 //!     BlindbitClient::new("127.0.0.1:8080").unwrap(),
 //!     Amount::from_sat(546),
@@ -37,6 +41,7 @@
 //!     scan_sk,
 //!     sp_client.receiver(),
 //!     HashSet::new(),
+//!     BindPoint::Birth(None),
 //! )
 //! .await?;
 //!

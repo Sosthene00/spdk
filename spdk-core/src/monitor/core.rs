@@ -213,6 +213,21 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
         self.live = Some((source, extension));
         self
     }
+
+    /// Suspend the D-J graded zero-match gate for this session's pull legs
+    /// (CM-FIX, birth sweeps). A session bound at a BIRTH checkpoint —
+    /// genesis or wallet birthday — legitimately traverses long empty
+    /// stretches (most history holds no payment for the wallet), so the
+    /// cumulative gate would false-trip into a `Disconnected` fact long
+    /// before the sweep reaches the tip. A suspended gate records nothing
+    /// and never hard-fails; empty-but-valid data is still refused by the
+    /// backend's per-block capability cross-check. Resume sessions keep the
+    /// gate armed (the default).
+    #[must_use]
+    pub const fn with_zero_match_suspended(mut self) -> Self {
+        self.zero_match.suspend();
+        self
+    }
 }
 
 impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {

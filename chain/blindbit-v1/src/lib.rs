@@ -10,4 +10,4 @@ pub use api_structs::InfoResponse as BackendInfo;
 pub use backend::BlindbitBackend;
 pub use client::BlindbitClient;
 pub use live::BlindbitLiveSource;
-pub use monitor::BlindbitMonitor;
+pub use monitor::{BindPoint, BlindbitMonitor};

@@ -79,6 +79,10 @@ struct BlindbitMonitorInner {
     client: BlindbitClient,
     dust_limit: Amount,
     caps: CapabilitySet,
+    /// The chain this monitor was configured for (validated against the
+    /// server's self-report at connect). Anchors the genesis birth
+    /// checkpoint (`BindPoint::Birth(None)`).
+    network: Network,
     /// Provisional tip reported by the capability probe. Used **only** for
     /// the graded empty-signal geometry; a bare height is never a
     /// checkpoint (D4).
@@ -175,6 +179,7 @@ impl BlindbitMonitorInner {
             client,
             dust_limit,
             caps: CapabilitySet::none().with_verified_tip_with_hash(),
+            network: expected_network,
             provisional_tip: info.height,
             consecutive_empty: Arc::new(Mutex::new(0)),
             empty_warn_after: DEFAULT_EMPTY_WARN_AFTER,
@@ -198,17 +203,27 @@ impl BlindbitMonitorInner {
             .map_err(|e| ChainError::FetchFailed {
                 detail: format!("tip height fetch failed: {e}"),
             })?;
+        let hash = self.attested_hash_at(height).await?;
+        Ok((height, hash))
+    }
+
+    /// Data-path hash attestation for ANY height (D4): the filter endpoints
+    /// each carry the block hash of the height they served; requesting both
+    /// and cross-checking the pair attests the hash without ever trusting a
+    /// bare height report. Used for the verified tip and for birth
+    /// checkpoints ([`BindPoint::Birth`]).
+    async fn attested_hash_at(&self, height: Height) -> Result<BlockHash, ChainError> {
         let new_utxos = self
             .client
             .filter_new_utxos(height)
             .await
             .map_err(|e| ChainError::FetchFailed {
-                detail: format!("tip hash fetch failed: {e}"),
+                detail: format!("hash fetch at height {height} failed: {e}"),
             })?;
         if new_utxos.block_height != height {
             return Err(ChainError::Consistency {
                 detail: format!(
-                    "new-utxo filter reports block {} for requested tip {height}",
+                    "new-utxo filter reports block {} for requested height {height}",
                     new_utxos.block_height
                 ),
             });
@@ -218,17 +233,17 @@ impl BlindbitMonitorInner {
             .filter_spent(height)
             .await
             .map_err(|e| ChainError::FetchFailed {
-                detail: format!("tip hash cross-check failed: {e}"),
+                detail: format!("hash cross-check at height {height} failed: {e}"),
             })?;
         if spent.block_hash != new_utxos.block_hash {
             return Err(ChainError::Consistency {
                 detail: format!(
-                    "tip hash mismatch between filter endpoints: {} vs {}",
+                    "hash mismatch between filter endpoints at height {height}: {} vs {}",
                     new_utxos.block_hash, spent.block_hash
                 ),
             });
         }
-        Ok((height, new_utxos.block_hash))
+        Ok(new_utxos.block_hash)
     }
 
     /// Cut-through stream for **live deltas only** (`/tweaks`).
@@ -397,6 +412,36 @@ impl ChainMonitorCore for BlindbitMonitor {
     }
 }
 
+/// Where a session bound through [`BlindbitMonitor::connect_and_bind`]
+/// starts its history.
+///
+/// Binding at the verified tip is ONLY correct for a wallet that is already
+/// caught up: the session's pull leg sweeps `checkpoint+1..=verified_tip`,
+/// so a birth wallet bound at the tip sees an empty sweep and never learns
+/// about any payment mined before the bind (CM-FIX, grok review
+/// 2026-12-25 finding 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindPoint {
+    /// Birth wallet: sweep the FULL history — from genesis, or from the
+    /// wallet birthday (the session checkpoint binds at `birthday - 1`,
+    /// its hash attested through the filter endpoints — never a bare
+    /// height, D4). Genesis carries no silent payments (its coinbase is
+    /// unspendable), so a genesis bind skips nothing. Empty stretches are
+    /// the expected case in a birth sweep, so the D-J graded zero-match
+    /// gate is suspended for these sessions; the per-block capability
+    /// cross-check still refuses a lying backend. Emptiness alone cannot
+    /// detect a censored index over full history — that is inherent to
+    /// history scanning, not a regression.
+    Birth(Option<Height>),
+    /// Already caught up: bind at the backend-verified tip; the pull leg
+    /// is empty. ONLY for a wallet whose persisted checkpoint is the tip
+    /// (or a wallet that provably has no earlier payments) — use
+    /// [`BindPoint::Birth`] for every first bind, and
+    /// [`BlindbitMonitor::connect_and_resume`] to resume from a persisted
+    /// checkpoint.
+    CaughtUp,
+}
+
 impl BlindbitMonitor {
     /// Probe the server's capability and chain identity, then connect
     /// (see [`BlindbitMonitorInner::connect`]).
@@ -448,9 +493,13 @@ impl BlindbitMonitor {
     }
 
     /// Connect, verify the tip and bind a [`MonitorSession`] whose
-    /// checkpoint commits on the backend-verified hash (D4). The session is
-    /// returned unswept and WITHOUT a live leg: the consumer runs the
-    /// one-shot startup sweep over the remaining range via
+    /// checkpoint commits on the `bind` point's hash (D4):
+    /// [`BindPoint::Birth`] sweeps the FULL history (genesis, or the wallet
+    /// birthday) so a birth wallet actually sees payments mined before the
+    /// bind; [`BindPoint::CaughtUp`] binds at the verified tip for an
+    /// already-caught-up wallet. The session is returned unswept and
+    /// WITHOUT a live leg: the consumer runs the one-shot startup sweep
+    /// over the remaining range via
     /// [`ChainMonitorCore::block_data_stream`] (full tweak index) before
     /// consuming live events.
     pub async fn connect_and_bind(
@@ -460,6 +509,7 @@ impl BlindbitMonitor {
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
+        bind: BindPoint,
     ) -> Result<MonitorSession<Self>, ChainError> {
         let monitor = Self::connect(
             client,
@@ -470,8 +520,17 @@ impl BlindbitMonitor {
             owned_outpoints,
         )
         .await?;
-        let (height, hash) = monitor.verified_tip().await?;
-        Self::resume_session(monitor, (height, hash), false).await
+        let checkpoint = match bind {
+            BindPoint::CaughtUp => monitor.verified_tip().await?,
+            BindPoint::Birth(birthday) => monitor.birth_checkpoint(birthday).await?,
+        };
+        Self::resume_session(
+            monitor,
+            checkpoint,
+            matches!(bind, BindPoint::Birth(_)),
+            false,
+        )
+        .await
     }
 
     /// Like [`BlindbitMonitor::connect_and_bind`], with the WI-7 live leg
@@ -487,6 +546,7 @@ impl BlindbitMonitor {
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
+        bind: BindPoint,
     ) -> Result<MonitorSession<Self>, ChainError> {
         let monitor = Self::connect(
             client,
@@ -497,8 +557,17 @@ impl BlindbitMonitor {
             owned_outpoints,
         )
         .await?;
-        let (height, hash) = monitor.verified_tip().await?;
-        Self::resume_session(monitor, (height, hash), true).await
+        let checkpoint = match bind {
+            BindPoint::CaughtUp => monitor.verified_tip().await?,
+            BindPoint::Birth(birthday) => monitor.birth_checkpoint(birthday).await?,
+        };
+        Self::resume_session(
+            monitor,
+            checkpoint,
+            matches!(bind, BindPoint::Birth(_)),
+            true,
+        )
+        .await
     }
 
     /// WI-9 (rule 5 reconnect): bind a session whose pull leg re-sweeps from
@@ -508,7 +577,10 @@ impl BlindbitMonitor {
     /// `checkpoint+1..=verified_tip` through the shared fold); the supplied
     /// checkpoint's hash itself was committed on observed hashes by the
     /// earlier session, and re-verifying it against the data path is the
-    /// consumer's mandatory resume step (D4). Without a live leg.
+    /// consumer's mandatory resume step (D4). Without a live leg. This is
+    /// also the sanctioned path for an already-caught-up wallet that wants
+    /// to resume from its persisted checkpoint — a first bind belongs to
+    /// [`Self::connect_and_bind`] with [`BindPoint::Birth`].
     pub async fn connect_and_resume(
         client: BlindbitClient,
         dust_limit: Amount,
@@ -527,7 +599,7 @@ impl BlindbitMonitor {
             owned_outpoints,
         )
         .await?;
-        Self::resume_session(monitor, checkpoint, false).await
+        Self::resume_session(monitor, checkpoint, false, false).await
     }
 
     /// Like [`BlindbitMonitor::connect_and_resume`], with the WI-7 live leg
@@ -550,17 +622,21 @@ impl BlindbitMonitor {
             owned_outpoints,
         )
         .await?;
-        Self::resume_session(monitor, checkpoint, true).await
+        Self::resume_session(monitor, checkpoint, false, true).await
     }
 
     /// Shared binding: verify the tip, arm the session's pull leg (D4/D-D)
     /// and optionally fold the live source in (WI-7/D1). The session
-    /// checkpoint is the CALLER's (`connect_and_bind` passes the
-    /// backend-verified tip; `connect_and_resume` the consumer's persisted
-    /// checkpoint, WI-9).
+    /// checkpoint is the CALLER's ([`BindPoint::CaughtUp`] the
+    /// backend-verified tip; [`BindPoint::Birth`] genesis or `birthday - 1`
+    /// with a data-path-attested hash; `connect_and_resume` the consumer's
+    /// persisted checkpoint, WI-9). `birth` marks a BIRTH session: the D-J
+    /// graded zero-match gate is suspended for its sweeps (empty stretches
+    /// are the expected case in full history).
     async fn resume_session(
         mut monitor: Self,
         checkpoint: (Height, BlockHash),
+        birth: bool,
         with_live: bool,
     ) -> Result<MonitorSession<Self>, ChainError> {
         let (height, hash) = monitor.verified_tip().await?;
@@ -570,6 +646,14 @@ impl BlindbitMonitor {
             inner.core.set_verified_tip((height, hash));
         }
         let mut session = MonitorSession::new(monitor.clone(), checkpoint);
+        if birth {
+            // D-J: empty stretches are the EXPECTED case in a birth sweep
+            // (most history holds no payment for this wallet) — the
+            // cumulative gate would false-trip into a `Disconnected` fact
+            // long before the sweep reaches the tip. The per-block
+            // capability cross-check still refuses a lying backend.
+            session = session.with_zero_match_suspended();
+        }
         if with_live {
             session = session.with_live_source(
                 Box::new(crate::live::BlindbitLiveSource::new(monitor)),
@@ -577,6 +661,41 @@ impl BlindbitMonitor {
             );
         }
         Ok(session)
+    }
+
+    /// The birth checkpoint for [`BindPoint::Birth`]: genesis
+    /// `(0, genesis_hash)` when no birthday is given (or the birthday is
+    /// block 0), else `(birthday - 1, hash)` with the hash attested through
+    /// the filter endpoints (D4 — never a bare height). Genesis carries no
+    /// silent payments (its coinbase is unspendable), so a genesis bind
+    /// skips nothing.
+    async fn birth_checkpoint(
+        &self,
+        birthday: Option<Height>,
+    ) -> Result<(Height, BlockHash), ChainError> {
+        let height_zero =
+            Height::from_consensus(0).map_err(|e| ChainError::Consistency {
+                detail: format!("height 0 rejected: {e}"),
+            })?;
+        match birthday {
+            None => Ok((height_zero, genesis_block(self.inner.network).block_hash())),
+            Some(birthday) if birthday.to_consensus_u32() == 0 => {
+                Ok((height_zero, genesis_block(self.inner.network).block_hash()))
+            }
+            Some(birthday) => {
+                let checkpoint_height = Height::from_consensus(
+                    birthday
+                        .to_consensus_u32()
+                        .checked_sub(1)
+                        .expect("birthday > 0 checked above"),
+                )
+                .map_err(|e| ChainError::Consistency {
+                    detail: format!("birthday checkpoint height rejected: {e}"),
+                })?;
+                let hash = self.inner.attested_hash_at(checkpoint_height).await?;
+                Ok((checkpoint_height, hash))
+            }
+        }
     }
 
     /// Cut-through stream for **live deltas only** (`/tweaks`) — see
@@ -652,7 +771,7 @@ mod tests {
         MonitorSession,
     };
 
-    use super::{BlindbitMonitor, spender_unattested};
+    use super::{BindPoint, BlindbitMonitor, spender_unattested};
     use crate::BlindbitClient;
     use crate::live::BlindbitLiveSource;
     use crate::utils::input_hashes_map;
@@ -936,6 +1055,184 @@ mod tests {
         assert!(
             !requested.iter().any(|p| p.starts_with("/tweaks/")),
             "the resume pull leg never touches cut-through, got {requested:?}"
+        );
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 1): a BIRTH session bound
+    /// from genesis sweeps the full history and CONFIRMS a payment mined
+    /// at a height > 0 before any live tick — binding at the tip (the old
+    /// behavior) leaves the pull leg `checkpoint+1..=verified_tip` empty
+    /// and skips the payment entirely.
+    #[test]
+    fn birth_session_from_genesis_confirms_pre_bind_payment() {
+        const PAY_HEIGHT: u32 = 101;
+        const TIP: u32 = 107; // the payment sits 6 deep — past the D5 gate.
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let mainnet_genesis: BlockHash = MAINNET_GENESIS.parse().expect("genesis hash");
+
+        let server =
+            spawn_mock(birth_sweep_routes(TIP, Some(PAY_HEIGHT), &output_key, &tweak.to_string()));
+
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut session = block_on(BlindbitMonitor::connect_and_bind(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            BindPoint::Birth(None),
+        ))
+        .expect("birth session");
+        assert_eq!(
+            session.checkpoint(),
+            (height(0), mainnet_genesis),
+            "a birth session binds at genesis, never at the tip"
+        );
+        session.startup_sweep().expect("sweep");
+
+        // The FIRST events stream — no live source, no second tick: the
+        // pre-bind payment confirms during the birth sweep itself.
+        let events: Vec<_> =
+            block_on(session.events().expect("events").collect::<Vec<_>>());
+        let confirmed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                MonitorEvent::Confirmed(out) => Some(out),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            confirmed.len(),
+            1,
+            "exactly the pre-bind payment confirms, got {events:?}"
+        );
+        assert_eq!(
+            (confirmed[0].txid, confirmed[0].vout),
+            (Txid::from_byte_array([0xaa; 32]), 0),
+            "the pre-bind payment"
+        );
+        assert_eq!(
+            confirmed[0].block_hash,
+            Some(hash_a),
+            "the payment's own block"
+        );
+        assert_eq!(
+            confirmed[0].confirmation_depth,
+            TIP - PAY_HEIGHT,
+            "truthful D5 depth against the verified tip"
+        );
+
+        let requested = server.requested();
+        assert!(
+            requested.iter().any(|p| p == "/tweak-index/1")
+                && requested.iter().any(|p| p == "/tweak-index/107"),
+            "the birth sweep covers genesis+1..=verified tip, got {requested:?}"
+        );
+        assert!(
+            !requested.iter().any(|p| p.starts_with("/tweaks/")),
+            "the payment confirmed before any live leg ran, got {requested:?}"
+        );
+    }
+
+    /// CM-FIX: a birth session bound at the wallet birthday checkpoints at
+    /// `birthday - 1` with a data-path-attested hash (never the tip, never
+    /// a bare height), and the D-J graded zero-match gate is suspended —
+    /// this sweep crosses 200 consecutive empty blocks, which would
+    /// hard-fail an armed gate mid-sweep.
+    #[test]
+    fn birth_session_at_birthday_binds_at_birthday_minus_one_and_suspends_zero_match() {
+        const BIRTHDAY: u32 = 100;
+        const TIP: u32 = 300; // 201 empty swept blocks — past the D-J limit.
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+
+        let mut routes =
+            birth_sweep_routes(TIP, None, &output_key, &tweak.to_string());
+        // The birthday-1 hash attestation: BOTH filter endpoints agree
+        // (later routes win the mock's path map over the sweep's empty 99).
+        routes.push(("/filter/new-utxos/99".to_owned(), 200, filter_json(HASH_A, 99)));
+        routes.push(("/filter/spent/99".to_owned(), 200, filter_json(HASH_A, 99)));
+        let server = spawn_mock(routes);
+
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut session = block_on(BlindbitMonitor::connect_and_bind(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            BindPoint::Birth(Some(height(BIRTHDAY))),
+        ))
+        .expect("birth session");
+        assert_eq!(
+            session.checkpoint(),
+            (height(BIRTHDAY - 1), hash_a),
+            "binds at birthday-1 with the data-path-attested hash"
+        );
+        session.startup_sweep().expect("sweep");
+        let events: Vec<_> =
+            block_on(session.events().expect("events").collect::<Vec<_>>());
+        assert!(
+            events.is_empty(),
+            "201 empty blocks are the expected birth-sweep case — no D-J hard-fail, got {events:?}"
+        );
+
+        let requested = server.requested();
+        assert!(
+            !requested.iter().any(|p| p == "/tweak-index/99"),
+            "only the hash is attested below the birthday; no sweep of it, got {requested:?}"
+        );
+        assert!(
+            requested.iter().any(|p| p == "/tweak-index/100")
+                && requested.iter().any(|p| p == "/tweak-index/300"),
+            "the birth sweep covers birthday..=verified tip, got {requested:?}"
+        );
+    }
+
+    /// `BindPoint::CaughtUp` is the explicit already-caught-up bind: the
+    /// checkpoint is the verified tip and the pull leg is empty.
+    #[test]
+    fn caught_up_bind_binds_at_the_verified_tip() {
+        let (scan_sk, receiver, _output_key, _tweak) = live_fixture();
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let server = spawn_mock(vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ]);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut session = block_on(BlindbitMonitor::connect_and_bind(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            BindPoint::CaughtUp,
+        ))
+        .expect("caught-up session");
+        assert_eq!(
+            session.checkpoint(),
+            (height(900), hash_a),
+            "the explicit caught-up bind commits on the verified tip"
+        );
+        session.startup_sweep().expect("sweep");
+        let events: Vec<_> =
+            block_on(session.events().expect("events").collect::<Vec<_>>());
+        assert!(events.is_empty(), "no pull leg at the tip, got {events:?}");
+        let requested = server.requested();
+        assert!(
+            !requested.iter().any(|p| p.starts_with("/tweak-index/")),
+            "the caught-up bind sweeps nothing, got {requested:?}"
         );
     }
 
@@ -1362,6 +1659,63 @@ mod tests {
         routes
     }
 
+    /// Mock routes for a full birth sweep `1..=tip`: every block gets
+    /// tweak-index + both filter routes (empty filters, empty index), except
+    /// the optional payment block, which carries the matching tweak with the
+    /// derived output key planted in its new-utxo filter (and the matched
+    /// utxo).
+    fn birth_sweep_routes(
+        tip: u32,
+        pay_height: Option<u32>,
+        output_key: &XOnlyPublicKey,
+        tweak: &str,
+    ) -> Vec<(String, u16, String)> {
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let new_utxo_data = gcs_filter_hex(&hash_a, &[output_key.serialize().to_vec()]);
+        let out_txid = Txid::from_byte_array([0xaa; 32]);
+        let mut routes = vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            (
+                "/block-height".to_owned(),
+                200,
+                format!(r#"{{"block_height":{tip}}}"#),
+            ),
+        ];
+        for block in 1..=tip {
+            let h = block.to_string();
+            let (tweaks, utxo_body, new_utxo) = if Some(block) == pay_height {
+                let utxo = format!(
+                    r#"[{{"txid":"{out_txid}","vout":0,"value":1000,"scriptpubkey":"5120{output_key}","block_height":{block},"block_hash":"{HASH_A}","timestamp":0,"spent":false}}]"#
+                );
+                (
+                    format!("[\"{tweak}\"]"),
+                    utxo,
+                    filter_json_data(HASH_A, block, &new_utxo_data),
+                )
+            } else {
+                (
+                    "[]".to_owned(),
+                    "[]".to_owned(),
+                    filter_json_data(HASH_A, block, "00"),
+                )
+            };
+            routes.push((format!("/tweak-index/{h}"), 200, tweaks));
+            routes.push((format!("/filter/new-utxos/{h}"), 200, new_utxo));
+            routes.push((
+                format!("/filter/spent/{h}"),
+                200,
+                filter_json_data(HASH_A, block, "00"),
+            ));
+            routes.push((format!("/utxos/{h}"), 200, utxo_body));
+        }
+        routes
+    }
+
     /// Receiver + tweak fixture shared by the live-leg tests: block 901's
     /// tweak derives an output key planted in the block's new-utxo filter.
     fn live_fixture() -> (
@@ -1426,6 +1780,9 @@ mod tests {
             scan_sk,
             receiver,
             HashSet::new(),
+            // Already-caught-up bind: the checkpoint AT the tip keeps the
+            // pull leg empty and the live leg the whole story.
+            BindPoint::CaughtUp,
         ))
         .expect("connect and bind");
         session.startup_sweep().expect("sweep");
@@ -1532,6 +1889,9 @@ mod tests {
             scan_sk,
             receiver,
             HashSet::new(),
+            // Already-caught-up bind: the checkpoint AT the tip keeps the
+            // pull leg empty and the live leg the whole story.
+            BindPoint::CaughtUp,
         ))
         .expect("connect and bind");
         session.startup_sweep().expect("sweep");

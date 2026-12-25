@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use futures::StreamExt as _;
 use spdk_wallet::{
-    backend_blindbit_v1::{BlindbitClient, BlindbitMonitor},
+    backend_blindbit_v1::{BindPoint, BlindbitClient, BlindbitMonitor},
     bitcoin::{Amount, Network, secp256k1::SecretKey},
     client::{SpClient, SpendKey},
     monitor::{ChainMonitor as _, MonitorEvent},
@@ -38,8 +38,12 @@ async fn main() -> anyhow::Result<()> {
     println!("{}", sp_client.receiving_code());
 
     // Probe capability + chain identity, verify the tip, bind the session
-    // with the live leg folded in: the pull core and the live-delta leg
-    // share ONE matching instance (WI-6/WI-7).
+    // as a BIRTH wallet: the sweep covers the FULL history from genesis
+    // (pass `BindPoint::Birth(Some(birthday))` to start at the wallet
+    // birthday instead). A tip-bind here would skip every payment mined
+    // before the bind; an already-caught-up wallet binds with
+    // `BindPoint::CaughtUp` or resumes via `connect_and_resume*`. The pull
+    // core and the live-delta leg share ONE matching instance (WI-6/WI-7).
     let mut session = BlindbitMonitor::connect_and_bind_with_live(
         BlindbitClient::new(BLINDBIT_URL)?,
         Amount::from_sat(DUST_LIMIT_SATS),
@@ -47,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
         scan_sk,
         sp_client.receiver(),
         HashSet::new(), // owned outpoints of earlier runs (persist these)
+        BindPoint::Birth(None),
     )
     .await?;
 

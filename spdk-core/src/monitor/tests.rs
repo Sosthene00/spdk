@@ -505,6 +505,45 @@ fn session_pull_leg_escalates_zero_match_stretches_to_a_fact() {
     );
 }
 
+/// CM-FIX (birth sweeps): a session with the D-J gate suspended does NOT
+/// escalate long empty stretches — empty history is the expected case for a
+/// session bound at a birth checkpoint, and a `Disconnected` fact there
+/// would abort every real-world birth scan.
+#[test]
+fn session_with_suspended_zero_match_gate_survives_long_empty_sweeps() {
+    let facts: Vec<_> = (1..=200u32)
+        .map(|height| {
+            Ok(bundle(
+                height,
+                u8::try_from(height % 256).expect("fits"),
+                vec![],
+                vec![],
+            ))
+        })
+        .collect();
+    let mut session = MonitorSession::new(
+        MockCore {
+            caps: CapabilitySet::none(),
+            tip: Some((
+                Height::from_consensus(200).expect("valid"),
+                BlockHash::from_byte_array([200; 32]),
+            )),
+            facts: Mutex::new(facts),
+        },
+        (Height::from_consensus(0).expect("valid"), dummy_hash()),
+    )
+    .with_zero_match_suspended();
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
+        "200 consecutive empty blocks must not escalate once the gate is suspended, got {events:?}"
+    );
+}
+
 /// D-J graded signal: a match resets the zero-match stretch, so empty
 /// stretches that never exceed the limit within one grade window stay clean.
 #[test]

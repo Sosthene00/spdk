@@ -9,7 +9,13 @@ binding contract: `spdk-core/src/monitor/CONTRACT.md`):
 - **Local/blindbit scanning**: the `Scanner` trait (`scan_blocks` →
   `ScanResult` streams) → `monitor::LocalScanCore` bound through
   `MonitorSession`; blindbit users can go straight to
-  `BlindbitMonitor::connect_and_bind*`.
+  `BlindbitMonitor::connect_and_bind_with_live(.., BindPoint::Birth(..))`
+  for a birth wallet — the session sweeps the FULL history from genesis
+  (or from the wallet birthday: `BindPoint::Birth(Some(birthday))`,
+  checkpoint `birthday - 1`). A tip-bind never scans history: a birth
+  wallet bound at the tip skips every payment mined before the bind. An
+  already-caught-up wallet binds with `BindPoint::CaughtUp` or resumes
+  from its persisted checkpoint via `connect_and_resume*`.
 
 Deprecated items are kept until Dana has migrated (ruling D-B) and are
 removed afterwards. They no longer receive fixes — every fix goes into the

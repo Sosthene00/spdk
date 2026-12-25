@@ -2388,6 +2388,8 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
 
     // Live session bound at the tip (pull leg empty), two consumer ticks
     // (D-H): first observation, then a staged chain advance 11..=12.
+    // `BindPoint::CaughtUp` is the explicit already-caught-up bind — this
+    // scenario tests the live leg, not the birth sweep.
     let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
     let mut live = backend_blindbit_v1::BlindbitMonitor::connect_and_bind_with_live(
         client,
@@ -2396,6 +2398,7 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
         wallet.b_scan,
         wallet.sp_receiver,
         HashSet::new(),
+        backend_blindbit_v1::BindPoint::CaughtUp,
     )
     .await
     .expect("live session bound at the verified tip");

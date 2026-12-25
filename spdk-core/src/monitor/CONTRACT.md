@@ -24,6 +24,11 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    the pull leg grades empty stretches through `ZeroMatchGate` (D-J): a
    hard-fail surfaces as a `Disconnected` fact, never swallowed. On
    pull-shaped backends the sweep is synthesized from the full tweak index.
+   A session bound at a BIRTH checkpoint (genesis or wallet birthday)
+   suspends the cumulative gate for its sweeps: empty history is the
+   expected case there, and emptiness alone cannot detect a censored index
+   over full history — the backend's per-block capability cross-check still
+   refuses a lying backend. Resume sessions keep the gate armed.
 4. **Failures are facts, never swallowed.** Any sweep/subscribe/pull failure
    surfaces as `MonitorEvent::Disconnected(ChainError)` or an `Err` item on
    the stream. The monitor never silently retries.

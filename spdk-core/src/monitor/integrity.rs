@@ -157,8 +157,19 @@ pub fn probe_chain_identity(
 
 /// D6 graded zero-match signal: `warn` → hard-fail once consecutive empty
 /// ranges cover more than the tip-delta limit (144 by default).
+///
+/// The gate can be **suspended** (CM-FIX, birth sweeps): a session bound at
+/// a birth checkpoint (`BindPoint::Birth` — genesis or wallet birthday)
+/// legitimately traverses long empty stretches (most history holds no
+/// payment for the wallet), so the cumulative gate would false-trip long
+/// before the sweep reaches the tip. A suspended gate records nothing and
+/// never hard-fails; the backend's per-block capability cross-check still
+/// refuses a lying backend. Resume sessions keep the gate armed.
 #[derive(Debug)]
-pub struct ZeroMatchGate(ZeroMatchTracker);
+pub struct ZeroMatchGate {
+    tracker: ZeroMatchTracker,
+    suspended: bool,
+}
 
 impl Default for ZeroMatchGate {
     fn default() -> Self {
@@ -169,29 +180,52 @@ impl Default for ZeroMatchGate {
 impl ZeroMatchGate {
     #[must_use]
     pub const fn new() -> Self {
-        Self(ZeroMatchTracker::new())
+        Self {
+            tracker: ZeroMatchTracker::new(),
+            suspended: false,
+        }
+    }
+
+    /// Suspend the graded signal: `record_empty` records nothing and never
+    /// hard-fails (birth sweeps — see the type docs).
+    pub const fn suspend(&mut self) {
+        self.suspended = true;
+    }
+
+    /// Whether the graded signal is suspended.
+    #[must_use]
+    pub const fn is_suspended(&self) -> bool {
+        self.suspended
     }
 
     /// Record an empty range; `Ok(Warn)` while inside the limit,
-    /// `Err(Consistency)` once the graded signal hard-fails.
+    /// `Err(Consistency)` once the graded signal hard-fails. A suspended
+    /// gate records nothing and stays at `Ok(Warn)`.
     ///
     /// # Errors
     /// [`ChainError::Consistency`] when the graded signal hard-fails (D6).
-    pub fn record_empty(&mut self, range_len: u32, tip_delta: u32) -> Result<ZeroMatchGrade, ChainError> {
-        self.0
+    pub fn record_empty(
+        &mut self,
+        range_len: u32,
+        tip_delta: u32,
+    ) -> Result<ZeroMatchGrade, ChainError> {
+        if self.suspended {
+            return Ok(ZeroMatchGrade::Warn);
+        }
+        self.tracker
             .record_empty(range_len, tip_delta)
             .map_err(|e| integrity_fact(&e))
     }
 
     /// Record a range with at least one match (resets the graded signal).
     pub const fn record_match(&mut self) {
-        self.0.record_match();
+        self.tracker.record_match();
     }
 
     /// Current grade without recording anything.
     #[must_use]
     pub const fn grade(&self) -> ZeroMatchGrade {
-        self.0.grade()
+        self.tracker.grade()
     }
 }
 
