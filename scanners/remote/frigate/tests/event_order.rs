@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: exercises the deprecated scanner surface until Dana migrates
 //! Event-order contract tests for the frigate scanner's silent-payment
 //! notification handling (`FrigateScanner` / `FrigateEvent`).
 //!

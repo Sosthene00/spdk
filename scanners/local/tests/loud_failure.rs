@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: legacy Scanner surface, kept until Dana migrates
 //! Loud-failure contract for the local scanner.
 //!
 //! Rig regression (2026-11-26): when every per-block fetch errored, the scan

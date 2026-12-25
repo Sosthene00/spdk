@@ -20,6 +20,7 @@ silentpayments = { path = "silentpayments" }
 backend-blindbit-v1 = { path = "chain/blindbit-v1" }
 local-scanner = { path = "scanners/local" }
 bip392 = { path = "bip392" }
+frigate = { path = "scanners/remote/frigate" }
 
 # Core dependencies - shared across crates
 anyhow = "1.0"

@@ -36,6 +36,9 @@ const MAX_TX_FETCH_FAILURES: u32 = 10;
 /// Historical results arrive before the first [`FrigateEvent::CaughtUp`]. Later events are the
 /// current phase: new blocks, mempool transactions, tip changes, and spends. The worker does not
 /// retract a confirmed output whose block is later reorged.
+#[deprecated(
+    note = "superseded by the unified monitor surface: see MIGRATION.md (D-B: kept until Dana migrates)"
+)]
 #[derive(Debug)]
 pub enum FrigateEvent {
     /// Owned outputs confirmed in a block.
@@ -141,6 +144,9 @@ struct PendingFetch {
     confirmed: Option<u32>,
 }
 
+#[deprecated(
+    note = "superseded by the unified monitor surface: see MIGRATION.md (D-B: kept until Dana migrates)"
+)]
 pub struct FrigateScanner {
     client: FrigateClient,
     b_scan: SecretKey,

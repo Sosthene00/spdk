@@ -12,7 +12,11 @@ use futures::{SinkExt as _, Stream, StreamExt as _, pin_mut};
 use log::{info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::chain::{BoxedBlockData, BoxedChainBackend};
-use spdk_core::scanner::{ScanResult, Scanner, SpMatcher};
+use spdk_core::scanner::{ScanResult, SpMatcher};
+// D-B: SpScanner still drives the deprecated Scanner trait until Dana
+// migrates to the monitor surface.
+#[expect(deprecated)]
+use spdk_core::scanner::Scanner;
 use tokio::task;
 
 const BUFFER_SIZE: usize = 1000;
@@ -48,6 +52,9 @@ impl SpScanner {
     }
 }
 
+// D-B: implementing the deprecated trait warns too; SpScanner is kept
+// until Dana migrates to the monitor surface.
+#[expect(deprecated)]
 impl Scanner for SpScanner {
     fn scan_blocks(self, range: RangeInclusive<Height>) -> Receiver<Result<ScanResult>> {
         info!(

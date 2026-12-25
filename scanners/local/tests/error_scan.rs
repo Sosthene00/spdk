@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: legacy Scanner surface, kept until Dana migrates
 //! Scanner-level failure semantics (kanban `t_e93f85c2`, fix step 4): a scan
 //! whose per-block data fetches or processing fail must abort immediately at
 //! the first error (fail-fast) — no error aggregation, no thresholds, no

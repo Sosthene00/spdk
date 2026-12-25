@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: legacy Scanner surface, kept until Dana migrates
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 

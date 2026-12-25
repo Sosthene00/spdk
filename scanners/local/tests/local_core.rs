@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: legacy Scanner surface, kept until Dana migrates
 //! WI-6 acceptance tests (card CM6): ONE matching implementation —
 //! `LocalScanCore` must produce the same results as `SpScanner`, and an
 //! output received and spent within one sweep must emit `Confirmed` then
@@ -25,7 +26,8 @@ use spdk_core::chain::{BlockData, BoxedBlockData, ChainBackend, UtxoData};
 use spdk_core::monitor::{
     ChainMonitor as _, ChainMonitorCore as _, LocalScanCore, MonitorEvent, MonitorSession,
 };
-use spdk_core::scanner::{DiscoveredOutput, Scanner as _};
+use spdk_core::scanner::DiscoveredOutput;
+use spdk_core::scanner::Scanner as _;
 
 use crate::mock::chain::MockChainBackend;
 

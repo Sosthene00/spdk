@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: exercises the deprecated scanner surface until Dana migrates
 //! Transaction-fetch recovery tests for the frigate scanner.
 //!
 //! F-rev1214: a `get_transaction` that exhausts the client's request retries

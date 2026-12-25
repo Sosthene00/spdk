@@ -1,3 +1,65 @@
+//! SPDK wallet: the high-level consumer surface of the Silent Payments Dev
+//! Kit.
+//!
+//! # Monitoring the chain (WI-11)
+//!
+//! The unified chain-monitor surface is re-exported as
+//! [`spdk_wallet::monitor`] (see `MIGRATION.md` at the repository root for
+//! the path from the deprecated `FrigateScanner` API). Consumers build a
+//! monitor end to end through this crate only — the downstream-style
+//! compile test below imports no other spdk crate.
+//!
+//! Compile-checked, not run (`no_run`: it would need a live blindbit
+//! server).
+//!
+//! ```
+//! use futures::StreamExt as _;
+//! use spdk_wallet::{
+//!     backend_blindbit_v1::{BlindbitClient, BlindbitMonitor},
+//!     bitcoin::{Amount, Network, secp256k1::SecretKey},
+//!     client::{SpClient, SpendKey},
+//!     monitor::{ChainMonitor, MonitorEvent},
+//! };
+//! # use std::collections::HashSet;
+//!
+//! # async fn build_a_monitor() -> Result<(), spdk_wallet::monitor::ChainError> {
+//! let scan_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+//! let spend_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
+//! let sp_client =
+//!     SpClient::new(scan_sk, SpendKey::Secret(spend_sk), Network::Signet).unwrap();
+//!
+//! // Probe the server's capability + chain identity, verify the tip, bind
+//! // the session (live leg folded in — one matching instance behind it).
+//! let mut session = BlindbitMonitor::connect_and_bind_with_live(
+//!     BlindbitClient::new("127.0.0.1:8080").unwrap(),
+//!     Amount::from_sat(546),
+//!     Network::Signet,
+//!     scan_sk,
+//!     sp_client.receiver(),
+//!     HashSet::new(),
+//! )
+//! .await?;
+//!
+//! // One-shot startup sweep gate (contract rule 3), then the unified
+//! // event stream: the sweep is its first leg.
+//! session.startup_sweep()?;
+//! let mut events = session.events()?;
+//! while let Some(event) = events.next().await {
+//!     match event {
+//!         MonitorEvent::Confirmed(output) => {
+//!             // Persist the outpoint; `output.spend` carries the spendable
+//!             // material (TxOut + tweak scalar + optional label).
+//!         }
+//!         MonitorEvent::Unconfirmed(_) | MonitorEvent::Spent(_) => {}
+//!         MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp => {}
+//!         MonitorEvent::Extension(_) => {}
+//!         MonitorEvent::Disconnected(_) => break, // reconnect is consumer policy
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
 mod bip321_parsing;
 pub mod client;
 
@@ -12,7 +74,14 @@ pub use bip321_parsing::{SpUriExtension, SpUriParseError, parse_sp, parse_tsp};
 #[cfg(feature = "bip392")]
 pub use bip392;
 pub use bitcoin;
+// re-export the frigate remote-scanner backend if enabled (WI-11): its
+// unified front end is `frigate::FrigateMonitor`
+#[cfg(feature = "frigate")]
+pub use frigate;
 #[cfg(feature = "local-scanner")]
 pub use local_scanner::SpScanner;
 pub use silentpayments;
-pub use spdk_core::{chain, scanner};
+// WI-11: the unified chain-monitor surface (D-A: `chain` is the INTERNAL
+// data-source trait, not the consumer API — it stays re-exported only until
+// Dana stops using it; build monitors through `monitor` instead).
+pub use spdk_core::{chain, monitor, scanner};

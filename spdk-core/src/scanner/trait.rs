@@ -5,6 +5,9 @@ use futures::channel::mpsc::Receiver;
 
 use crate::scanner::structs::ScanResult;
 
+#[deprecated(
+    note = "superseded by the unified monitor surface: see MIGRATION.md (D-B: kept until Dana migrates)"
+)]
 pub trait Scanner {
     fn scan_blocks(self, range: RangeInclusive<Height>) -> Receiver<anyhow::Result<ScanResult>>;
 }

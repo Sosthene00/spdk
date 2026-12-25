@@ -1,0 +1,84 @@
+//! `BlindbitMonitor`: the unified chain-monitor surface over a BIP-352
+//! blindbit light-client server (bip352 light client spec).
+//!
+//! Runs against a blindbit server (default 127.0.0.1:8080): probes its
+//! capability + chain identity, verifies the tip, binds a `MonitorSession`,
+//! then drains the unified `MonitorEvent` stream — the pull sweep first,
+//! then live cut-through ticks.
+//!
+//! This example imports ONLY `spdk-wallet` (plus futures/tokio to drive the
+//! stream): the monitor surface is re-exported as `spdk_wallet::monitor`.
+
+use std::collections::HashSet;
+
+use futures::StreamExt as _;
+use spdk_wallet::{
+    backend_blindbit_v1::{BlindbitClient, BlindbitMonitor},
+    bitcoin::{Amount, Network, secp256k1::SecretKey},
+    client::{SpClient, SpendKey},
+    monitor::{ChainMonitor as _, MonitorEvent},
+};
+
+const NETWORK: Network = Network::Signet;
+const BLINDBIT_URL: &str = "127.0.0.1:8080";
+const DUST_LIMIT_SATS: u64 = 546;
+
+// scan & spend key bytes, these should be randomly generated,
+// but for this example we use simple byte arrays
+const SCAN_SK_BYTES: [u8; 32] = [0x01; 32];
+const SPEND_SK_BYTES: [u8; 32] = [0x02; 32];
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let scan_sk = SecretKey::from_slice(&SCAN_SK_BYTES)?;
+    let spend_sk = SecretKey::from_slice(&SPEND_SK_BYTES)?;
+    let sp_client = SpClient::new(scan_sk, SpendKey::Secret(spend_sk), NETWORK)?;
+
+    println!("Receiving code for this key pair + network:");
+    println!("{}", sp_client.receiving_code());
+
+    // Probe capability + chain identity, verify the tip, bind the session
+    // with the live leg folded in: the pull core and the live-delta leg
+    // share ONE matching instance (WI-6/WI-7).
+    let mut session = BlindbitMonitor::connect_and_bind_with_live(
+        BlindbitClient::new(BLINDBIT_URL)?,
+        Amount::from_sat(DUST_LIMIT_SATS),
+        NETWORK,
+        scan_sk,
+        sp_client.receiver(),
+        HashSet::new(), // owned outpoints of earlier runs (persist these)
+    )
+    .await?;
+
+    // One-shot startup sweep gate (contract rule 3): mandatory before
+    // events; the sweep itself is the first leg of the events stream.
+    session.startup_sweep()?;
+
+    // The unified stream. On this backend each `events()` call is ONE live
+    // tick (consumer-driven cadence, D-H): a quiet tick ends the stream and
+    // the consumer calls `events()` again — reconnects re-sweep from
+    // `session.checkpoint()` (pull is truth).
+    let mut events = session.events()?;
+    while let Some(event) = events.next().await {
+        match event {
+            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
+            MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
+            MonitorEvent::CaughtUp => println!("caught up: sweep done, live leg serving"),
+            MonitorEvent::Confirmed(output) => {
+                println!(
+                    "confirmed {}:{} (depth {})",
+                    output.txid, output.vout, output.confirmation_depth
+                );
+            }
+            MonitorEvent::Spent(spend) => {
+                println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
+            }
+            MonitorEvent::Disconnected(err) => {
+                println!("disconnected: {err} — reconnect is consumer policy");
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}

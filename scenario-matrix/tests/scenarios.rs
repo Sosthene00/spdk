@@ -1,3 +1,4 @@
+#![expect(deprecated)] // D-B: legacy_ S7-S11 exercise FrigateScanner until Dana migrates
 //! D6 scenario matrix — the executable contract spec.
 //!
 //! Each named scenario asserts a CONSUMER-VISIBLE contract (event

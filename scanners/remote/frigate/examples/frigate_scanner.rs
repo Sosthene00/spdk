@@ -1,3 +1,7 @@
+// D-B: this kept example demonstrates the DEPRECATED FrigateScanner
+// API -- the deprecation warning is visible on a plain build and
+// silenced only for the clippy gate (which runs with -D warnings).
+#![cfg_attr(clippy, expect(deprecated))]
 use std::collections::HashMap;
 
 use bitcoin::Network;

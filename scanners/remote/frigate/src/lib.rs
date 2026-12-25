@@ -4,6 +4,10 @@
 // in-memory only; boxing would churn the FRB-mirrored event surface for
 // nothing.
 #![expect(clippy::result_large_err)]
+// D-B: the deprecated scanner API (FrigateScanner/FrigateEvent) stays
+// until Dana migrates; the run loop behind it is still this crate's
+// engine, so its internal uses are expected here.
+#![expect(deprecated)]
 mod adapter;
 pub mod attest;
 mod client;
