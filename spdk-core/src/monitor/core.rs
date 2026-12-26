@@ -5,6 +5,8 @@
 //! push is an optimization, pull is truth — every reconnect re-sweeps from
 //! the last checkpoint. Consumers branch on capability, never backend identity.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 
@@ -18,6 +20,12 @@ use crate::monitor::events::{BackendExtension, MonitorEvent, SpendEvent};
 use crate::monitor::fold::MonitorFold;
 use crate::monitor::integrity::{ZeroMatchGate, commit_on_observed, integrity_fact};
 use chain_correctness::checkpoint::ObservedBlock;
+
+/// The boxed tip re-attestation future a [`ChainMonitorCore`] data path
+/// returns: `Ok(Some((height, hash)))` re-arms the tick's pull range,
+/// `Ok(None)` runs no pull leg, `Err` is a fact (D6).
+pub type RefreshTipFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<(Height, BlockHash)>, ChainError>> + Send + 'a>>;
 
 /// Evidence of a silent-payment output matched in a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +97,18 @@ pub trait ChainMonitorCore: Send + Sync {
     fn verified_tip(&self) -> Option<(Height, BlockHash)> {
         None
     }
+
+    /// Re-attest the verified tip in the backend's own data path (D4) and
+    /// re-arm the pull range for this tick. Called at the start of EVERY
+    /// [`MonitorSession::events`] tick (CM-FIX, grok review 2026-12-25
+    /// finding 2: a tip armed once at bind never re-attests, so the D5-held
+    /// tail was never re-served and never confirmed). The default returns
+    /// the armed sync tip unchanged; a backend that can re-attest over its
+    /// own data path overrides this. `Ok(None)` runs no pull leg this tick;
+    /// `Err` is a fact (D6) — the tick reports it and ends.
+    fn refresh_verified_tip(&mut self) -> RefreshTipFuture<'_> {
+        Box::pin(std::future::ready(Ok(self.verified_tip())))
+    }
 }
 
 /// Unified consumer surface over FRB (D1: one surface, no second event
@@ -136,23 +156,39 @@ pub trait ChainMonitor: Send + Sync {
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError>;
 }
 
-/// Push-shaped live-event source folded into the unified surface by
-/// [`MonitorSession`] — the D1 fold point: a backend's push leg adapted down
-/// to unified [`MonitorEvent`]s. When folded through
-/// [`MonitorSession::with_live_source`], the session owns the stream's
-/// opening [`MonitorEvent::Extension`] fact; the source only re-tags when
-/// its provenance changes (never a duplicate opening fact). Failures are
-/// reported as [`ChainError`] facts — never swallowed (D6). The source owns
-/// its own shared-contract leg semantics (a frigate-style source re-sweeps
-/// from the checkpoint before its push leg; push is an optimization, pull is
-/// truth).
+/// What one live tick observed (D-H): the raw [`BlockDataBundle`]s of the
+/// blocks newly observed since the previous tick, plus the observed tip when
+/// it advanced (the first observation or an advance — a quiet tick reports
+/// neither). The SESSION folds the bundles through the shared
+/// [`MonitorFold`] — the live leg is NOT a second state machine (D-I): one
+/// depth gate, one dedupe, one checkpoint, shared with the pull leg.
+#[derive(Debug, Clone)]
+pub struct LiveTick {
+    /// The newly observed tip `(height, block_hash)`, when the observed tip
+    /// advanced this tick (first observation or advance; `None` on a quiet
+    /// tick).
+    pub tip: Option<(Height, BlockHash)>,
+    /// The newly observed blocks, ascending height. Empty on a quiet tick.
+    pub bundles: Vec<BlockDataBundle>,
+}
+
+/// Push-shaped live-data source folded into the unified surface by
+/// [`MonitorSession`] — the D1 fold point. The source owns only its
+/// transport and tip observation; the session owns the fold: every bundle a
+/// tick serves goes through the session's [`MonitorFold`] (D-I), so live
+/// deltas and pull re-serves dedupe on the same state and the session
+/// checkpoint commits from that fold alone. Failures are reported as
+/// [`ChainError`] facts — never swallowed (D6). The source owns its own
+/// shared-contract leg semantics (a frigate-style source re-sweeps from the
+/// checkpoint before its push leg; push is an optimization, pull is truth).
 pub trait LiveEventSource: Send + Sync {
-    /// Stream of live unified events. Ends after a terminal [`ChainError`]
-    /// fact is reported (the consumer re-sweeps; terminality is consumer
-    /// policy, D6).
-    fn live_events(
+    /// One consumer tick (D-H): poll the backend once, report what the poll
+    /// observed. A quiet tick returns an empty [`LiveTick`] — the session's
+    /// stream ends without facts and the consumer re-opens `events()` for
+    /// the next tick at its own cadence. `Err` is a terminal fact (D6).
+    fn live_tick(
         &mut self,
-    ) -> Pin<Box<dyn Stream<Item = Result<MonitorEvent, ChainError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<LiveTick, ChainError>> + Send + '_>>;
 }
 
 /// Reference front-end wiring a [`ChainMonitorCore`] to the unified
@@ -257,9 +293,14 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
                 detail: "startup sweep is mandatory before live events".to_owned(),
             });
         }
-        // D-D: the startup sweep is the FIRST LEG of events() — a pull leg
-        // over checkpoint+1..=verified_tip through the shared fold (pull is
-        // truth, CONTRACT rule 5) before any live source is folded.
+        // CM-FIX (grok review 2026-12-25 finding 2): ONE tick = (a) re-attest
+        // the tip in the backend's own data path and re-sweep the
+        // uncommitted window `checkpoint+1..=tip` through the shared fold —
+        // this is what drains the D5-held tail once the tip makes it deep;
+        // (b) fold the live source's newly observed bundles through the SAME
+        // fold (one state machine, D-I), deduplicated against the pull leg
+        // by `(txid, vout)`; (c) commit the session checkpoint from that
+        // fold only (D3, rule 7).
         let Self {
             core,
             checkpoint,
@@ -268,98 +309,309 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
             live,
             ..
         } = self;
-        let mut stream: Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>> =
-            Box::pin(futures::stream::empty());
-        if let Some((tip_height, _tip_hash)) = core.verified_tip() {
-            let start = checkpoint.0.to_consensus_u32().checked_add(1);
-            if let Some(start_u32) = start
-                && let Ok(start_height) = Height::from_consensus(start_u32)
-                && start_u32 <= tip_height.to_consensus_u32()
-            {
-                stream = pull_leg_stream(
-                    core,
-                    fold,
-                    zero_match,
-                    checkpoint,
-                    start_height..=tip_height,
-                );
-            }
-        }
-        if let Some((source, extension)) = live.as_mut() {
-            let items = source.live_events();
-            stream = Box::pin(stream.chain(live_stream(items, extension.clone())));
-        }
-        Ok(stream)
+        let live = live.as_mut().map(|(source, extension)| {
+            (&mut **source as &mut dyn LiveEventSource, extension.clone())
+        });
+        Ok(Box::pin(session_legs(
+            core, fold, zero_match, checkpoint, live,
+        )))
     }
 }
 
-/// The session's startup-sweep leg (WI-5b/D-D): stream the core's pull data
-/// over `checkpoint+1..=verified_tip` through the shared fold, and commit the
-/// session checkpoint ONLY through [`commit_on_observed`] (D3, CONTRACT rule
-/// 7). Each bundle's hash is a data-path observation: a height re-observed
-/// with a DIFFERENT hash forks the chain there (D5, the discovery-fold rule).
-/// Empty stretches grade through the [`ZeroMatchGate`] (D-J): a hard-fail
-/// surfaces as a terminal [`MonitorEvent::Disconnected`] fact, never
-/// silently swallowed as "no payments" (D6). A reported [`ChainError`] fact
-/// from the core ends the leg the same way.
-fn pull_leg_stream<'a, C: ChainMonitorCore>(
-    core: &'a C,
+/// One session tick (WI-5b/D-D + CM-FIX): tip re-attestation → pull leg
+/// over `checkpoint+1..=tip` through the shared fold → final drain → live
+/// leg, whose bundles fold through the SAME fold. The session checkpoint
+/// commits ONLY through [`commit_on_observed`] (D3, rule 7) — both legs sync
+/// it via the fold's hash-backed advance against their own observations. A
+/// height re-observed with a DIFFERENT hash forks the chain there (D5, the
+/// discovery-fold rule). Empty stretches grade through the
+/// [`ZeroMatchGate`] (D-J) on FIRST observation only — the per-tick
+/// re-sweep re-serves already-observed heights, and re-grading them every
+/// tick would false-trip the cumulative gate on a quiet chain. A reported
+/// [`ChainError`] fact from either leg surfaces as a terminal
+/// [`MonitorEvent::Disconnected`] and ends the stream (D6).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent tick state machine — refresh, pull, drain, live fold, tip — whose leg ordering IS the contract; splitting the unfold state machine would obscure it"
+)]
+fn session_legs<'a, C: ChainMonitorCore>(
+    core: &'a mut C,
     fold: &'a mut MonitorFold,
     zero_match: &'a mut ZeroMatchGate,
     checkpoint: &'a mut (Height, BlockHash),
-    range: RangeInclusive<Height>,
+    live: Option<(&'a mut dyn LiveEventSource, BackendExtension)>,
 ) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
-    let data = core.block_data_stream(range);
-    let steps = futures::stream::unfold(
-        (data, fold, zero_match, checkpoint, false),
-        |(mut data, fold, zero_match, checkpoint, done)| async move {
-            loop {
-                if done {
-                    return None;
-                }
-                match data.next().await {
-                    Some(Ok(bundle)) => {
-                        let (events, stop) =
-                            fold_pull_bundle(&bundle, fold, zero_match, checkpoint);
-                        if stop {
-                            return Some((events, (data, fold, zero_match, checkpoint, true)));
-                        }
-                        if !events.is_empty() {
-                            return Some((events, (data, fold, zero_match, checkpoint, done)));
-                        }
-                        // No events this bundle: keep pulling.
-                    }
-                    Some(Err(fact)) => {
-                        return Some((
-                            vec![MonitorEvent::Disconnected(fact)],
-                            (data, fold, zero_match, checkpoint, true),
-                        ));
-                    }
-                    None => return None,
-                }
-            }
+    /// One tick's phase. The mutable core view is consumed by the tip
+    /// re-attestation and downgraded to the pull leg's shared borrow; the
+    /// pull stream keeps the core borrowed for the tick's lifetime.
+    enum Leg<'a, C: ChainMonitorCore> {
+        Refresh,
+        Pull {
+            /// Kept alive here: the pull stream borrows the core through it.
+            core: &'a C,
+            data: Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + 'a>>,
+            done: bool,
         },
-    );
-    Box::pin(steps.flat_map(futures::stream::iter))
+        Drain,
+        LiveOpen,
+        LiveTick,
+        LiveFold(VecDeque<BlockDataBundle>, Option<(Height, BlockHash)>),
+        LiveTip(Option<(Height, BlockHash)>),
+        Done,
+    }
+
+    Box::pin(
+        futures::stream::unfold(
+            (
+                Some(core),
+                fold,
+                zero_match,
+                checkpoint,
+                live,
+                Leg::<C>::Refresh,
+            ),
+            |(mut core_slot, fold, zero_match, checkpoint, mut live, mut leg)| async move {
+                loop {
+                    match leg {
+                        Leg::Refresh => {
+                            let refreshed = if let Some(core) = core_slot.as_mut() {
+                                core.refresh_verified_tip().await
+                            } else {
+                                leg = Leg::Done;
+                                continue;
+                            };
+                            match refreshed {
+                                Ok(Some((tip_height, _tip_hash))) => {
+                                    let start = checkpoint
+                                        .0
+                                        .to_consensus_u32()
+                                        .checked_add(1)
+                                        .and_then(|h| Height::from_consensus(h).ok());
+                                    match start {
+                                        Some(start_height) if start_height <= tip_height => {
+                                            // The mutable core view is consumed
+                                            // by the re-attestation; the pull
+                                            // stream borrows the core
+                                            // immutably for the tick.
+                                            let core: &'a C =
+                                                core_slot.take().expect("just checked");
+                                            let data =
+                                                core.block_data_stream(start_height..=tip_height);
+                                            leg = Leg::Pull {
+                                                core,
+                                                data,
+                                                done: false,
+                                            };
+                                        }
+                                        _ => leg = Leg::Drain,
+                                    }
+                                }
+                                Ok(None) => leg = Leg::Drain,
+                                Err(fact) => {
+                                    return Some((
+                                        vec![MonitorEvent::Disconnected(fact)],
+                                        (
+                                            core_slot,
+                                            fold,
+                                            zero_match,
+                                            checkpoint,
+                                            live,
+                                            Leg::Done,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        Leg::Pull { core, mut data, done } => {
+                            if done {
+                                leg = Leg::Drain;
+                                continue;
+                            }
+                            match data.next().await {
+                                Some(Ok(bundle)) => {
+                                    let (events, stop) = fold_session_bundle(
+                                        &bundle,
+                                        fold,
+                                        checkpoint,
+                                        Some(&mut *zero_match),
+                                    );
+                                    let next = Leg::Pull {
+                                        core,
+                                        data,
+                                        done: stop,
+                                    };
+                                    if !events.is_empty() || stop {
+                                        return Some((
+                                            events,
+                                            (
+                                                core_slot,
+                                                fold,
+                                                zero_match,
+                                                checkpoint,
+                                                live,
+                                                next,
+                                            ),
+                                        ));
+                                    }
+                                    leg = next;
+                                }
+                                Some(Err(fact)) => {
+                                    return Some((
+                                        vec![MonitorEvent::Disconnected(fact)],
+                                        (
+                                            core_slot,
+                                            fold,
+                                            zero_match,
+                                            checkpoint,
+                                            live,
+                                            Leg::Done,
+                                        ),
+                                    ));
+                                }
+                                None => leg = Leg::Drain,
+                            }
+                        }
+                        Leg::Drain => {
+                            // CM-FIX: drain everything the re-attested tip
+                            // made deep — the D5-held tail confirms here (or
+                            // through the re-served bundles above) on the
+                            // SAME session.
+                            let events = fold.drain_deep();
+                            leg = if live.is_some() {
+                                Leg::LiveOpen
+                            } else {
+                                Leg::Done
+                            };
+                            if !events.is_empty() {
+                                return Some((
+                                    events,
+                                    (core_slot, fold, zero_match, checkpoint, live, leg),
+                                ));
+                            }
+                        }
+                        Leg::LiveOpen => {
+                            if let Some((_, extension)) = live.as_ref() {
+                                let fact = MonitorEvent::Extension(extension.clone());
+                                leg = Leg::LiveTick;
+                                return Some((
+                                    vec![fact],
+                                    (core_slot, fold, zero_match, checkpoint, live, leg),
+                                ));
+                            }
+                            leg = Leg::Done;
+                        }
+                        Leg::LiveTick => {
+                            let ticked = if let Some((source, _)) = live.as_mut() {
+                                source.live_tick().await
+                            } else {
+                                leg = Leg::Done;
+                                continue;
+                            };
+                            match ticked {
+                                Ok(tick) => {
+                                    if tick.bundles.is_empty() {
+                                        leg = Leg::LiveTip(tick.tip);
+                                    } else {
+                                        leg = Leg::LiveFold(
+                                            VecDeque::from(tick.bundles),
+                                            tick.tip,
+                                        );
+                                    }
+                                }
+                                Err(fact) => {
+                                    return Some((
+                                        vec![MonitorEvent::Disconnected(fact)],
+                                        (
+                                            core_slot,
+                                            fold,
+                                            zero_match,
+                                            checkpoint,
+                                            live,
+                                            Leg::Done,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        Leg::LiveFold(mut bundles, tip) => {
+                            if let Some(bundle) = bundles.pop_front() {
+                                // D-I: the live delta folds through the SAME
+                                // session fold as the pull leg — one depth
+                                // gate, one dedupe, one checkpoint.
+                                let (events, stop) =
+                                    fold_session_bundle(&bundle, fold, checkpoint, None);
+                                let next = Leg::LiveFold(bundles, tip);
+                                if !events.is_empty() || stop {
+                                    return Some((
+                                        events,
+                                        (
+                                            core_slot,
+                                            fold,
+                                            zero_match,
+                                            checkpoint,
+                                            live,
+                                            next,
+                                        ),
+                                    ));
+                                }
+                                leg = next;
+                            } else {
+                                leg = Leg::LiveTip(tip);
+                            }
+                        }
+                        Leg::LiveTip(tip) => {
+                            match tip {
+                                Some((height, block_hash)) => {
+                                    return Some((
+                                        vec![MonitorEvent::Tip { height, block_hash }],
+                                        (
+                                            core_slot,
+                                            fold,
+                                            zero_match,
+                                            checkpoint,
+                                            live,
+                                            Leg::Done,
+                                        ),
+                                    ));
+                                }
+                                None => leg = Leg::Done,
+                            }
+                        }
+                        Leg::Done => return None,
+                    }
+                }
+            },
+        )
+        .flat_map(futures::stream::iter),
+    )
 }
 
-/// Fold one pull-leg bundle into the shared fold and sync the session
-/// checkpoint. Returns the events to emit and whether the leg must stop
-/// after them (a graded fact ends the leg, D6).
-fn fold_pull_bundle(
+/// Fold one session-leg bundle (a pull re-serve or a live delta) into the
+/// shared fold and sync the session checkpoint. Returns the events to emit
+/// and whether the tick must stop after them (a graded fact ends the tick,
+/// D6). `zero_match` grades the PULL leg's empty blocks (D-J); the live leg
+/// passes `None` — live emptiness is the backend's own graded signal.
+fn fold_session_bundle(
     bundle: &BlockDataBundle,
     fold: &mut MonitorFold,
-    zero_match: &mut ZeroMatchGate,
     checkpoint: &mut (Height, BlockHash),
+    zero_match: Option<&mut ZeroMatchGate>,
 ) -> (Vec<MonitorEvent>, bool) {
-    // D-J: grade the pull leg's empty blocks. One block per record; the tip
-    // advanced one block since the last — a match resets the graded signal.
-    if bundle.matched_outputs.is_empty() && bundle.matched_inputs.is_empty() {
-        if let Err(e) = zero_match.record_empty(1, 1) {
-            return (vec![MonitorEvent::Disconnected(e)], true);
+    // D-J: grade the pull leg's empty blocks on FIRST observation only —
+    // the per-tick re-sweep re-serves heights the fold already observed,
+    // and re-grading them would false-trip the cumulative gate on a quiet
+    // chain. One block per record; the tip advanced one block since the
+    // last — a match resets the graded signal.
+    if let Some(zero_match) = zero_match
+        && !fold.observed_blocks.contains_key(&bundle.height.to_consensus_u32())
+    {
+        if bundle.matched_outputs.is_empty() && bundle.matched_inputs.is_empty() {
+            if let Err(e) = zero_match.record_empty(1, 1) {
+                return (vec![MonitorEvent::Disconnected(e)], true);
+            }
+        } else {
+            zero_match.record_match();
         }
-    } else {
-        zero_match.record_match();
     }
     // D5: the bundle's own hash is a data-path observation; a height
     // re-observed with a DIFFERENT hash forks the chain there.
@@ -416,35 +668,4 @@ fn fold_pull_bundle(
         }
     }
     (events, false)
-}
-
-/// Fold a live-event source into the unified surface (the D1 fold point):
-/// the stream opens with the session's backend-tagged
-/// [`MonitorEvent::Extension`] fact, then forwards the source's events
-/// verbatim; a reported [`ChainError`] fact surfaces as
-/// [`MonitorEvent::Disconnected`] and ends the stream (D6 — terminality is
-/// consumer policy, later source items are not delivered after it).
-fn live_stream<'a>(
-    items: Pin<Box<dyn Stream<Item = Result<MonitorEvent, ChainError>> + Send + 'a>>,
-    extension: BackendExtension,
-) -> impl Stream<Item = MonitorEvent> + Send + 'a {
-    futures::stream::unfold(
-        (items, Some(MonitorEvent::Extension(extension)), false),
-        |(mut items, mut opening, mut done)| async move {
-            if let Some(opening) = opening.take() {
-                return Some((opening, (items, None, done)));
-            }
-            if done {
-                return None;
-            }
-            match items.next().await {
-                Some(Ok(event)) => Some((event, (items, None, done))),
-                Some(Err(fact)) => {
-                    done = true;
-                    Some((MonitorEvent::Disconnected(fact), (items, None, done)))
-                }
-                None => None,
-            }
-        },
-    )
 }

@@ -29,7 +29,7 @@ use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{
     BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer,
-    LocalScanCore, MatchedInput, MatchedOutput, MonitorSession,
+    LocalScanCore, MatchedInput, MatchedOutput, MonitorSession, RefreshTipFuture,
     spender_unattested as core_spender_unattested,
 };
 
@@ -402,6 +402,24 @@ impl ChainMonitorCore for BlindbitMonitor {
 
     fn verified_tip(&self) -> Option<(Height, BlockHash)> {
         self.inner.verified_tip_sync()
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 2): re-attest the tip through
+    /// the filter endpoints on EVERY session tick and re-arm the sync view
+    /// the session's pull range reads — a tip armed once at bind never
+    /// advanced, so the D5-held tail was never re-served and never
+    /// confirmed. The re-arm forks the shared state only when the tip moved
+    /// (the matcher `Arc` stays shared either way); a failed attestation is
+    /// a fact (D6), never a silent stale tip.
+    fn refresh_verified_tip(&mut self) -> RefreshTipFuture<'_> {
+        Box::pin(async move {
+            let (height, hash) = self.inner.verified_tip().await?;
+            if self.inner.verified_tip_sync() != Some((height, hash)) {
+                let inner = Arc::make_mut(&mut self.inner);
+                inner.core.set_verified_tip((height, hash));
+            }
+            Ok(Some((height, hash)))
+        })
     }
 
     fn block_data_stream(
@@ -813,11 +831,20 @@ mod tests {
         ));
         let seen = Arc::clone(&requests);
         let served = Arc::clone(&route_map);
+        // One thread per connection (the scenario fixture's pattern): the
+        // single-threaded accept loop serialized every request behind one
+        // blocking `read`, so a client connection pattern that opens a
+        // socket before writing on it deadlocked the whole mock and the
+        // next request timed out (seen on the CM-FIX re-sweep path).
         thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut buf = [0u8; 8192];
-                let read = stream.read(&mut buf).unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..read]);
+            for stream in listener.incoming().flatten() {
+                let seen = Arc::clone(&seen);
+                let served = Arc::clone(&served);
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 8192];
+                    let read = stream.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..read]);
                 let request_line = head.lines().next().unwrap_or_default();
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
                 let path = path.split('?').next().unwrap_or_default().to_owned();
@@ -833,7 +860,8 @@ mod tests {
                     "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(response.as_bytes());
+                });
             }
         });
         MockServer {
@@ -1622,8 +1650,10 @@ mod tests {
 
     /// Mock routes for one live-delta stretch: block 901 carries the
     /// matching cut-through tweak with the derived output key planted in
-    /// its new-utxo filter; every block 901..=tip gets cut-through + filter
-    /// routes (empty tweaks, empty filters for the non-matching ones).
+    /// its new-utxo filter; every block 901..=tip gets cut-through, full
+    /// index (CM-FIX: every tick re-sweeps the uncommitted window through
+    /// the full index), filter and utxo routes (empty tweaks, empty filters
+    /// for the non-matching ones).
     fn live_delta_routes(
         tip: u32,
         output_key: &XOnlyPublicKey,
@@ -1647,7 +1677,8 @@ mod tests {
             } else {
                 filter_json_data(HASH_A, block, "00")
             };
-            routes.push((format!("/tweaks/{block}"), 200, tweaks_body));
+            routes.push((format!("/tweaks/{block}"), 200, tweaks_body.clone()));
+            routes.push((format!("/tweak-index/{block}"), 200, tweaks_body));
             routes.push((format!("/filter/new-utxos/{block}"), 200, new_utxo));
             routes.push((
                 format!("/filter/spent/{block}"),
@@ -1804,26 +1835,25 @@ mod tests {
         );
 
         // Chain advance 900 -> 906. Block 901 carries the matching
-        // cut-through tweak; at tip 906 it is exactly 6 deep — the D5 gate
-        // releases it. Blocks 902..=906 are shallow and carry nothing.
+        // cut-through tweak; at tip 906 it is exactly 6 deep. CM-FIX: the
+        // tick re-attests the tip, so the pull leg re-sweeps the whole
+        // uncommitted window 901..=906 through the FULL index and the D5
+        // gate releases block 901 there; the live cut-through delta folds
+        // through the SAME session fold and dedupes against it.
         server.update_routes(vec![
             ("/block-height".to_owned(), 200, r#"{"block_height":906}"#.to_owned()),
             ("/filter/new-utxos/906".to_owned(), 200, filter_json(HASH_B, 906)),
             ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
         ]);
 
-        // Tick 2 (advance): the delta Confirmed, then the new tip fact.
+        // Tick 2 (advance): the re-swept Confirmed, then the live leg's
+        // Extension tag and the new tip fact.
         let stream = session.events().expect("events after advance");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
         assert_eq!(
             events.len(),
             3,
-            "Extension + delta Confirmed + Tip, got {events:?}"
-        );
-        assert_eq!(
-            events[0],
-            MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
-            "every events() stream opens with the session's cut-through tag"
+            "Confirmed + Extension + Tip, got {events:?}"
         );
         let spdk_core::monitor::OutputEvent {
             txid,
@@ -1831,7 +1861,7 @@ mod tests {
             block_hash,
             confirmation_depth,
             spend,
-        } = match &events[1] {
+        } = match &events[0] {
             MonitorEvent::Confirmed(out) => out,
             other => panic!("expected the delta Confirmed, got {other:?}"),
         };
@@ -1848,24 +1878,35 @@ mod tests {
             .collect();
         assert_eq!(spend.txout.script_pubkey.as_bytes(), expected_spk);
         assert_eq!(
+            events[1],
+            MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+            "the live leg opens with the session's cut-through tag"
+        );
+        assert_eq!(
             events[2],
             MonitorEvent::Tip { height: height(906), block_hash: hash_b },
             "the advance reports the new tip after its drain"
         );
+        assert_eq!(
+            session.checkpoint(),
+            (height(901), hash_a),
+            "the session checkpoint commits from the fold onto the deepest deep block"
+        );
 
-        // The live leg served cut-through `/tweaks/` per new block and
-        // NEVER the full index.
+        // The live leg served cut-through `/tweaks/` per new block; the
+        // re-attested tip re-swept the SAME window through the full index;
+        // the fold emitted the payment exactly once.
         let requests = server.requested();
         for block in 901..=906 {
             assert!(
                 requests.contains(&format!("/tweaks/{block}")),
                 "cut-through serves the live delta, got {requests:?}"
             );
+            assert!(
+                requests.contains(&format!("/tweak-index/{block}")),
+                "the re-attested tip re-sweeps the uncommitted window through the full index, got {requests:?}"
+            );
         }
-        assert!(
-            !requests.iter().any(|path| path.starts_with("/tweak-index/")),
-            "live deltas never touch the full index, got {requests:?}"
-        );
     }
 
     /// Rule 11 on the live leg: a same-height re-observation with a

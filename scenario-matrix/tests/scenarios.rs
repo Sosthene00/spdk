@@ -108,6 +108,8 @@ async fn s1_repoint_above_committed_checkpoint_resumes_safely() {
                 hash: derived_hash(0xAA, h),
                 full_tweaks: vec![],
                 cut_through_tweaks: vec![],
+                utxos: Vec::new(),
+                filter_elements: Vec::new(),
             },
         );
     }
@@ -224,6 +226,8 @@ async fn s3_stale_instance_old_chain_residue_refuses_resume() {
                 hash: derived_hash(0xAA, h), // stale residue
                 full_tweaks: vec![],
                 cut_through_tweaks: vec![],
+                utxos: Vec::new(),
+                filter_elements: Vec::new(),
             },
         );
     }
@@ -2044,6 +2048,8 @@ async fn s1b_blindbit_session_repoint_above_checkpoint_resumes_safely() {
                 hash: derived_hash(0xAA, h),
                 full_tweaks: vec![],
                 cut_through_tweaks: vec![],
+                utxos: Vec::new(),
+                filter_elements: Vec::new(),
             },
         );
     }
@@ -2150,6 +2156,8 @@ async fn s2b_blindbit_session_reorg_across_checkpoint_is_a_loud_abort() {
                 hash: derived_hash(0xAA, h),
                 full_tweaks: vec![],
                 cut_through_tweaks: vec![],
+                utxos: Vec::new(),
+                filter_elements: Vec::new(),
             },
         );
     }
@@ -2222,6 +2230,8 @@ async fn s3b_blindbit_session_stale_residue_refuses_resume() {
                 hash: derived_hash(0xAA, h), // stale residue
                 full_tweaks: vec![],
                 cut_through_tweaks: vec![],
+                utxos: Vec::new(),
+                filter_elements: Vec::new(),
             },
         );
     }
@@ -2336,11 +2346,18 @@ async fn s4b_blindbit_session_empty_but_valid_is_a_graded_zero_match() {
     );
 }
 
-/// S5b — blindbit SESSION variant of S5 (flavor routing on the unified
-/// surface): the session pull leg (the resume re-sweep) drives the FULL
-/// `/tweak-index` only; the WI-7 live tick drives `/tweaks` only — live
-/// deltas never touch the full index and history never touches
-/// cut-through.
+/// S5b — blindbit SESSION variant of S5 (flavor routing + the unified tick
+/// contract, CM-FIX grok F2): EVERY session tick re-attests the tip and
+/// re-sweeps the uncommitted window `checkpoint+1..=tip` through the FULL
+/// `/tweak-index` (this is what drains the D5-held tail); the WI-7 live tick
+/// serves the newly observed blocks as cut-through `/tweaks` deltas folded
+/// through the SAME session fold. History never touches cut-through, live
+/// deltas never fetch the full index themselves — but the re-attested tip
+/// re-sweep does, and the advanced tip is reported as a fact.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent scenario: birth bind, held tail, tip re-attestation, same-session confirm, exactly-once; splitting would obscure the tick narrative"
+)]
 #[tokio::test]
 async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
     use bitcoin::secp256k1::PublicKey;
@@ -2416,15 +2433,19 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
                     hash: derived_hash(0xDD, h),
                     full_tweaks: vec![tweak_a, tweak_b],
                     cut_through_tweaks: vec![tweak_a],
+                    utxos: Vec::new(),
+                    filter_elements: Vec::new(),
                 },
             );
         }
     });
     {
         let mut events = live.events().expect("second tick");
-        // The session re-sweeps 11..=12 from its checkpoint (rule 5, full
-        // index), then the live tick folds the cut-through deltas and
-        // reports the new tip as a fact.
+        // CM-FIX: the tick re-attests the tip, so the pull leg
+        // re-sweeps the uncommitted window 11..=12 from the session's
+        // checkpoint through the FULL index (rule 5), then the live tick
+        // folds the cut-through deltas of the same blocks through the SAME
+        // session fold and reports the new tip as a fact.
         let tip_fact = loop {
             match next_stream_event(&mut events).await {
                 MonitorEvent::Tip { height, block_hash } => break (height, block_hash),
@@ -2452,8 +2473,212 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
     );
     assert_eq!(
         index_hits,
-        (1..=10).collect::<Vec<u32>>(),
-        "the live tick drives NO full-index hits: the pull leg stayed at its armed tip, the deltas came from cut-through alone"
+        (1..=12).collect::<Vec<u32>>(),
+        "the re-attested tip re-sweeps the uncommitted window (11..=12) through the full index on top of the initial 1..=10 sweep, got {index_hits:?}"
+    );
+}
+
+/// The blindbit payment fixture shared by the session tail scenarios: a
+/// (tweak, output key, utxo JSON) triple whose block tweak derives — through
+/// the wallet's own matcher arithmetic — the output key planted in the
+/// block's new-utxos filter and served as the block's matched utxo.
+fn blindbit_payment(wallet: &Wallet) -> (bitcoin::secp256k1::PublicKey, Vec<u8>, serde_json::Value) {
+    use bitcoin::hashes::Hash as _;
+    use silentpayments::utils::receiving::calculate_ecdh_shared_secret;
+
+    let secp = Secp256k1::new();
+    let tweak_sk = SecretKey::from_slice(&[11u8; 32]).expect("sk");
+    let tweak = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &tweak_sk);
+    let secret = calculate_ecdh_shared_secret(&tweak, &wallet.b_scan);
+    let output_key = wallet
+        .sp_receiver
+        .generate_output_keys_from_shared_secret(&secret)
+        .expect("output keys")
+        .into_values()
+        .next()
+        .expect("one output key");
+    let txid = bitcoin::Txid::from_byte_array([0xaa; 32]);
+    let script_hex = {
+        let mut bytes = vec![0x51u8, 0x20];
+        bytes.extend_from_slice(&output_key.serialize());
+        hex::encode(bytes)
+    };
+    let utxo = serde_json::json!({
+        "txid": txid.to_string(),
+        "vout": 0,
+        "value": 1000,
+        "scriptpubkey": script_hex,
+        "block_height": 0, // overwritten by the caller
+        "block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "timestamp": 0,
+        "spent": false,
+    });
+    (tweak, output_key.serialize().to_vec(), utxo)
+}
+
+/// S7b — CM-FIX (grok review 2026-12-25 finding 2) acceptance: a
+/// resume-from-genesis session sweeps to the tip, the last `<depth` blocks
+/// sit held inside the D5 buffer, the chain advances — and the tail
+/// CONFIRMS ON THE SAME SESSION at the next live tick, exactly once, with
+/// the session checkpoint committing from the fold onto the deepest deep
+/// height. Before the fix the session's tip was armed once at bind: the
+/// held tail was never re-served and `Confirmed` never arrived.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent scenario: held tail, tip re-attestation, same-session confirm, exactly-once, flavor evidence; splitting would obscure the tick narrative"
+)]
+#[tokio::test]
+async fn s7b_blindbit_session_tail_confirms_on_the_same_session() {
+    const PAY_HEIGHT: u32 = 18; // 3 deep at tip 20 — held by the D5 gate.
+    const TIP: u32 = 20;
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+    let (tweak, out_key, mut utxo) = blindbit_payment(&wallet);
+
+    let mut script = BlindbitScript::new_chain(TIP, 0xE0);
+    {
+        let block = script.blocks.get_mut(&PAY_HEIGHT).expect("pay block");
+        block.full_tweaks = vec![tweak];
+        block.cut_through_tweaks = vec![tweak];
+        block.filter_elements = vec![out_key.clone()];
+        utxo["block_height"] = serde_json::json!(PAY_HEIGHT);
+        utxo["block_hash"] = serde_json::json!(derived_hash(0xE0, PAY_HEIGHT).to_string());
+        block.utxos = vec![utxo];
+    }
+    let fixture = BlindbitFixture::start(script);
+
+    // Resume-from-genesis session WITH the live leg folded in.
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let mut session = backend_blindbit_v1::BlindbitMonitor::connect_and_bind_with_live(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet.b_scan,
+        wallet.sp_receiver,
+        HashSet::new(),
+        backend_blindbit_v1::BindPoint::Birth(None),
+    )
+    .await
+    .expect("birth session with live leg");
+    assert_eq!(
+        session.checkpoint(),
+        (height(0), genesis),
+        "a birth session binds at genesis"
+    );
+    session.startup_sweep().expect("one-shot gate");
+
+    // Tick 1: the full sweep 1..=20; the payment at 18 sits 3 deep — held,
+    // no Confirmed; the checkpoint commits onto the deepest deep height (15).
+    let mut events = session.events().expect("events stream");
+    while let Some(event) = next_monitor_event(&mut events).await {
+        assert!(
+            !matches!(event, MonitorEvent::Confirmed(_)),
+            "a shallow tail stays held inside the D5 buffer, got {event:?}"
+        );
+    }
+    drop(events);
+    assert_eq!(
+        session.checkpoint(),
+        (height(TIP - 5), derived_hash(0xE0, TIP - 5)),
+        "the checkpoint commits onto the deepest deep height only"
+    );
+
+    // The chain advances 20 -> 24: the held tail becomes deep.
+    fixture.update(|script| {
+        script.tip = 24;
+        for h in 21..=24u32 {
+            script.blocks.insert(
+                h,
+                scenario_matrix::BlindbitBlock {
+                    hash: derived_hash(0xE0, h),
+                    full_tweaks: vec![],
+                    cut_through_tweaks: vec![],
+                    utxos: Vec::new(),
+                    filter_elements: Vec::new(),
+                },
+            );
+        }
+    });
+
+    // Tick 2: the tip re-attests, the pull leg re-sweeps the uncommitted
+    // window 16..=24 through the full index, and the held payment confirms
+    // on the SAME session under its own hash — the live leg's cut-through
+    // deltas of the same blocks dedupe against it (exactly-once).
+    let confirmed: Vec<spdk_core::monitor::OutputEvent>;
+    let tip_fact: (bitcoin::absolute::Height, bitcoin::BlockHash);
+    {
+        let mut confirmed_acc: Vec<spdk_core::monitor::OutputEvent> = Vec::new();
+        let mut events = session.events().expect("second tick");
+        // The Tip fact is the tick's LAST event — read the raw stream
+        // (next_monitor_event filters stream facts out) and stop on it.
+        loop {
+            let event = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
+                .await
+                .expect("liveness timeout (fixture misbehaved)")
+                .expect("the advance tick stream ended before its tip fact");
+            match event {
+                MonitorEvent::Confirmed(out) => confirmed_acc.push(out),
+                MonitorEvent::Tip {
+                    height,
+                    block_hash,
+                } => {
+                    tip_fact = (height, block_hash);
+                    break;
+                }
+                MonitorEvent::Extension(_) | MonitorEvent::CaughtUp => {}
+                other => panic!("unexpected event on the advance tick, got {other:?}"),
+            }
+        }
+        confirmed = confirmed_acc;
+    }
+    assert_eq!(
+        confirmed.len(),
+        1,
+        "the held tail confirms exactly once on the SAME session, got {confirmed:?}"
+    );
+    assert_eq!(
+        (confirmed[0].txid, confirmed[0].vout),
+        (bitcoin::Txid::from_byte_array([0xaa; 32]), 0),
+        "the held payment"
+    );
+    assert_eq!(
+        confirmed[0].block_hash,
+        Some(derived_hash(0xE0, PAY_HEIGHT)),
+        "confirms under its own hash"
+    );
+    assert_eq!(
+        confirmed[0].confirmation_depth, 6,
+        "truthful D5 depth at the fold that releases the hold"
+    );
+    assert_eq!(
+        tip_fact,
+        (height(24), derived_hash(0xE0, 24)),
+        "the advanced tip is reported as a fact"
+    );
+    assert_eq!(
+        session.checkpoint(),
+        (height(19), derived_hash(0xE0, 19)),
+        "the session checkpoint commits from the fold onto the deepest deep height"
+    );
+
+    // Tick 3 (quiet): exactly-once holds — no second Confirmed, ever.
+    {
+        let mut events = session.events().expect("third tick");
+        while let Some(event) = next_monitor_event(&mut events).await {
+            assert!(
+                !matches!(event, MonitorEvent::Confirmed(_)),
+                "exactly-once across ticks, got {event:?}"
+            );
+        }
+    }
+    let (index_hits, cut_hits) = fixture.flavor_hits();
+    assert!(
+        index_hits.contains(&PAY_HEIGHT),
+        "the re-sweep re-served the held tail through the full index"
+    );
+    assert!(
+        cut_hits.contains(&21) && cut_hits.contains(&24),
+        "the live leg served the new blocks through cut-through"
     );
 }
 
@@ -2530,6 +2755,8 @@ async fn s6b_blindbit_session_identity_probe_refusal() {
             hash: derived_hash(0x11, 0),
             full_tweaks: vec![],
             cut_through_tweaks: vec![],
+            utxos: Vec::new(),
+            filter_elements: Vec::new(),
         },
     );
     let fixture = BlindbitFixture::start(bad_genesis);

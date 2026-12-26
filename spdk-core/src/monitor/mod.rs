@@ -21,8 +21,8 @@ mod tests;
 
 pub use capability::{Capability, CapabilitySet};
 pub use core::{
-    BlockDataBundle, ChainMonitor, ChainMonitorCore, LiveEventSource, MatchedInput, MatchedOutput,
-    MonitorSession,
+    BlockDataBundle, ChainMonitor, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput,
+    MatchedOutput, MonitorSession, RefreshTipFuture,
 };
 pub use error::ChainError;
 pub use local::{LocalScanCore, spender_unattested};

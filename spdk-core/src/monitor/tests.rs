@@ -12,13 +12,11 @@ use futures::Stream;
 
 use crate::monitor::capability::{Capability, CapabilitySet};
 use crate::monitor::core::{
-    BlockDataBundle, ChainMonitor as _, ChainMonitorCore, LiveEventSource, MatchedInput,
+    BlockDataBundle, ChainMonitor as _, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput,
     MatchedOutput, MonitorSession,
 };
 use crate::monitor::error::ChainError;
-use crate::monitor::events::{
-    BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
-};
+use crate::monitor::events::{BackendExtension, MonitorEvent, SpendEvent, events_for_block};
 
 fn dummy_hash() -> BlockHash {
     BlockHash::from_byte_array([0u8; 32])
@@ -254,40 +252,57 @@ fn startup_sweep_is_mandatory_and_one_shot() {
     let _ = session.events().expect("events allowed after sweep");
 }
 
-/// Push-shaped mock live source yielding the queued items in order.
+/// Push-shaped mock live source serving the queued ticks in order — one
+/// tick per `events()` call (D-H).
 struct MockLiveSource {
-    items: Mutex<Vec<Result<MonitorEvent, ChainError>>>,
+    ticks: Mutex<Vec<Result<LiveTick, ChainError>>>,
 }
 
 impl LiveEventSource for MockLiveSource {
-    fn live_events(
+    fn live_tick(
         &mut self,
-    ) -> Pin<Box<dyn Stream<Item = Result<MonitorEvent, ChainError>> + Send + '_>> {
-        let items: Vec<_> = self.items.lock().expect("lock").drain(..).collect();
-        Box::pin(futures::stream::iter(items))
+    ) -> Pin<Box<dyn Future<Output = Result<LiveTick, ChainError>> + Send + '_>> {
+        let tick = self
+            .ticks
+            .lock()
+            .expect("lock")
+            .drain(..1)
+            .next()
+            .expect("a queued tick");
+        Box::pin(std::future::ready(tick))
     }
 }
 
-fn confirmed_out(byte: u8) -> MonitorEvent {
-    MonitorEvent::Confirmed(OutputEvent {
-        txid: dummy_txid(byte),
-        vout: 0,
-        block_hash: Some(dummy_hash()),
-        confirmation_depth: 1,
-        spend: None,
-    })
+/// A live tick whose observed tip advanced without new blocks.
+fn quiet_tip_tick(h: u32) -> LiveTick {
+    LiveTick {
+        tip: Some((height(h), dummy_hash())),
+        bundles: Vec::new(),
+    }
 }
 
-fn spent_out(byte: u8) -> MonitorEvent {
-    MonitorEvent::Spent(SpendEvent {
-        spent_outpoint: OutPoint::new(dummy_txid(byte), 0),
-        spent_by: dummy_txid(byte + 1),
-        block_hash: Some(dummy_hash()),
-        confirmation_depth: 1,
-    })
+/// A live tick carrying one matched-output bundle at `height`.
+fn output_tick(h: u32, byte: u8) -> LiveTick {
+    LiveTick {
+        tip: Some((height(h), dummy_hash())),
+        bundles: vec![bundle(
+            h,
+            1,
+            vec![MatchedOutput {
+                txid: dummy_txid(byte),
+                vout: 0,
+                spend: None,
+            }],
+            Vec::new(),
+        )],
+    }
 }
 
-fn live_session(items: Vec<Result<MonitorEvent, ChainError>>) -> MonitorSession<MockCore> {
+fn height(h: u32) -> bitcoin::absolute::Height {
+    bitcoin::absolute::Height::from_consensus(h).expect("valid height")
+}
+
+fn live_session(ticks: Vec<Result<LiveTick, ChainError>>) -> MonitorSession<MockCore> {
     MonitorSession::new(
         MockCore {
             caps: CapabilitySet::none(),
@@ -296,69 +311,81 @@ fn live_session(items: Vec<Result<MonitorEvent, ChainError>>) -> MonitorSession<
         },
         (Height::from_consensus(1).expect("h1"), dummy_hash()),
     )
+    // Depth 1 restores the pre-D5 fold semantics: a live tick's bundle at
+    // the observed tip folds immediately in these unit fixtures.
+    .with_confirm_depth(1)
     .with_live_source(
         Box::new(MockLiveSource {
-            items: Mutex::new(items),
+            ticks: Mutex::new(ticks),
         }),
         BackendExtension::Blindbit { cut_through: true },
     )
 }
 
-fn collect(session: &mut MonitorSession<MockCore>) -> Vec<MonitorEvent> {
+fn collect<C: ChainMonitorCore>(session: &mut MonitorSession<C>) -> Vec<MonitorEvent> {
     let stream = session.events().expect("events after the startup sweep");
     futures::executor::block_on_stream(stream).collect()
 }
 
-/// The D1 fold point: a session with a live-event source opens its stream
-/// with the session's backend-tagged `Extension` fact, then forwards the
-/// source's events verbatim — ONE unified surface, no second event
-/// vocabulary.
+/// The D1 fold point (D-I): a session with a live-data source opens its
+/// stream with the session's backend-tagged `Extension` fact, then folds the
+/// source's bundles through the SAME shared [`MonitorFold`] as the pull leg
+/// — the live leg is not a second event vocabulary or state machine.
 #[test]
 fn live_source_events_are_extension_tagged_then_forwarded() {
-    let mut session = live_session(vec![Ok(confirmed_out(1)), Ok(spent_out(1))]);
+    let mut session = live_session(vec![Ok(output_tick(2, 1))]);
     session.startup_sweep().expect("sweep");
 
     let events = collect(&mut session);
     assert_eq!(
         events.len(),
         3,
-        "Extension fact + two forwarded events, got {events:?}"
+        "Extension fact + the fold's Confirmed + the tick's Tip, got {events:?}"
     );
     assert_eq!(
         events[0],
         MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
         "the stream must open with the backend-tagged extension fact"
     );
-    assert_eq!(events[1], confirmed_out(1));
-    assert_eq!(events[2], spent_out(1));
+    assert!(
+        matches!(&events[1], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1) && o.vout == 0),
+        "the live bundle folded through the shared fold, got {events:?}"
+    );
+    assert_eq!(
+        events[2],
+        MonitorEvent::Tip {
+            height: height(2),
+            block_hash: dummy_hash()
+        },
+        "the tick's tip fact closes the stream"
+    );
 }
 
 /// A live-source failure is a reported fact (D6): it surfaces as
-/// `Disconnected`, ends the stream, and is never swallowed — later source
-/// items are not delivered after the terminal fact.
+/// `Disconnected`, ends the stream, and is never swallowed or retried
+/// inside the monitor.
 #[test]
 fn live_source_error_is_a_terminal_disconnected_fact() {
     let mut session = live_session(vec![
-        Ok(spent_out(2)),
+        Ok(output_tick(2, 2)),
         Err(ChainError::ConnectionLost {
             detail: "push leg EOF".to_owned(),
         }),
-        Ok(spent_out(3)),
     ]);
     session.startup_sweep().expect("sweep");
 
     let events = collect(&mut session);
-    assert_eq!(
-        events.len(),
-        3,
-        "Extension + event + terminal fact, got {events:?}"
-    );
+    assert_eq!(events.len(), 3, "Extension + Confirmed + Tip, got {events:?}");
     assert!(matches!(&events[0], MonitorEvent::Extension(_)));
-    assert_eq!(events[1], spent_out(2));
+
+    // The next tick reports the source failure verbatim as a fact and ends
+    // the stream (D6).
+    let events = collect(&mut session);
+    assert_eq!(events.len(), 2, "Extension + terminal fact, got {events:?}");
+    assert!(matches!(&events[0], MonitorEvent::Extension(_)));
     assert!(
-        matches!(&events[2], MonitorEvent::Disconnected(ChainError::ConnectionLost { detail }) if detail.contains("EOF")),
-        "the failure must surface verbatim as a fact, got {:?}",
-        events[2]
+        matches!(&events[1], MonitorEvent::Disconnected(ChainError::ConnectionLost { detail }) if detail.contains("EOF")),
+        "the failure must surface verbatim as a fact, got {events:?}"
     );
 }
 
@@ -605,7 +632,7 @@ fn session_pull_leg_zero_match_signal_resets_on_a_match() {
 /// events stay refused before it even with a source bound.
 #[test]
 fn live_source_still_refused_before_startup_sweep() {
-    let mut session = live_session(vec![Ok(spent_out(1))]);
+    let mut session = live_session(vec![Ok(output_tick(2, 1))]);
     match session.events() {
         Err(ChainError::ContractViolation { detail }) => {
             assert!(detail.contains("startup sweep"));
@@ -622,7 +649,7 @@ fn live_source_still_refused_before_startup_sweep() {
 /// fresh stream, D2).
 #[test]
 fn events_reopens_with_the_extension_fact() {
-    let mut session = live_session(vec![Ok(spent_out(1)), Ok(spent_out(2))]);
+    let mut session = live_session(vec![Ok(quiet_tip_tick(2)), Ok(quiet_tip_tick(3))]);
     session.startup_sweep().expect("sweep");
 
     assert!(
@@ -632,5 +659,153 @@ fn events_reopens_with_the_extension_fact() {
     assert!(
         matches!(collect(&mut session)[0], MonitorEvent::Extension(_)),
         "a re-opened stream opens with the extension fact again"
+    );
+}
+
+/// Mock core whose verified tip re-attests per tick (one tip per tick, in
+/// order) and whose pull stream serves one queued batch per
+/// `block_data_stream` call.
+struct TickingCore {
+    caps: CapabilitySet,
+    tips: Mutex<Vec<Option<(Height, BlockHash)>>>,
+    batches: Mutex<Vec<Vec<Result<BlockDataBundle, ChainError>>>>,
+}
+
+impl TickingCore {
+    fn block_hash(height: u32) -> BlockHash {
+        BlockHash::from_byte_array([u8::try_from(height).expect("fits u8"); 32])
+    }
+}
+
+impl ChainMonitorCore for TickingCore {
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.caps
+    }
+
+    fn refresh_verified_tip(
+        &mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<(Height, BlockHash)>, ChainError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let tip = self.tips.lock().expect("lock").drain(..1).next().unwrap_or(None);
+        Box::pin(std::future::ready(Ok(tip)))
+    }
+
+    fn block_data_stream(
+        &self,
+        _range: RangeInclusive<Height>,
+    ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
+        let batch = self
+            .batches
+            .lock()
+            .expect("lock")
+            .drain(..1)
+            .next()
+            .unwrap_or_default();
+        Box::pin(futures::stream::iter(batch))
+    }
+}
+
+/// CM-FIX (grok review 2026-12-25 finding 2): EVERY tick re-attests the tip
+/// and re-sweeps `checkpoint+1..=tip` through the shared fold — the D5 tail
+/// held at tick 1 drains on a later tick of the SAME session, exactly once,
+/// and the session checkpoint commits from that fold onto the deepest deep
+/// height.
+#[test]
+fn session_tail_confirms_after_the_tip_re_attests() {
+    // Tick 1: tip 10; one matched output at height 8 (3 deep — held).
+    let tick1: Vec<Result<BlockDataBundle, ChainError>> = (1..=10u32)
+        .map(|h| {
+            Ok(bundle(
+                h,
+                u8::try_from(h).expect("fits"),
+                if h == 8 {
+                    vec![MatchedOutput {
+                        txid: dummy_txid(1),
+                        vout: 0,
+                        spend: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+            ))
+        })
+        .collect();
+    // Tick 2: tip 14; the re-sweep serves 6..=14 (empty re-deliveries of the
+    // held tail plus the new blocks).
+    let tick2: Vec<Result<BlockDataBundle, ChainError>> = (6..=14u32)
+        .map(|h| {
+            Ok(bundle(
+                h,
+                u8::try_from(h).expect("fits"),
+                Vec::new(),
+                Vec::new(),
+            ))
+        })
+        .collect();
+    let mut session = MonitorSession::new(
+        TickingCore {
+            caps: CapabilitySet::none(),
+            tips: Mutex::new(vec![
+                Some((Height::from_consensus(10).expect("h10"), TickingCore::block_hash(10))),
+                Some((Height::from_consensus(14).expect("h14"), TickingCore::block_hash(14))),
+            ]),
+            batches: Mutex::new(vec![tick1, tick2]),
+        },
+        (Height::from_consensus(0).expect("h0"), TickingCore::block_hash(0)),
+    );
+    session.startup_sweep().expect("sweep");
+
+    // Tick 1: the payment sits 3 deep — held inside the D5 buffer, no
+    // Confirmed; the checkpoint commits onto the deepest deep height (5).
+    let events = collect(&mut session);
+    assert!(
+        !events.iter().any(|e| matches!(e, MonitorEvent::Confirmed(_))),
+        "a shallow tail stays held, got {events:?}"
+    );
+    assert_eq!(
+        session.checkpoint(),
+        (
+            Height::from_consensus(5).expect("h5"),
+            TickingCore::block_hash(5)
+        ),
+        "the checkpoint commits onto the deepest deep height only"
+    );
+
+    // Tick 2: the re-attested tip (14) makes block 8 exactly 6 deep — the
+    // re-swept tail drains and the payment confirms, exactly once, on the
+    // SAME session.
+    let events = collect(&mut session);
+    let confirmed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MonitorEvent::Confirmed(out) => Some(out),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        confirmed.len(),
+        1,
+        "the held tail confirms exactly once on the same session, got {events:?}"
+    );
+    assert_eq!(confirmed[0].txid, dummy_txid(1));
+    assert_eq!(
+        confirmed[0].block_hash,
+        Some(TickingCore::block_hash(8)),
+        "confirms under its own hash"
+    );
+    assert_eq!(confirmed[0].confirmation_depth, 6, "truthful D5 depth");
+    assert_eq!(
+        session.checkpoint(),
+        (
+            Height::from_consensus(9).expect("h9"),
+            TickingCore::block_hash(9)
+        ),
+        "the fold's commit advances onto the new deepest deep height"
     );
 }

@@ -27,6 +27,13 @@ pub struct BlindbitBlock {
     pub full_tweaks: Vec<PublicKey>,
     /// Tweaks served by `/tweaks/{h}` (cut-through flavor).
     pub cut_through_tweaks: Vec<PublicKey>,
+    /// Extra elements carried by the block's new-utxos filter (BIP-158 —
+    /// the derived output keys a receiver queries for). Empty for a block
+    /// whose filter matches nothing (filler-only).
+    pub filter_elements: Vec<Vec<u8>>,
+    /// Utxos served by `/utxos/{h}` (raw wire-shape JSON objects). Empty
+    /// serves `[]` — no matched outputs even when the filter matches.
+    pub utxos: Vec<Value>,
 }
 
 /// Scriptable fixture state.
@@ -91,6 +98,8 @@ impl BlindbitScript {
                     hash: BlockHash::from_byte_array(bytes),
                     full_tweaks: Vec::new(),
                     cut_through_tweaks: Vec::new(),
+                    filter_elements: Vec::new(),
+                    utxos: Vec::new(),
                 },
             );
         }
@@ -225,8 +234,16 @@ fn route(path: &str, script: &Arc<Mutex<BlindbitScript>>) -> (String, String) {
             None => not_found(),
         };
     }
-    if path.starts_with("/utxos/") {
-        return reply(&json!([]));
+    if let Some(height) = path.strip_prefix("/utxos/") {
+        return match parse_height(height) {
+            Some(h) => match s.blocks.get(&h) {
+                Some(block) if !block.utxos.is_empty() => reply(&Value::Array(
+                    block.utxos.clone(),
+                )),
+                _ => reply(&json!([])),
+            },
+            None => not_found(),
+        };
     }
 
     not_found()
@@ -275,18 +292,25 @@ fn filter_reply(s: &BlindbitScript, height: &str, kind: &str) -> (String, String
             // refuses index data whose tweak hits disagree with the
             // new-utxos filter in either direction (never scan on
             // inconsistent index data). One scripted taproot output when
-            // the block carries tweaks, none otherwise.
-            let item_count = u64::from(
+            // the block carries tweaks, none otherwise; a block's
+            // `filter_elements` are added on top (a payable block's derived
+            // output keys — the receiver's GCS query hits them).
+            let filler = u64::from(
                 s.blocks
                     .get(&h)
                     .is_some_and(|block| {
                         !block.full_tweaks.is_empty() || !block.cut_through_tweaks.is_empty()
                     }),
             );
+            let elements = s
+                .blocks
+                .get(&h)
+                .map(|block| block.filter_elements.clone())
+                .unwrap_or_default();
             reply(&json!({
                 "block_hash": hash.to_string(),
                 "block_height": h,
-                "data": gcs_filter_hex(&hash, item_count),
+                "data": gcs_filter_hex(&hash, &elements, filler),
                 "filter_type": i32::from(kind == "spent"),
             }))
         }
@@ -303,7 +327,7 @@ fn filter_reply(s: &BlindbitScript, height: &str, kind: &str) -> (String, String
 /// hash, BIP-158 P=19, M=784931). The elements are filler
 /// (block-hash-derived, never a receiver candidate key), so the filter is
 /// queryable but matches nothing.
-fn gcs_filter_hex(hash: &BlockHash, item_count: u64) -> String {
+fn gcs_filter_hex(hash: &BlockHash, elements: &[Vec<u8>], filler_count: u64) -> String {
     let bytes = hash.as_byte_array();
     let k0 = u64::from_le_bytes(bytes[0..8].try_into().expect("8 byte slice"));
     let k1 = u64::from_le_bytes(bytes[8..16].try_into().expect("8 byte slice"));
@@ -311,7 +335,10 @@ fn gcs_filter_hex(hash: &BlockHash, item_count: u64) -> String {
     {
         let mut writer =
             bitcoin::bip158::GcsFilterWriter::new(&mut content, k0, k1, 784_931, 19);
-        for i in 0..item_count {
+        for element in elements {
+            writer.add_element(element);
+        }
+        for i in 0..filler_count {
             let mut element = *bytes;
             element[0] = u8::try_from(i).expect("filter item count fits a byte");
             writer.add_element(&element);

@@ -538,6 +538,23 @@ impl MonitorFold {
             return Vec::new();
         }
 
+        // CM-FIX (grok review 2026-12-25 finding 2/8): exactly-once across
+        // re-served pulls and live deltas — a block height already held in
+        // the depth buffer is the canonical holder. A re-delivery of the
+        // same height is dropped: its hash was already fork-checked by the
+        // caller against `observed_blocks`, so a duplicate fold here could
+        // only double-emit (or double-hold) the same facts. The canonical
+        // entry drains below, as deep as the observed tip allows.
+        if self
+            .pending_blocks
+            .iter()
+            .any(|(held, _)| held.height == block.height)
+        {
+            let mut events = self.drain_deep();
+            self.release_held_spends(&mut events);
+            return events;
+        }
+
         self.note_height(block.height.to_consensus_u32());
         let mut events = self.drain_deep();
         if self.confirms(block.height.to_consensus_u32()) {
@@ -557,20 +574,17 @@ impl MonitorFold {
     pub fn fold_block(&mut self, block: &BlockDataBundle, spends: &[SpendEvent]) -> Vec<MonitorEvent> {
         let events = events_for_block(block, &self.unconfirmed, spends);
         let depth = self.depth_of(block.height.to_consensus_u32());
+        // CM-FIX (grok review 2026-12-25 finding 2/8): exactly-once by
+        // `(txid, vout)` — an output already confirmed via another delivery
+        // (live delta vs pull re-serve, history batch vs block bundle) is
+        // never re-emitted; the same holds for an already-anchored spend.
         let events = events
             .into_iter()
-            .map(|event| match event {
+            .filter_map(|event| match event {
                 MonitorEvent::Confirmed(mut output) => {
-                    output.confirmation_depth = depth;
-                    MonitorEvent::Confirmed(output)
-                }
-                other => other,
-            })
-            .collect::<Vec<_>>();
-        for event in &events {
-            match event {
-                MonitorEvent::Confirmed(output) => {
-                    self.confirmed_seen.insert((output.txid, output.vout));
+                    if !self.confirmed_seen.insert((output.txid, output.vout)) {
+                        return None;
+                    }
                     if let Some(pos) = self
                         .unconfirmed
                         .iter()
@@ -579,6 +593,7 @@ impl MonitorFold {
                         self.unconfirmed.remove(pos);
                         self.unconfirmed_material.remove(&(output.txid, output.vout));
                     }
+                    output.confirmation_depth = depth;
                     // D5 reserved schema: anchor the row at its block.
                     self.owned_rows.push(OwnedOutputRow {
                         txid: output.txid,
@@ -587,8 +602,17 @@ impl MonitorFold {
                         block_height: block.height.to_consensus_u32(),
                         state: OutputState::Confirmed,
                     });
+                    Some(MonitorEvent::Confirmed(output))
                 }
                 MonitorEvent::Spent(spent) => {
+                    let already_anchored = self.owned_rows.iter().any(|row| {
+                        row.state == OutputState::Spent
+                            && row.txid == spent.spent_outpoint.txid
+                            && row.vout == spent.spent_outpoint.vout
+                    });
+                    if already_anchored {
+                        return None;
+                    }
                     // D5: the spend row anchors at the spend's block, so a
                     // reorg of that block purges and re-derives it.
                     self.owned_rows.push(OwnedOutputRow {
@@ -598,10 +622,11 @@ impl MonitorFold {
                         block_height: block.height.to_consensus_u32(),
                         state: OutputState::Spent,
                     });
+                    Some(MonitorEvent::Spent(spent))
                 }
-                _ => {}
-            }
-        }
+                other => Some(other),
+            })
+            .collect::<Vec<_>>();
         // Deep fold only (the caller gates on the depth buffer): the
         // checkpoint commits onto this height.
         if block.height > self.checkpoint.0 {
