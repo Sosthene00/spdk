@@ -353,8 +353,10 @@ impl MonitorFold {
     /// their stale block anchors (and the confirmed-seen memo entries of keys
     /// with no surviving row) so the re-scan re-derives them; the checkpoint
     /// survives
-    /// ([`chain_correctness::owned::plan_reorg_invalidation`]). Purging only
-    /// removes rows, so exactly-once dedupe on `(txid, vout)` stays intact.
+    /// ([`chain_correctness::owned::plan_reorg_invalidation`]). Held spends
+    /// anchored on the dead chain (or whose outpoint lost its anchor) are
+    /// dropped with it (grok finding 7). Purging only removes rows, so
+    /// exactly-once dedupe on `(txid, vout)` stays intact.
     pub fn invalidate_from(&mut self, fork_height: u32) -> Result<(), ChainIntegrityError> {
         let checkpoint = ChainCheckpoint {
             height: self.checkpoint.0.to_consensus_u32(),
@@ -377,8 +379,6 @@ impl MonitorFold {
             }
         }
         self.owned_rows = kept_rows;
-        self.observed_blocks
-            .retain(|&height, _| height < purge_from_height);
         // Held (shallow) discoveries and bundles above the purge line die
         // with the old chain: they re-derive from the new chain on a later
         // fold and can only ever confirm under a post-fork hash (D5).
@@ -386,6 +386,30 @@ impl MonitorFold {
             .retain(|pending| pending.height < purge_from_height);
         self.pending_blocks
             .retain(|(block, _)| block.height.to_consensus_u32() < purge_from_height);
+        // CM-FIX (grok review 2026-12-25 finding 7): held spends die with
+        // the dead chain too. A spend whose OWN block sits at or above the
+        // purge line is anchored on the dead chain; a spend whose outpoint
+        // lost its confirmation anchor (its confirming buffer entry was
+        // purged) can no longer release against a surviving confirmation.
+        // Keeping either would let [`Self::release_held_spends`] emit a
+        // `Spent` anchored on the dead chain once the outpoint re-confirms
+        // there — both re-derive from the surviving chain on a later fold.
+        let held = std::mem::take(&mut self.pending_spends);
+        let mut surviving_holds = Vec::with_capacity(held.len());
+        for spend in held {
+            let dead_block = match self.spend_block_height(&spend) {
+                Some(spend_height) => spend_height >= purge_from_height,
+                None => false,
+            };
+            let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
+            if dead_block || !(self.confirmed_seen.contains(&key) || self.output_held(&key)) {
+                continue;
+            }
+            surviving_holds.push(spend);
+        }
+        self.pending_spends = surviving_holds;
+        self.observed_blocks
+            .retain(|&height, _| height < purge_from_height);
         // D5: the dead chain's tip dies with it — depth is measured against
         // the surviving chain (everything below the fork) until the new
         // chain grows past it. Without this clamp a shallow post-fork
@@ -632,7 +656,7 @@ impl MonitorFold {
                     });
                     Some(MonitorEvent::Confirmed(output))
                 }
-                MonitorEvent::Spent(spent) => {
+                MonitorEvent::Spent(mut spent) => {
                     let already_anchored = self.owned_rows.iter().any(|row| {
                         row.state == OutputState::Spent
                             && row.txid == spent.spent_outpoint.txid
@@ -641,6 +665,13 @@ impl MonitorFold {
                     if already_anchored {
                         return None;
                     }
+                    // CM-FIX (grok review 2026-12-25 finding 8, drain
+                    // path): this block IS the spend's own block — the
+                    // bundle's informational `confirmation_depth` field is
+                    // stale against the observed tip; re-measure truthfully
+                    // (the consumer never sees a stale depth, the same rule
+                    // `release_held_spends` enforces).
+                    spent.confirmation_depth = depth;
                     // D5: the spend row anchors at the spend's block, so a
                     // reorg of that block purges and re-derives it.
                     self.owned_rows.push(OwnedOutputRow {
@@ -655,6 +686,36 @@ impl MonitorFold {
                 other => Some(other),
             })
             .collect::<Vec<_>>();
+        // CM-FIX (grok review 2026-12-25 finding 8, drain path): a held
+        // bundle's output never joined `unconfirmed`, so
+        // [`events_for_block`] orders its same-block facts Spent-first
+        // when the held tail drains. D-G: no `Spent` may precede its own
+        // `Confirmed` — swap each such pair (and only such a pair: the
+        // fixture semantics for outpoints confirmed elsewhere are
+        // untouched).
+        let mut ordered = events;
+        let mut i = 0;
+        while i < ordered.len() {
+            let key = if let MonitorEvent::Spent(spent) = &ordered[i] {
+                (spent.spent_outpoint.txid, spent.spent_outpoint.vout)
+            } else {
+                i += 1;
+                continue;
+            };
+            match ordered[i + 1..]
+                .iter()
+                .position(|event| matches!(event,
+                    MonitorEvent::Confirmed(output) if (output.txid, output.vout) == key))
+            {
+                Some(pos) => {
+                    let confirmed = ordered.remove(i + 1 + pos);
+                    ordered.insert(i, confirmed);
+                    i += 2;
+                }
+                None => i += 1,
+            }
+        }
+        let events = ordered;
         // Deep fold only (the caller gates on the depth buffer): the
         // checkpoint commits onto this height.
         if block.height > self.checkpoint.0 {
@@ -1171,5 +1232,168 @@ mod tests {
             }
             other => panic!("expected the gated `Spent`, got {other:?}"),
         }
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 7): a reorg purge drops held
+    /// spends anchored on the dead chain. A held spend whose OWN block died
+    /// with the fork must never surface when its outpoint re-confirms on
+    /// the new chain — the spend re-derives there, exactly once, under the
+    /// new chain's hash.
+    #[test]
+    fn a_reorg_purges_held_spends_anchored_on_the_dead_chain() {
+        let mut fold = MonitorFold::new((h(0), hash(0)));
+
+        // Linear chain 1..=6 observed; the payment at block 5 is 2 deep
+        // against the tip — held inside the depth buffer.
+        for height in 1..=6u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: hash(u8::try_from(height).expect("fits")),
+                parent_hash: hash(u8::try_from(height - 1).expect("fits")),
+            })
+            .expect("linear growth");
+        }
+        let events =
+            fold.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0, discovered())]));
+        assert!(events.is_empty(), "held shallow, got {events:?}");
+
+        // Its confirmed spend (push leg) sits in block 6 — 1 conf, held
+        // with the output (D-G).
+        let events = fold.on_spends(vec![spend(1, 0, 9, 6)]);
+        assert!(
+            events.is_empty(),
+            "the spend is held with its output, got {events:?}"
+        );
+        assert_eq!(fold.pending_spends.len(), 1, "the spend waits in the hold buffer");
+
+        // REORG: block 6 re-observed with a different hash — the fork
+        // purges height 6 and above. The held spend's own block (6) died
+        // with the old chain: the purge must drop it.
+        fold.observe_block(BlockLink {
+            height: 6,
+            hash: hash(206),
+            parent_hash: hash(5),
+        })
+        .expect("fork at 6");
+        assert!(
+            fold.pending_spends.is_empty(),
+            "a held spend anchored on the dead chain is purged, got {:?}",
+            fold.pending_spends
+        );
+
+        // The new chain grows; block 5 becomes 6 deep and the payment
+        // confirms under its own (surviving) hash. NO `Spent` anchored on
+        // the dead chain may surface with it.
+        for height in 7..=10u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: hash(u8::try_from(height + 200).expect("fits")),
+                parent_hash: hash(u8::try_from(height + 199).expect("fits")),
+            })
+            .expect("linear growth on the new chain");
+        }
+        let events = fold.on_sweep_discovery(&discovery(10, Some(hash(210)), vec![]));
+        assert!(
+            matches!(events.as_slice(), [MonitorEvent::Confirmed(_)]),
+            "the held output confirms, exactly once, with no dead-chain spend, got {events:?}"
+        );
+
+        // The spend re-derives on the NEW chain (block 6', hash 206) and
+        // emits exactly once, once its own block is deep.
+        let events = fold.on_spends(vec![SpendEvent {
+            spent_outpoint: OutPoint::new(txid(1), 0),
+            spent_by: txid(9),
+            block_hash: Some(hash(206)),
+            confirmation_depth: 1,
+        }]);
+        assert!(
+            events.is_empty(),
+            "the re-derived spend is still shallow, got {events:?}"
+        );
+        assert_eq!(fold.pending_spends.len(), 1, "re-held on the new chain");
+        fold.observe_block(BlockLink {
+            height: 11,
+            hash: hash(211),
+            parent_hash: hash(210),
+        })
+        .expect("linear growth");
+        let events = fold.on_spends(vec![]);
+        match &events[..] {
+            [MonitorEvent::Spent(spent)] => {
+                assert_eq!(spent.spent_outpoint, OutPoint::new(txid(1), 0));
+                assert_eq!(spent.block_hash, Some(hash(206)), "anchored on the NEW chain");
+                assert_eq!(spent.confirmation_depth, 6, "truthful D5 depth");
+            }
+            other => panic!("expected exactly one re-derived `Spent`, got {other:?}"),
+        }
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 7): a held spend whose
+    /// outpoint LOST its confirmation anchor in the purge (its confirming
+    /// buffer entry died with the fork) is dropped too — with no attested
+    /// block of its own it can only re-derive from the surviving chain.
+    #[test]
+    fn a_reorg_drops_held_spends_whose_outpoint_lost_its_anchor() {
+        let mut fold = MonitorFold::new((h(0), hash(0)));
+
+        for height in 1..=6u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: hash(u8::try_from(height).expect("fits")),
+                parent_hash: hash(u8::try_from(height - 1).expect("fits")),
+            })
+            .expect("linear growth");
+        }
+        let events =
+            fold.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0, discovered())]));
+        assert!(events.is_empty(), "held shallow, got {events:?}");
+
+        // A confirmed push-leg spend with NO observed block hash (the
+        // backend served the spend fact without its block) is held behind
+        // the output.
+        let events = fold.on_spends(vec![SpendEvent {
+            spent_outpoint: OutPoint::new(txid(1), 0),
+            spent_by: txid(9),
+            block_hash: None,
+            confirmation_depth: 1,
+        }]);
+        assert!(events.is_empty(), "held with the output, got {events:?}");
+        assert_eq!(fold.pending_spends.len(), 1, "the spend waits in the hold buffer");
+
+        // REORG at 5: the output's held confirmation (block 5) dies with
+        // the old chain — the outpoint loses its anchor. The held spend
+        // (no block attestation of its own) must drop with it.
+        fold.observe_block(BlockLink {
+            height: 5,
+            hash: hash(205),
+            parent_hash: hash(4),
+        })
+        .expect("fork at 5");
+        assert!(
+            fold.pending_spends.is_empty(),
+            "the unanchored held spend is purged, got {:?}",
+            fold.pending_spends
+        );
+
+        // Re-derive on the new chain: the payment re-confirms there, and
+        // no `Spent` ever surfaces from the stale hold.
+        for height in 6..=10u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: hash(u8::try_from(height + 200).expect("fits")),
+                parent_hash: hash(u8::try_from(height + 199).expect("fits")),
+            })
+            .expect("linear growth on the new chain");
+        }
+        let events = fold
+            .on_sweep_discovery(&discovery(5, Some(hash(205)), vec![(txid(1), 0, discovered())]));
+        assert!(
+            matches!(events.as_slice(), [MonitorEvent::Confirmed(_)]),
+            "the payment re-confirms on the new chain with no stale spend, got {events:?}"
+        );
+        assert!(
+            fold.pending_spends.is_empty(),
+            "nothing re-releases from the purged hold"
+        );
     }
 }

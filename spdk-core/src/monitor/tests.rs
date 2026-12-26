@@ -809,3 +809,106 @@ fn session_tail_confirms_after_the_tip_re_attests() {
         "the fold's commit advances onto the new deepest deep height"
     );
 }
+
+/// CM-FIX (grok review 2026-12-25 finding 8): a second `events()` on the
+/// SAME session re-pulls `checkpoint+1..=tip` and can re-serve the very
+/// bundle that is still held shallow in the depth buffer. The fold must
+/// enqueue it once (`pending_blocks` dedupe by height) and, when the tail
+/// drains, emit each `Confirmed`/`Spent` exactly once (`fold_block`
+/// consults `confirmed_seen` / the anchored-spend memo).
+#[test]
+fn session_re_pull_of_the_same_bundle_emits_each_fact_exactly_once() {
+    let outpoint = OutPoint::new(dummy_txid(1), 0);
+    let matched = || -> (Vec<MatchedOutput>, Vec<MatchedInput>) {
+        (
+            vec![MatchedOutput {
+                txid: dummy_txid(1),
+                vout: 0,
+                spend: None,
+            }],
+            vec![MatchedInput {
+                outpoint,
+                spent_by: dummy_txid(2),
+            }],
+        )
+    };
+    // Tick 1: tip 10; block 8 carries the payment AND its same-block
+    // spend — 3 deep against the tip: the WHOLE bundle is held.
+    let tick1: Vec<Result<BlockDataBundle, ChainError>> = (1..=10u32)
+        .map(|h| {
+            let (outs, ins) = if h == 8 { matched() } else { (Vec::new(), Vec::new()) };
+            Ok(bundle(h, u8::try_from(h).expect("fits"), outs, ins))
+        })
+        .collect();
+    // Tick 2: tip 14; the re-sweep re-serves 6..=14 INCLUDING the
+    // identical block-8 bundle.
+    let tick2: Vec<Result<BlockDataBundle, ChainError>> = (6..=14u32)
+        .map(|h| {
+            let (outs, ins) = if h == 8 { matched() } else { (Vec::new(), Vec::new()) };
+            Ok(bundle(h, u8::try_from(h).expect("fits"), outs, ins))
+        })
+        .collect();
+    let mut session = MonitorSession::new(
+        TickingCore {
+            caps: CapabilitySet::none(),
+            tips: Mutex::new(vec![
+                Some((Height::from_consensus(10).expect("h10"), TickingCore::block_hash(10))),
+                Some((Height::from_consensus(14).expect("h14"), TickingCore::block_hash(14))),
+            ]),
+            batches: Mutex::new(vec![tick1, tick2]),
+        },
+        (Height::from_consensus(0).expect("h0"), TickingCore::block_hash(0)),
+    );
+    session.startup_sweep().expect("sweep");
+
+    // Tick 1: the payment and its spend sit 3 deep — the whole bundle is
+    // held inside the D5 buffer; nothing emits.
+    let events = collect(&mut session);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MonitorEvent::Confirmed(_) | MonitorEvent::Spent(_))),
+        "the shallow tail stays held, got {events:?}"
+    );
+
+    // Tick 2: the re-attested tip (14) makes block 8 exactly 7 deep — the
+    // re-served duplicate must NOT double-enqueue or double-emit: exactly
+    // one Confirmed then one Spent, on the SAME session.
+    let events = collect(&mut session);
+    let confirmed: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, MonitorEvent::Confirmed(_)))
+        .collect();
+    let spent: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, MonitorEvent::Spent(_)))
+        .collect();
+    assert_eq!(
+        confirmed.len(),
+        1,
+        "the re-pulled bundle confirms exactly once, got {events:?}"
+    );
+    assert_eq!(
+        spent.len(),
+        1,
+        "the re-pulled spend emits exactly once, got {events:?}"
+    );
+    let confirmed_pos = events
+        .iter()
+        .position(|e| matches!(e, MonitorEvent::Confirmed(_)))
+        .expect("confirmed present");
+    let spent_pos = events
+        .iter()
+        .position(|e| matches!(e, MonitorEvent::Spent(_)))
+        .expect("spent present");
+    assert!(
+        confirmed_pos < spent_pos,
+        "Confirmed-before-Spent survives the re-pull, got {events:?}"
+    );
+    assert!(
+        matches!(&events[confirmed_pos], MonitorEvent::Confirmed(o)
+            if o.txid == dummy_txid(1) && o.block_hash == Some(TickingCore::block_hash(8))),
+        "confirms under its own hash, got {:?}",
+        events[confirmed_pos]
+    );
+}
