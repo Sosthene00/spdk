@@ -3416,3 +3416,149 @@ async fn s11_history_rewrite_mempool_spender_is_not_a_confirmed_spend() {
         "only the sweep's own pull inspection ran; the mempool row produced no spend"
     );
 }
+
+/// S16c — CM-FIX (grok review 2026-12-25 finding 5) acceptance: the D5
+/// depth gate applies to the SPEND's own block. The payment at height 5 is
+/// already 8 deep against the connect tip 12 and confirms from the connect
+/// tip alone (grok F3), but its spender sits in block 12 — the tip itself,
+/// 1 conf. `Spent` must NOT reach the consumer while the spend block is
+/// shallow, even though the output's `Confirmed` has drained; it releases
+/// only once the tip makes block 12 six deep, carrying truthful depth 6
+/// under its own hash. Before the fix the spend of the now-confirmed
+/// output was emitted immediately with its derivation-time depth 1.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent scenario: deep-output drain at CaughtUp, shallow spend block held, pushed-header release with truthful re-measure"
+)]
+#[tokio::test]
+async fn s16c_deep_output_shallow_spend_held_until_the_spend_block_deepens() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let spender = spend_tx(outpoint);
+
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
+    let mut script = ElectrumScript::default().with_chain(12);
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    txs.insert(
+        spender.compute_txid(),
+        bitcoin::consensus::serialize(&spender),
+    );
+    script.txs = txs;
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
+    let spend_history = vec![HistoryEntry {
+        txid: spender.compute_txid(),
+        height: 12,
+    }];
+    script
+        .script_history
+        .insert(script_hash.clone(), spend_history.clone());
+    // No rewrite staged: the truth is unchanged — the release below comes
+    // from the depth gate, not from a re-derivation.
+    script.rewritten_history.insert(script_hash, spend_history);
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect");
+    // DEFAULT depth 6 — the spend-block gate is the point of the scenario.
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // Stream facts first: the pull-leg Extension, the connect-tip Tip (12),
+    // then `CaughtUp` — after which the 8-deep payment drains from the
+    // connect tip alone (grok F3).
+    let mut seen_caught_up = false;
+    let confirmed = loop {
+        let event = next_stream_event(&mut events).await;
+        match event {
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::CaughtUp => seen_caught_up = true,
+            MonitorEvent::Confirmed(confirmed) => {
+                assert!(
+                    seen_caught_up,
+                    "the drain follows `CaughtUp`, got {confirmed:?}"
+                );
+                break confirmed;
+            }
+            other => panic!("expected stream facts then the drained `Confirmed`, got {other:?}"),
+        }
+    };
+    assert_eq!(confirmed.txid, outpoint.txid);
+    assert_eq!(confirmed.vout, outpoint.vout);
+    assert_eq!(
+        confirmed.confirmation_depth, 8,
+        "truthful D5 depth: block 5 at the connect tip 12 is 8 deep"
+    );
+
+    // F5: the spender sits in block 12 — the tip itself, 1 conf. The output
+    // is confirmed, but the SPEND block is shallow: no `Spent` may flow
+    // (stream facts skipped) on a chain that stays quiet at 12.
+    let nothing = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let event = futures::StreamExt::next(&mut events)
+                .await
+                .expect("stream ended while gating the shallow spend");
+            if !matches!(event, MonitorEvent::Extension(_) | MonitorEvent::Tip { .. }) {
+                break event;
+            }
+        }
+    })
+    .await;
+    assert!(
+        nothing.is_err(),
+        "F5: a spend whose own block is shallow must be held even after \
+         its output confirmed, got {nothing:?}"
+    );
+    drop(events);
+
+    // The chain grows by pushed headers ONLY (13..=17) — no history
+    // rewrite, no scripthash notification. Whenever the observed tip makes
+    // block 12 exactly 6 deep (settle or header leg), the gate releases.
+    let headers = chain_headers(17);
+    let pushed: Vec<(u32, Header)> = (13..=17).map(|h| (h, headers[h as usize - 1])).collect();
+    fixture.stage_header_pushes(&pushed);
+
+    let mut events = monitor.events().expect("reconnect events stream");
+    let spent = loop {
+        match next_stream_event(&mut events).await {
+            MonitorEvent::Spent(spent) => break spent,
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp => {}
+            other => panic!("expected the gated `Spent` once block 12 is 6 deep, got {other:?}"),
+        }
+    };
+    assert_eq!(spent.spent_outpoint, outpoint, "the payment's outpoint");
+    assert_eq!(
+        spent.confirmation_depth, 6,
+        "truthful D5 depth: block 12 at tip 17 is 6 deep"
+    );
+    assert_eq!(
+        spent.block_hash,
+        Some(headers[11].block_hash()),
+        "the spend anchors under its own block hash"
+    );
+}

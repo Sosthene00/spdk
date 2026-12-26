@@ -1862,9 +1862,10 @@ mod tests {
     /// `Spent` may precede its `Confirmed`. The output confirms at tip-1
     /// (height 9, tip 10) and is spent at the tip (height 10): both facts
     /// shallow, both held. When the tip advances so the output is 6 deep,
-    /// the held facts drain IN ORDER — `Confirmed` (under its own hash,
-    /// truthful depth) first, then the `Spent` with the truthful depth it
-    /// was reported with.
+    /// the `Confirmed` drains first (under its own hash, truthful depth);
+    /// the F5 gate (grok finding 5) holds the `Spent` one block longer —
+    /// its OWN block (10) is only 5 deep at tip 14 — and releases it with
+    /// truthful depth once the tip makes that block 6 deep.
     #[test]
     fn shallow_output_spend_never_precedes_its_confirmed() {
         let mut adapter = FrigateAdapter::new((h(0), hash(0)));
@@ -1897,8 +1898,9 @@ mod tests {
             "N2: no Spent may precede the still-held output's Confirmed, got {events:?}"
         );
 
-        // The tip advances to 14: height 9 is 6 deep — the held facts drain
-        // in order, Confirmed then its Spent.
+        // The tip advances to 14: height 9 is 6 deep — the `Confirmed`
+        // drains. F5: the SPEND's own block (10) is only 5 deep, so the
+        // held `Spent` stays gated one more block.
         adapter
             .observe_block(BlockLink {
                 height: 14,
@@ -1907,19 +1909,34 @@ mod tests {
             })
             .expect("honest tip observation");
         let events = adapter.on_sweep_discovery(&discovery(14, Some(hash(14)), vec![]));
-        assert_eq!(events.len(), 2, "Confirmed then its Spent, in order");
+        assert_eq!(
+            events.len(),
+            1,
+            "only the Confirmed drains: the spend block 10 is 5 deep at tip 14"
+        );
         assert!(
             matches!(&events[0], MonitorEvent::Confirmed(o)
                 if o.txid == txid(1) && o.block_hash == Some(hash(9)) && o.confirmation_depth == 6),
             "first event must be the deep Confirmed, got {:?}",
             events[0]
         );
+
+        // The tip advances to 15: block 10 is exactly 6 deep — the held
+        // `Spent` releases with truthful depth re-measured against that tip.
+        adapter
+            .observe_block(BlockLink {
+                height: 15,
+                hash: hash(15),
+                parent_hash: hash(14),
+            })
+            .expect("honest tip observation");
+        let events = adapter.on_sweep_discovery(&discovery(15, Some(hash(15)), vec![]));
+        assert_eq!(events.len(), 1, "the gated Spent releases");
         assert!(
-            matches!(&events[1], MonitorEvent::Spent(s)
-                if s.spent_outpoint == outpoint(1, 0) && s.confirmation_depth == 5),
-            "second event must be the held Spent re-measured against the \
-             current tip (block 10 is 5 deep at tip 14), got {:?}",
-            events[1]
+            matches!(&events[0], MonitorEvent::Spent(s)
+                if s.spent_outpoint == outpoint(1, 0) && s.confirmation_depth == 6),
+            "the held Spent releases once its OWN block is 6 deep, got {:?}",
+            events[0]
         );
     }
 

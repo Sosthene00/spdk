@@ -755,17 +755,20 @@ impl MonitorFold {
     /// Map confirmed spend facts observed on the push leg (script-hash
     /// monitoring) onto the stream. D-G depth gate (N2): a spend of an
     /// output whose confirmation is still held inside the depth buffer is
-    /// held WITH the output — no `Spent` may precede its `Confirmed` — and
-    /// releases (in hold order) right after the fold that emits it. A spend
-    /// of an already-confirmed or untracked output releases immediately.
-    /// The glue passes only *confirmed* spends — mempool spends never
-    /// convert a candidate (CONTRACT rule 2) — and checks the COMPLETE
-    /// tracked outpoint set per script.
+    /// held WITH the output — no `Spent` may precede its `Confirmed`. The
+    /// F5 gate (grok review 2026-12-25) holds it independently of the
+    /// output: a spend whose OWN block is shallower than `depth` against
+    /// the observed tip is held too — a deep output's 1-conf spend is NOT
+    /// reported yet — and releases once the tip makes that block deep. A
+    /// spend of an already-confirmed output whose block is already deep
+    /// releases immediately. The glue passes only *confirmed* spends —
+    /// mempool spends never convert a candidate (CONTRACT rule 2) — and
+    /// checks the COMPLETE tracked outpoint set per script.
     pub fn on_spends(&mut self, spends: Vec<SpendEvent>) -> Vec<MonitorEvent> {
         let mut events = Vec::new();
         for spend in spends {
             let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
-            if self.output_held(&key) {
+            if self.output_held(&key) || !self.spend_block_deep(&spend) {
                 // Exactly-once hold (CM-FIX grok F4 acceptance, S16b): a
                 // re-sweep re-derives the SAME confirmed spend while its
                 // output is still held — the outpoint already sits in the
@@ -784,6 +787,29 @@ impl MonitorFold {
         }
         self.release_held_spends(&mut events);
         events
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 5): height of a spend's OWN
+    /// block as observed on this fold's data path, for the F5 depth gate.
+    fn spend_block_height(&self, spend: &SpendEvent) -> Option<u32> {
+        let hash = spend.block_hash?;
+        self.observed_blocks
+            .iter()
+            .find(|(_, block_hash)| **block_hash == hash)
+            .map(|(height, _)| *height)
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 5): D5 gate on the spend's
+    /// OWN block — a spend is reportable only once its containing block is
+    /// `depth` deep against the observed tip, exactly like the output's
+    /// confirmation. A spend with no observed block cannot be
+    /// depth-attested and passes the gate (the glue never folds one:
+    /// mempool spends never convert, CONTRACT rule 2).
+    fn spend_block_deep(&self, spend: &SpendEvent) -> bool {
+        match self.spend_block_height(spend) {
+            Some(height) => self.confirms(height),
+            None => true,
+        }
     }
 
     /// D-G: is the output's confirmation still held inside the depth buffer
@@ -807,7 +833,9 @@ impl MonitorFold {
             })
     }
 
-    /// Release held spends whose output's `Confirmed` has been emitted,
+    /// Release held spends whose output's `Confirmed` has been emitted AND
+    /// whose own block is `depth` deep against the observed tip (F5: the
+    /// D5 gate applies to the spend's own block, not only to its output),
     /// preserving hold order, appended after `events` — Confirmed-before-
     /// Spent survives the gate. Called on every fold entry point and after
     /// [`Self::on_spends`].
@@ -819,7 +847,7 @@ impl MonitorFold {
         let mut still_held = Vec::new();
         for mut spend in held {
             let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
-            if self.confirmed_seen.contains(&key) {
+            if self.confirmed_seen.contains(&key) && self.spend_block_deep(&spend) {
                 // Truthful depth on release (CM-FIX grok F3/F4): a spend
                 // derived DURING the sweep carries its block's depth against
                 // the sweep's shallower depth tip, but the drain that
@@ -1080,5 +1108,68 @@ mod tests {
             "a key with a surviving row keeps its dedup memo"
         );
         assert_eq!(fold.checkpoint(), (h(2), hash(2)), "the checkpoint survives");
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 5): the D5 gate applies to the
+    /// SPEND's own block, not only to the spend's output. A confirmed spend
+    /// of an already-deep output at a shallow block is held until the
+    /// observed tip makes the spend block `depth` deep, then released with
+    /// truthful depth re-measured against the release tip. Before the fix a
+    /// 1-conf spend of a confirmed output was emitted immediately.
+    #[test]
+    fn a_deep_outputs_shallow_spend_is_held_until_its_own_block_deepens() {
+        let mut fold = MonitorFold::new((h(0), hash(0)));
+
+        // A linear chain to 105: the payment in block 100 folds against the
+        // tip 105 and is already exactly 6 deep — Confirmed immediately.
+        for height in 100..=105u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: hash(u8::try_from(height).expect("fits")),
+                parent_hash: hash(u8::try_from(height - 1).expect("fits")),
+            })
+            .expect("no continuity anchor to contradict");
+        }
+        let events = fold
+            .on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
+        assert!(
+            matches!(events.as_slice(), [MonitorEvent::Confirmed(_)]),
+            "block 100 is 6 deep at tip 105, got {events:?}"
+        );
+
+        // Its confirmed spend sits in block 105 — the tip itself: 1 conf,
+        // far short of the gate. F5: held even though the OUTPUT is deep.
+        let events = fold.on_spends(vec![spend(1, 0, 9, 105)]);
+        assert!(
+            events.is_empty(),
+            "a shallow-block spend of a deep output must be held, got {events:?}"
+        );
+        assert_eq!(
+            fold.pending_spends.len(),
+            1,
+            "the spend waits in the hold buffer"
+        );
+
+        // The tip advances to 110: block 105 is exactly 6 deep — the next
+        // fold entry (here an empty spend batch, as any drain would run)
+        // releases it with truthful depth re-measured against that tip.
+        fold.observe_block(BlockLink {
+            height: 110,
+            hash: hash(110),
+            parent_hash: hash(109),
+        })
+        .expect("linear growth");
+        let events = fold.on_spends(vec![]);
+        match &events[..] {
+            [MonitorEvent::Spent(spent)] => {
+                assert_eq!(spent.spent_outpoint, OutPoint::new(txid(1), 0));
+                assert_eq!(
+                    spent.confirmation_depth, 6,
+                    "truthful D5 depth: block 105 at tip 110 is 6 deep"
+                );
+                assert_eq!(spent.block_hash, Some(hash(105)), "its own block");
+            }
+            other => panic!("expected the gated `Spent`, got {other:?}"),
+        }
     }
 }
