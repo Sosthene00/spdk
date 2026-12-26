@@ -62,28 +62,33 @@ async fn main() -> anyhow::Result<()> {
     // The unified stream. On this backend each `events()` call is ONE live
     // tick (consumer-driven cadence, D-H): a quiet tick ends the stream and
     // the consumer calls `events()` again — reconnects re-sweep from
-    // `session.checkpoint()` (pull is truth).
-    let mut events = session.events()?;
-    while let Some(event) = events.next().await {
-        match event {
-            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
-            MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
-            MonitorEvent::CaughtUp => println!("caught up: sweep done, live leg serving"),
-            MonitorEvent::Confirmed(output) => {
-                println!(
-                    "confirmed {}:{} (depth {})",
-                    output.txid, output.vout, output.confirmation_depth
-                );
-            }
-            MonitorEvent::Spent(spend) => {
-                println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
-            }
-            MonitorEvent::Disconnected(err) => {
-                println!("disconnected: {err} — reconnect is consumer policy");
-                break;
+    // `session.checkpoint()` (pull is truth). The OUTER loop keeps ticking
+    // (CM-FIX grok F11): draining one stream and exiting would consume a
+    // single tick, and every payment mined after this tick would never
+    // appear. Later payments surface on a subsequent tick.
+    loop {
+        let mut events = session.events()?;
+        while let Some(event) = events.next().await {
+            match event {
+                MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
+                MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
+                MonitorEvent::CaughtUp => println!("caught up: sweep done, live leg serving"),
+                MonitorEvent::Confirmed(output) => {
+                    println!(
+                        "confirmed {}:{} (depth {})",
+                        output.txid, output.vout, output.confirmation_depth
+                    );
+                }
+                MonitorEvent::Spent(spend) => {
+                    println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
+                }
+                MonitorEvent::Disconnected(err) => {
+                    println!("disconnected: {err} — reconnect is consumer policy");
+                    // Consumer policy (D6): this example stops on a terminal
+                    // fact; a real wallet reconnects instead.
+                    return Ok(());
+                }
             }
         }
     }
-
-    Ok(())
 }

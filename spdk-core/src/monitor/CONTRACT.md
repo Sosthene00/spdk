@@ -31,7 +31,15 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    refuses a lying backend. Resume sessions keep the gate armed.
 4. **Failures are facts, never swallowed.** Any sweep/subscribe/pull failure
    surfaces as `MonitorEvent::Disconnected(ChainError)` or an `Err` item on
-   the stream. The monitor never silently retries.
+   the stream. The monitor never silently retries. The transaction-fetch
+   failure budget (N5) is ONE policy for every `get_transaction` surface —
+   the history fold and the script-history spend inspection alike (CM-FIX
+   grok F10): a fetch that exhausts the client's request retries is skipped
+   and queued for in-run re-inspection (its memo is never recorded, so later
+   history legs re-inspect it; readiness/`CaughtUp` stays withheld while the
+   queue is non-empty), and past the cumulative budget the stream reports its
+   terminal fact. What is never done is ending one surface's stream with an
+   immediate `FetchFailed` for a failure another surface would defer.
 5. **Push is an optimization, pull is truth.** Every reconnect re-sweeps from
    the last `checkpoint()`; a push stream (when declared, `push_stream`
    capability) only accelerates delivery.

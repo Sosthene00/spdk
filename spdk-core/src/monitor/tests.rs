@@ -337,22 +337,29 @@ fn live_source_events_are_extension_tagged_then_forwarded() {
     session.startup_sweep().expect("sweep");
 
     let events = collect(&mut session);
+    // CM-FIX (grok F9 residual): the pull leg's readiness facts precede the
+    // live leg — `CaughtUp` (no pull bundles: the window was empty), then
+    // the Extension fact, the fold's Confirmed, the tick's Tip.
     assert_eq!(
         events.len(),
-        3,
-        "Extension fact + the fold's Confirmed + the tick's Tip, got {events:?}"
+        4,
+        "CaughtUp + Extension fact + the fold's Confirmed + the tick's Tip, got {events:?}"
     );
     assert_eq!(
-        events[0],
+        events[0], MonitorEvent::CaughtUp,
+        "the completed (empty-window) pull sweep reports CaughtUp first"
+    );
+    assert_eq!(
+        events[1],
         MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
-        "the stream must open with the backend-tagged extension fact"
+        "the stream must open the live leg with the backend-tagged extension fact"
     );
     assert!(
-        matches!(&events[1], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1) && o.vout == 0),
+        matches!(&events[2], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1) && o.vout == 0),
         "the live bundle folded through the shared fold, got {events:?}"
     );
     assert_eq!(
-        events[2],
+        events[3],
         MonitorEvent::Tip {
             height: height(2),
             block_hash: dummy_hash()
@@ -375,16 +382,25 @@ fn live_source_error_is_a_terminal_disconnected_fact() {
     session.startup_sweep().expect("sweep");
 
     let events = collect(&mut session);
-    assert_eq!(events.len(), 3, "Extension + Confirmed + Tip, got {events:?}");
-    assert!(matches!(&events[0], MonitorEvent::Extension(_)));
+    assert_eq!(
+        events.len(),
+        4,
+        "CaughtUp + Extension + Confirmed + Tip, got {events:?}"
+    );
+    assert!(matches!(&events[1], MonitorEvent::Extension(_)));
 
     // The next tick reports the source failure verbatim as a fact and ends
     // the stream (D6).
     let events = collect(&mut session);
-    assert_eq!(events.len(), 2, "Extension + terminal fact, got {events:?}");
-    assert!(matches!(&events[0], MonitorEvent::Extension(_)));
+    assert_eq!(
+        events.len(),
+        3,
+        "CaughtUp + Extension + terminal fact, got {events:?}"
+    );
+    assert!(matches!(&events[0], MonitorEvent::CaughtUp));
+    assert!(matches!(&events[1], MonitorEvent::Extension(_)));
     assert!(
-        matches!(&events[1], MonitorEvent::Disconnected(ChainError::ConnectionLost { detail }) if detail.contains("EOF")),
+        matches!(&events[2], MonitorEvent::Disconnected(ChainError::ConnectionLost { detail }) if detail.contains("EOF")),
         "the failure must surface verbatim as a fact, got {events:?}"
     );
 }
@@ -617,14 +633,24 @@ fn session_pull_leg_zero_match_signal_resets_on_a_match() {
     session.startup_sweep().expect("sweep gate");
 
     let events = collect(&mut session);
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
+        "the reset keeps the leg clean: no graded fact, got {events:?}"
+    );
     assert_eq!(
         events.len(),
-        1,
-        "the reset keeps the leg clean: exactly the Confirmed, got {events:?}"
+        3,
+        "exactly the Confirmed, then the pull leg's Tip and CaughtUp, got {events:?}"
     );
     assert!(
         matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
         "the matched output confirms, got {events:?}"
+    );
+    assert!(
+        matches!(&events[2], MonitorEvent::CaughtUp),
+        "the pull sweep completes with CaughtUp, got {events:?}"
     );
 }
 
@@ -652,13 +678,19 @@ fn events_reopens_with_the_extension_fact() {
     let mut session = live_session(vec![Ok(quiet_tip_tick(2)), Ok(quiet_tip_tick(3))]);
     session.startup_sweep().expect("sweep");
 
+    // CM-FIX (grok F9 residual): each stream now opens with the pull leg's
+    // `CaughtUp`, and the live leg re-opens with the extension fact.
+    let first = collect(&mut session);
     assert!(
-        matches!(collect(&mut session)[0], MonitorEvent::Extension(_)),
-        "the first stream opens with the extension fact"
+        matches!(first[0], MonitorEvent::CaughtUp)
+            && matches!(first[1], MonitorEvent::Extension(_)),
+        "the first stream reports CaughtUp, then the extension fact, got {first:?}"
     );
+    let reopened = collect(&mut session);
     assert!(
-        matches!(collect(&mut session)[0], MonitorEvent::Extension(_)),
-        "a re-opened stream opens with the extension fact again"
+        matches!(reopened[0], MonitorEvent::CaughtUp)
+            && matches!(reopened[1], MonitorEvent::Extension(_)),
+        "a re-opened stream reports CaughtUp, then the extension fact again, got {reopened:?}"
     );
 }
 
@@ -910,5 +942,65 @@ fn session_re_pull_of_the_same_bundle_emits_each_fact_exactly_once() {
             if o.txid == dummy_txid(1) && o.block_hash == Some(TickingCore::block_hash(8))),
         "confirms under its own hash, got {:?}",
         events[confirmed_pos]
+    );
+}
+
+/// CM-FIX (grok review 2026-12-25 finding 9 residual): the session pull leg
+/// reports the D-E stream facts itself — `Tip` for the tip observed in the
+/// pull's OWN data path (the last served bundle's `(height, hash)`), then
+/// `CaughtUp` once the sweep reached the backend's reported completion.
+/// Without them the session path never tells the consumer the sweep is done
+/// (the frigate adapter emitted them; the generic session did not).
+#[test]
+fn session_pull_leg_reports_tip_then_caughtup_stream_facts() {
+    let tip_hash = BlockHash::from_byte_array([3; 32]);
+    let mut session = MonitorSession::new(
+        MockCore {
+            caps: CapabilitySet::none(),
+            tip: Some((height(3), tip_hash)),
+            facts: Mutex::new(vec![
+                Ok(bundle(2, 2, vec![], vec![])),
+                Ok(bundle(3, 3, vec![], vec![])),
+            ]),
+        },
+        (height(1), dummy_hash()),
+    );
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+    assert_eq!(
+        events,
+        vec![
+            MonitorEvent::Tip {
+                height: height(3),
+                block_hash: tip_hash
+            },
+            MonitorEvent::CaughtUp,
+        ],
+        "the pull leg closes with Tip (last observed bundle) then CaughtUp, got {events:?}"
+    );
+}
+
+/// The session emits `CaughtUp` even on a QUIET tick: an empty pull window
+/// means the sweep trivially reached the backend's reported completion.
+/// Contract rule 11: `CaughtUp` is emitted once per stream, after the last
+/// sweep-derived fact, BEFORE the live leg's opening `Extension` fact.
+#[test]
+fn session_quiet_tick_reports_caughtup_before_the_live_leg() {
+    let mut session = live_session(vec![Ok(quiet_tip_tick(2))]);
+    session.startup_sweep().expect("sweep");
+
+    let events = collect(&mut session);
+    assert_eq!(
+        events,
+        vec![
+            MonitorEvent::CaughtUp,
+            MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
+            MonitorEvent::Tip {
+                height: height(2),
+                block_hash: dummy_hash()
+            },
+        ],
+        "CaughtUp precedes the live leg's opening Extension fact, got {events:?}"
     );
 }

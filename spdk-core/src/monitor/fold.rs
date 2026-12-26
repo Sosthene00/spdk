@@ -60,44 +60,44 @@ pub struct PendingConfirm {
 /// only transport glue.
 #[derive(Debug, Clone)]
 pub struct MonitorFold {
-    pub checkpoint: (Height, BlockHash),
+    pub(crate) checkpoint: (Height, BlockHash),
     /// Mempool candidates awaiting confirmation, in discovery order.
-    pub unconfirmed: Vec<(Txid, u32)>,
+    pub(crate) unconfirmed: Vec<(Txid, u32)>,
     /// WI-4 (t2 parity): the spendable material of the mempool candidates in
     /// `unconfirmed`, so a history-inspection conversion can emit the
     /// candidate's payload without re-deriving it. Membership truth lives in
     /// `unconfirmed`; entries here are removed with it.
-    pub unconfirmed_material: HashMap<(Txid, u32), DiscoveredOutput>,
+    pub(crate) unconfirmed_material: HashMap<(Txid, u32), DiscoveredOutput>,
     /// Already-confirmed discoveries (dedup across repeated history
     /// notifications: idempotent re-sweeps, no duplicate `Confirmed` events).
-    pub confirmed_seen: HashSet<(Txid, u32)>,
+    pub(crate) confirmed_seen: HashSet<(Txid, u32)>,
     /// Block hashes observed per height from the backend's data path (D5):
     /// the continuity view every history batch is validated against.
-    pub observed_blocks: BTreeMap<u32, BlockHash>,
+    pub(crate) observed_blocks: BTreeMap<u32, BlockHash>,
     /// Owned output rows (D5 reserved schema): every confirmed discovery and
     /// derived spend with its `(block_hash, block_height)` anchor, so a hash
     /// discontinuity can purge exactly the dead rows.
-    pub owned_rows: Vec<OwnedOutputRow>,
+    pub(crate) owned_rows: Vec<OwnedOutputRow>,
     /// D5 confirm rule: required depth (default
     /// `chain_correctness::depth::CONFIRMATION_DEPTH`, 6). Nothing confirms
     /// until it is this deep below the observed tip.
-    pub depth: u32,
+    pub(crate) depth: u32,
     /// D5 depth-buffer tip: the highest block height observed in the
     /// backend's own data path (history batches, headers, block bundles).
-    pub depth_tip: u32,
+    pub(crate) depth_tip: u32,
     /// Hash-attested discoveries held inside the depth buffer, in discovery
     /// order. They confirm — under their own hash — on a later observed-tip
     /// advance or fold; nothing is committed for them while shallow.
-    pub pending_confirms: Vec<PendingConfirm>,
+    pub(crate) pending_confirms: Vec<PendingConfirm>,
     /// Shallow block bundles held whole (D5): their Confirmed and Spent
     /// facts drain together in ascending height order, so
     /// Confirmed-before-Spent survives the deferral.
-    pub pending_blocks: Vec<(BlockDataBundle, Vec<SpendEvent>)>,
+    pub(crate) pending_blocks: Vec<(BlockDataBundle, Vec<SpendEvent>)>,
     /// D-G spend gate (N2): confirmed spends of outputs whose own
     /// confirmation is still held inside the depth buffer. They release —
     /// in hold order, appended after the output's `Confirmed` — on the
     /// fold that emits it; no `Spent` may precede its `Confirmed`.
-    pub pending_spends: Vec<SpendEvent>,
+    pub(crate) pending_spends: Vec<SpendEvent>,
 }
 
 impl MonitorFold {
@@ -345,6 +345,55 @@ impl MonitorFold {
             }
             candidate -= 1;
         }
+    }
+
+    /// CM-FIX grok F6, moved behind the gate (CM-FIX F13: the fold fields
+    /// are no longer `pub`, so the header leg's queued-fetch commit cap runs
+    /// HERE, on the fold's own state): never header-commit the checkpoint
+    /// PAST a height that still has a queued fetch. A checkpoint at or above
+    /// the queued tx's confirming height means a reconnect re-subscribes
+    /// from there and the sweep never re-delivers the tx. The commit is
+    /// deferred, not dropped: temporarily clamp the depth-buffer tip to the
+    /// highest commitable candidate — `min_queued_height - 1 + (depth - 1)`
+    /// — so the commit logic scans only heights strictly below the queued
+    /// one; the true tip is restored immediately after. Mempool legs (height
+    /// 0) have no confirming block to be jumped past, so `None` commits
+    /// uncapped.
+    pub fn commit_deep_observed_capped(&mut self, min_queued_height: Option<u32>) {
+        let Some(min_queued) = min_queued_height else {
+            self.commit_deep_observed();
+            return;
+        };
+        let true_tip = self.depth_tip;
+        self.depth_tip = true_tip.min(
+            min_queued
+                .saturating_sub(1)
+                .saturating_add(self.depth.saturating_sub(1)),
+        );
+        self.commit_deep_observed();
+        self.depth_tip = true_tip;
+    }
+
+    /// Read-only view of the owned output rows (D5 reserved schema). The
+    /// rows themselves stay gated: mutation runs through the fold's entry
+    /// points only (CM-FIX F13).
+    #[must_use]
+    pub fn owned_rows(&self) -> &[OwnedOutputRow] {
+        &self.owned_rows
+    }
+
+    /// The hash observed in the backend's data path at `height`, if any (D5
+    /// continuity view; read-only — CM-FIX F13).
+    #[must_use]
+    pub fn observed_block(&self, height: u32) -> Option<BlockHash> {
+        self.observed_blocks.get(&height).copied()
+    }
+
+    /// Has this `(txid, vout)` already emitted its `Confirmed` fact? (dedupe
+    /// memo; read-only — CM-FIX F13).
+    #[must_use]
+    pub fn has_confirmed(&self, txid: Txid, vout: u32) -> bool {
+        self.confirmed_seen.contains(&(txid, vout))
     }
 
     /// D5: purge/invalidation pass over the owned-output rows from a fork

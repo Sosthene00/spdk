@@ -904,6 +904,10 @@ mod tests {
         )
     }
 
+    fn h906() -> Height {
+        Height::from_consensus(906).expect("valid height")
+    }
+
     fn height(n: u32) -> Height {
         Height::from_consensus(n).expect("valid height")
     }
@@ -1006,16 +1010,20 @@ mod tests {
 
         let stream = session.events().expect("events after sweep");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
-        // The pull leg matched nothing; the live leg's first observation is
-        // the connect-time tip report (rule 11) under the session's
-        // cut-through tag — then the quiet stream ends.
+        // The pull leg matched nothing and closes with its D-E stream facts
+        // (CM-FIX grok F9 residual): the tip observed in the pull's own data
+        // path, then `CaughtUp`. The live leg's first observation is the
+        // connect-time tip report (rule 11) under the session's cut-through
+        // tag — then the quiet stream ends.
         assert_eq!(
             events,
             vec![
+                MonitorEvent::Tip { height: tip_height, block_hash: tip_hash },
+                MonitorEvent::CaughtUp,
                 MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
                 MonitorEvent::Tip { height: tip_height, block_hash: tip_hash },
             ],
-            "pull leg + live tip report, got {events:?}"
+            "pull Tip + CaughtUp + live Extension + live tip report, got {events:?}"
         );
 
         let requests = server.requested();
@@ -1071,8 +1079,17 @@ mod tests {
         session.startup_sweep().expect("sweep");
         let events: Vec<_> =
             block_on(session.events().expect("events").collect::<Vec<_>>());
-        // The pull leg sweeps 100..=105 (empty, no live source): no facts.
-        assert!(events.is_empty(), "quiet resume, got {events:?}");
+        // The pull leg sweeps 100..=105 (empty, no live source) and closes
+        // with its D-E stream facts (CM-FIX grok F9 residual): the observed
+        // pull tip, then `CaughtUp` (readiness).
+        assert_eq!(
+            events,
+            vec![
+                MonitorEvent::Tip { height: height(105), block_hash: hash_a },
+                MonitorEvent::CaughtUp,
+            ],
+            "quiet resume ends with the pull leg's Tip then CaughtUp, got {events:?}"
+        );
 
         let requested = server.requested();
         assert!(
@@ -1204,8 +1221,13 @@ mod tests {
         let events: Vec<_> =
             block_on(session.events().expect("events").collect::<Vec<_>>());
         assert!(
-            events.is_empty(),
+            events.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
             "201 empty blocks are the expected birth-sweep case — no D-J hard-fail, got {events:?}"
+        );
+        assert_eq!(
+            events.len(),
+            2,
+            "the empty birth sweep still closes with Tip then CaughtUp, got {events:?}"
         );
 
         let requested = server.requested();
@@ -1256,7 +1278,11 @@ mod tests {
         session.startup_sweep().expect("sweep");
         let events: Vec<_> =
             block_on(session.events().expect("events").collect::<Vec<_>>());
-        assert!(events.is_empty(), "no pull leg at the tip, got {events:?}");
+        assert_eq!(
+            events,
+            vec![MonitorEvent::CaughtUp],
+            "no pull leg at the tip, but the empty sweep reports CaughtUp, got {events:?}"
+        );
         let requested = server.requested();
         assert!(
             !requested.iter().any(|p| p.starts_with("/tweak-index/")),
@@ -1783,6 +1809,42 @@ mod tests {
         (scan_sk, receiver, output_key, tweak)
     }
 
+    /// Assert the advance tick's delta `Confirmed` carries the expected
+    /// cut-through spend material (WI-7 acceptance, split out to keep the
+    /// test under the line-count lint).
+    fn assert_delta_confirmed(
+        events: &[MonitorEvent],
+        expected_block: BlockHash,
+        output_key: &XOnlyPublicKey,
+    ) {
+        let spdk_core::monitor::OutputEvent {
+            txid,
+            vout,
+            block_hash,
+            confirmation_depth,
+            spend,
+        } = match &events[0] {
+            MonitorEvent::Confirmed(out) => out,
+            other => panic!("expected the delta Confirmed, got {other:?}"),
+        };
+        assert_eq!((*txid, *vout), (Txid::from_byte_array([0xaa; 32]), 0));
+        assert_eq!(
+            *block_hash,
+            Some(expected_block),
+            "the delta's confirming block"
+        );
+        assert_eq!(
+            *confirmation_depth, 6,
+            "truthful D5 depth against the new tip"
+        );
+        let spend = spend.as_ref().expect("real spend material rides the delta");
+        let expected_spk: Vec<u8> = [0x51u8, 0x20]
+            .into_iter()
+            .chain(output_key.serialize())
+            .collect();
+        assert_eq!(spend.txout.script_pubkey.as_bytes(), expected_spk);
+    }
+
     /// WI-7 acceptance: a tip advance emits a delta `Confirmed` under the
     /// cut-through tag. Each `events()` call is ONE consumer-driven tick
     /// (D-H — no internal timer): a quiet tick ends the stream with no
@@ -1825,13 +1887,16 @@ mod tests {
         // tag, then the stream ends.
         let stream = session.events().expect("events after sweep");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        // CM-FIX (grok F9 residual): the empty pull sweep reports `CaughtUp`
+        // before the live leg opens with the cut-through tag.
         assert_eq!(
             events,
             vec![
+                MonitorEvent::CaughtUp,
                 MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
                 MonitorEvent::Tip { height: height(900), block_hash: hash_a },
             ],
-            "connect-time tip report under the cut-through tag, got {events:?}"
+            "CaughtUp + connect-time tip report under the cut-through tag, got {events:?}"
         );
 
         // Chain advance 900 -> 906. Block 901 carries the matching
@@ -1846,44 +1911,32 @@ mod tests {
             ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
         ]);
 
-        // Tick 2 (advance): the re-swept Confirmed, then the live leg's
-        // Extension tag and the new tip fact.
+        // Tick 2 (advance): the re-swept Confirmed, then the pull leg's D-E
+        // stream facts (CM-FIX grok F9 residual: pull Tip + CaughtUp), then
+        // the live leg's Extension tag and the new tip fact.
         let stream = session.events().expect("events after advance");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
         assert_eq!(
             events.len(),
-            3,
-            "Confirmed + Extension + Tip, got {events:?}"
+            5,
+            "Confirmed + pull Tip + CaughtUp + Extension + Tip, got {events:?}"
         );
-        let spdk_core::monitor::OutputEvent {
-            txid,
-            vout,
-            block_hash,
-            confirmation_depth,
-            spend,
-        } = match &events[0] {
-            MonitorEvent::Confirmed(out) => out,
-            other => panic!("expected the delta Confirmed, got {other:?}"),
-        };
-        assert_eq!((*txid, *vout), (Txid::from_byte_array([0xaa; 32]), 0));
-        assert_eq!(*block_hash, Some(hash_a), "the delta's confirming block");
-        assert_eq!(
-            *confirmation_depth, 6,
-            "truthful D5 depth against the new tip"
+        assert!(
+            matches!(&events[1], MonitorEvent::Tip { height, .. } if *height == h906()),
+            "the pull leg reports the re-swept window's tip, got {events:?}"
         );
-        let spend = spend.as_ref().expect("real spend material rides the delta");
-        let expected_spk: Vec<u8> = [0x51u8, 0x20]
-            .into_iter()
-            .chain(output_key.serialize())
-            .collect();
-        assert_eq!(spend.txout.script_pubkey.as_bytes(), expected_spk);
+        assert!(
+            matches!(&events[2], MonitorEvent::CaughtUp),
+            "the re-sweep completes with CaughtUp, got {events:?}"
+        );
+        assert_delta_confirmed(&events, hash_a, &output_key);
         assert_eq!(
-            events[1],
+            events[3],
             MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
             "the live leg opens with the session's cut-through tag"
         );
         assert_eq!(
-            events[2],
+            events[4],
             MonitorEvent::Tip { height: height(906), block_hash: hash_b },
             "the advance reports the new tip after its drain"
         );
@@ -1940,13 +1993,16 @@ mod tests {
         let hash_a: BlockHash = HASH_A.parse().expect("hash");
         let stream = session.events().expect("events after sweep");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
+        // CM-FIX (grok F9 residual): the empty pull sweep reports `CaughtUp`
+        // before the live leg opens with the cut-through tag.
         assert_eq!(
             events,
             vec![
+                MonitorEvent::CaughtUp,
                 MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
                 MonitorEvent::Tip { height: height(900), block_hash: hash_a },
             ],
-            "connect-time tip report, got {events:?}"
+            "CaughtUp + connect-time tip report, got {events:?}"
         );
 
         // Reorg: same height 900, different hash on BOTH attesting
@@ -1958,12 +2014,17 @@ mod tests {
 
         let stream = session.events().expect("events after reorg");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
-        assert_eq!(events.len(), 2, "Extension + terminal fact, got {events:?}");
         assert_eq!(
-            events[0],
+            events.len(),
+            3,
+            "CaughtUp + Extension + terminal fact, got {events:?}"
+        );
+        assert_eq!(events[0], MonitorEvent::CaughtUp);
+        assert_eq!(
+            events[1],
             MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true })
         );
-        match &events[1] {
+        match &events[2] {
             MonitorEvent::Disconnected(ChainError::Consistency { detail }) => {
                 assert!(
                     detail.contains("reorg of the observed view"),

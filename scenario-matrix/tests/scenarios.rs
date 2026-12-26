@@ -3562,3 +3562,183 @@ async fn s16c_deep_output_shallow_spend_held_until_the_spend_block_deepens() {
         "the spend anchors under its own block hash"
     );
 }
+
+/// S19 — CM-FIX (grok review 2026-12-25 finding 10): the spend-path
+/// `get_transaction` (the script-history inspection) follows the SAME N5
+/// failure policy as the discovery fold's fetch: a failed fetch is SKIPPED
+/// and queued for in-run re-inspection — it does not end the stream as an
+/// immediate `FetchFailed`. Same wire call, one policy. Proven here: the
+/// spender transaction's first fetch is staged to fail (fixture ordinal 2 —
+/// ordinal 1 is the discovery fold's payment fetch); the retry pass
+/// re-fetches it, the sweep completes with `CaughtUp`, and the `Spent` fact
+/// is delivered. Contract: rules 4/5 (failures are facts, never swallowed —
+/// deferral keeps the fact pending, readiness withheld until it drains),
+/// N5.
+#[tokio::test]
+async fn s19_spend_inspection_fetch_failure_defers_and_retries() {
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Debug));
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, outpoint, out_script) = fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+    let spender = spend_tx(outpoint);
+    let spender_txid = spender.compute_txid();
+
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
+    let mut script = ElectrumScript::default().with_chain(10);
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }];
+    script.progress = 1.0;
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    txs.insert(spender_txid, bitcoin::consensus::serialize(&spender));
+    script.txs = txs;
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
+    script.script_history.insert(
+        script_hash,
+        vec![HistoryEntry {
+            txid: spender_txid,
+            height: 6,
+        }],
+    );
+    // The sweep's wire call order: (1) the payment discovery fetch, (2..=4)
+    // the spend-path inspection of the spender — staged to fail through the
+    // client's full 3-attempt retry ladder (REQUEST_ATTEMPTS) so the failure
+    // surfaces to the caller — then (5) the re-inspection retry, which
+    // succeeds. Same wire surface, staged policy-level failure.
+    script.fail_tx_get_calls = HashSet::from([2, 3, 4]);
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    // The payment confirms from the silent-payments history (fetch ordinal 1
+    // succeeded).
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("sweep emits the payment confirmation");
+    let MonitorEvent::Confirmed(confirmed) = confirmed else {
+        panic!("expected Confirmed for the payment, got {confirmed:?}");
+    };
+    assert_eq!((confirmed.txid, confirmed.vout), (outpoint.txid, outpoint.vout));
+
+    // CONTRACT (F10): the staged spend-inspection fetch failure does NOT end
+    // the stream — the deferred entry re-inspects in-run and the spend is
+    // delivered, with `CaughtUp` (readiness) only after it drained.
+    let spent = next_stream_event(&mut events).await;
+    let MonitorEvent::Spent(spent) = spent else {
+        panic!("expected the deferred spend to be re-inspected and delivered, got {spent:?}");
+    };
+    assert_eq!(spent.spent_outpoint, outpoint);
+    assert_eq!(spent.spent_by, spender_txid);
+
+    let caught = next_stream_event(&mut events).await;
+    assert!(
+        matches!(caught, MonitorEvent::CaughtUp),
+        "the sweep completes with CaughtUp only after the deferred spend drained, got {caught:?}"
+    );
+}
+
+/// S19b — CM-FIX (grok F10): the spend-path fetch failures count against the
+/// SAME cumulative budget as the discovery fold (N5); past it the stream
+/// reports its terminal fact instead of deferring forever. Proven here: the
+/// script history stages 11 spendable entries whose transactions the fixture
+/// never serves — the 11th fetch failure crosses the budget of 10 and the
+/// stream ends with a `Disconnected(SweepFailed)` fact. Contract: rules 4/8
+/// (facts, terminality is consumer policy), N5.
+#[tokio::test]
+async fn s19b_spend_path_fetch_budget_exhaustion_is_a_terminal_fact() {
+    let wallet = wallet();
+    let secp = Secp256k1::new();
+    let (tweak, payment, _outpoint, out_script) =
+        fabricate_payment(&wallet.b_scan, &wallet.b_spend);
+
+    let script_hash =
+        electrum_streaming_client::ElectrumScriptHash::new(out_script.as_script()).to_string();
+    let mut script = ElectrumScript::default().with_chain(10);
+    script.sp_history = vec![SpHistoryEntry {
+        height: 5,
+        txid: payment.compute_txid(),
+        tweak_key: tweak.public_key(&secp),
+    }];
+    script.progress = 1.0;
+    // Only the payment tx is served: every spend-path inspection fetch below
+    // fails ("no such tx"), 11 of them — past the cumulative budget of 10.
+    let mut txs = HashMap::new();
+    txs.insert(
+        payment.compute_txid(),
+        bitcoin::consensus::serialize(&payment),
+    );
+    script.txs = txs;
+    script
+        .script_status
+        .insert(script_hash.clone(), "11".repeat(32));
+    let spend_history: Vec<HistoryEntry> = (0..11)
+        .map(|idx| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = idx;
+            HistoryEntry {
+                txid: Txid::from_byte_array(bytes),
+                height: 6,
+            }
+        })
+        .collect();
+    script.script_history.insert(script_hash, spend_history);
+
+    let fixture = ElectrumFixture::start(script).await;
+    let mut monitor = frigate::FrigateMonitor::connect(
+        fixture.addr.clone(),
+        wallet.b_scan,
+        wallet.sp_receiver,
+        None,
+        HashMap::new(),
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
+        Network::Regtest,
+        None,
+    )
+    .await
+    .expect("connect")
+    .with_confirm_depth(1);
+    monitor
+        .startup_sweep()
+        .expect("one-shot startup sweep gate");
+    let mut events = monitor.events().expect("events stream after startup sweep");
+
+    let confirmed = next_monitor_event(&mut events)
+        .await
+        .expect("sweep emits the payment confirmation");
+    assert!(matches!(confirmed, MonitorEvent::Confirmed(_)));
+
+    let fact = next_stream_event(&mut events).await;
+    assert!(
+        matches!(
+            &fact,
+            MonitorEvent::Disconnected(ChainError::SweepFailed { detail })
+                if detail.contains("transaction-fetch failures"),
+        ),
+        "past the N5 budget the spend path reports its terminal fact, got {fact:?}"
+    );
+}

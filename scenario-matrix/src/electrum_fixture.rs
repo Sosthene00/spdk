@@ -9,7 +9,7 @@
 //! reorgs, dropped pushes and sweep failures are all staged in the script,
 //! never by timing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bitcoin::block::{Header, Version};
@@ -71,6 +71,13 @@ pub struct ElectrumScript {
     /// `start` heights of the silent-payments subscribe requests observed so
     /// far, in request order — the re-sweep-from-checkpoint pin (S17).
     pub sp_starts: Vec<u32>,
+    /// 1-based ordinals of the `blockchain.transaction.get` requests to
+    /// answer with an error (CM-FIX grok F10: staged fetch failures on ONE
+    /// wire surface, e.g. the spend-path inspection but not the discovery
+    /// fold). Counting is per connection, in request order.
+    pub fail_tx_get_calls: HashSet<usize>,
+    /// Running count of `blockchain.transaction.get` requests served.
+    pub tx_get_calls: usize,
     /// Server-initiated notifications delivered after the next response.
     pub pending_pushes: VecDeque<Value>,
 }
@@ -293,6 +300,14 @@ fn dispatch(id: i64, method: &str, req: &Value, s: &mut ElectrumScript) -> Optio
             }
         }
         "blockchain.transaction.get" => {
+            s.tx_get_calls += 1;
+            if s.fail_tx_get_calls.contains(&s.tx_get_calls) {
+                out.push(err(
+                    id,
+                    json!({"code": -3, "message": "staged fetch failure (F10)"}),
+                ));
+                return Some(out);
+            }
             let txid = req["params"]
                 .get(0)
                 .and_then(Value::as_str)

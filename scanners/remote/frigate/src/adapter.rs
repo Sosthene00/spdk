@@ -39,7 +39,7 @@ use bitcoin::absolute::Height;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::{BlockHash, Network, OutPoint, ScriptBuf, Txid};
 use electrum_streaming_client::notification::Notification;
-use electrum_streaming_client::response::TxTweak;
+use electrum_streaming_client::response::{FullTx, TxTweak};
 use electrum_streaming_client::{ElectrumScriptHash, Event, request};
 use futures::StreamExt as _;
 use futures::lock::Mutex as AsyncMutex;
@@ -366,6 +366,7 @@ impl ChainMonitor for FrigateMonitor {
             tracked_scripts: HashMap::new(),
             tracked_outputs: &mut self.tracked_outputs,
             inspected_txids: HashMap::new(),
+            deferred_spends: HashMap::new(),
             retry_fetches: HashMap::new(),
             deferred_headers: Vec::new(),
             // D1 provenance: the stream opens on the pull sweep, so the
@@ -405,6 +406,14 @@ struct EventStream<'a> {
     /// re-inspection that observes the same txid at a DIFFERENT height is a
     /// reorg and must re-derive, never memo-skip.
     inspected_txids: HashMap<ElectrumScriptHash, HashMap<Txid, u32>>,
+    /// CM-FIX grok F10: spend-path history inspections (`confirmed_spends`)
+    /// whose `get_transaction` was skipped below the failure budget (N5) —
+    /// the SAME policy as the discovery fold's `retry_fetches`, for the SAME
+    /// wire call. Keyed by script hash; the value is `(txid, confirming
+    /// height)`. A deferred entry carries no inspected-txid memo, so every
+    /// later history leg for the script re-inspects it; `CaughtUp` is
+    /// withheld while the queue is non-empty (readiness, F6).
+    deferred_spends: HashMap<ElectrumScriptHash, Vec<(Txid, u32)>>,
     /// Transactions whose fetch was skipped below the failure budget (N5),
     /// queued for in-run re-request: a skip must not be final. Keyed by
     /// txid; `PendingFetch::height` is the entry's confirming block (0 =
@@ -706,7 +715,12 @@ async fn retry_pending_fetches(
 /// broken connection (N5's terminal semantics). `false` = withhold (the
 /// fetches retry on later history legs), `Err` = terminal fact.
 fn caught_up_gate(state: &EventStream<'_>) -> Result<bool, MonitorEvent> {
-    if state.retry_fetches.is_empty() {
+    // CM-FIX grok F10: a deferred spend-path inspection is the SAME kind of
+    // pending work as a queued re-fetch — its memo was never recorded, so
+    // emitting readiness would license the consumer to persist a checkpoint
+    // past the spend's height and a reconnect re-sweep would never
+    // re-deliver the spend. Withhold `CaughtUp` until the deferral drains.
+    if state.retry_fetches.is_empty() && state.deferred_spends.is_empty() {
         return Ok(true);
     }
     let failures = state.client.total_tx_fetch_failures();
@@ -718,8 +732,9 @@ fn caught_up_gate(state: &EventStream<'_>) -> Result<bool, MonitorEvent> {
         }));
     }
     warn!(
-        "pull sweep complete with {} queued re-fetch(es) — `CaughtUp` withheld until they drain",
-        state.retry_fetches.len()
+        "pull sweep complete with {} queued re-fetch(es) and {} deferred spend inspection(s) — `CaughtUp` withheld until they drain",
+        state.retry_fetches.len(),
+        state.deferred_spends.values().map(Vec::len).sum::<usize>(),
     );
     Ok(false)
 }
@@ -978,18 +993,12 @@ fn fold_headers(
             .values()
             .map(|fetch| fetch.height)
             .filter(|height| *height > 0)
-            .min()
-            .map(|min_queued| min_queued.saturating_sub(1));
-        match queued_ceiling {
-            None => state.adapter.commit_deep_observed(),
-            Some(ceiling) => {
-                let true_tip = state.adapter.depth_tip;
-                state.adapter.depth_tip = true_tip
-                    .min(ceiling.saturating_add(state.adapter.depth.saturating_sub(1)));
-                state.adapter.commit_deep_observed();
-                state.adapter.depth_tip = true_tip;
-            }
-        }
+            .min();
+        // CM-FIX grok F6 (cap logic moved into the fold, CM-FIX F13: the
+        // fold fields are no longer `pub`): never header-commit the
+        // checkpoint PAST a height that still has a queued fetch — see
+        // [`MonitorFold::commit_deep_observed_capped`].
+        state.adapter.commit_deep_observed_capped(queued_ceiling);
         state.pending.push_back(MonitorEvent::Tip {
             height: Height::from_consensus(height).map_err(|e| {
                 FrigateAdapter::disconnected(ChainError::Consistency {
@@ -1041,6 +1050,18 @@ async fn observe_history_block(
 /// reports the spending txid and the backend-attested block hash of each
 /// spend. Mempool history entries are skipped: a live spend never converts a
 /// candidate (CONTRACT rule 2).
+///
+/// N5 failure policy (CM-FIX grok F10 — the SAME wire call as
+/// [`fold_single_history_entry`], so the SAME policy): a `get_transaction`
+/// that exhausts the client's request retries is DEFERRED for in-run
+/// re-inspection instead of ending the stream as an immediate `FetchFailed`,
+/// unless the cumulative budget ([`MAX_TX_FETCH_FAILURES`]) is exceeded, in
+/// which case the stream reports its terminal fact. A deferred entry carries
+/// no inspected-txid memo, so every later history leg for the script
+/// re-inspects it (pull is truth), and `CaughtUp` stays withheld while the
+/// deferral queue is non-empty (readiness, see [`caught_up_gate`]). A
+/// transaction that IS fetched but cannot be inspected remains an immediate
+/// fact: re-fetching the same bytes cannot help (CONTRACT rule 4).
 async fn confirmed_spends(
     state: &mut EventStream<'_>,
     driver: &mut FrigateWorker,
@@ -1095,73 +1116,177 @@ async fn confirmed_spends(
             }
         }
 
-        let full_tx = drive(driver, state.client.get_transaction(txid))
-            .await
-            .map_err(|err| io_lost(&err))?
-            .map_err(|e| {
-                FrigateAdapter::disconnected(ChainError::FetchFailed {
-                    detail: format!("transaction {txid} fetch failed: {e}"),
-                })
-            })?;
+        let full_tx = match drive(driver, state.client.get_transaction(txid)).await {
+            Err(err) => return Err(io_lost(&err)),
+            Ok(Ok(full_tx)) => full_tx,
+            Ok(Err(e)) => {
+                let failures = state.client.total_tx_fetch_failures();
+                if failures > MAX_TX_FETCH_FAILURES {
+                    return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+                        detail: format!(
+                            "{failures} transaction-fetch failures (limit {MAX_TX_FETCH_FAILURES}); connection treated as broken"
+                        ),
+                    }));
+                }
+                warn!("Deferring spend inspection of {txid} after fetch failure: {e}");
+                state
+                    .deferred_spends
+                    .entry(script_hash)
+                    .or_default()
+                    .push((txid, confirmed_at));
+                continue;
+            }
+        };
 
-        // WI-4 (t2 parity): a history entry for an OWNED mempool candidate
-        // whose tx confirmed between the subscribe response and this
-        // inspection converts the candidate — the same history-sweep
-        // conversion surface as the discovery fold (CONTRACT rule 2). The
-        // header fetch below is shared with the spend path.
-        let is_candidate = state.adapter.has_unconfirmed_candidate(txid);
-        let spend_inputs: Vec<OutPoint> = full_tx
-            .tx
-            .input
-            .iter()
-            .map(|input| input.previous_output)
-            .filter(|previous_output| tracked.contains(previous_output))
-            .collect();
+        spends.extend(
+            inspect_confirmed_entry(
+                state,
+                driver,
+                &tracked,
+                script_hash,
+                txid,
+                confirmed_at,
+                full_tx,
+            )
+            .await?,
+        );
+    }
 
-        if spend_inputs.is_empty() && !is_candidate {
-            state
-                .inspected_txids
-                .entry(script_hash)
-                .or_default()
-                .insert(txid, confirmed_at);
-            continue;
+    // One in-run re-inspection pass over the entries deferred above (N5,
+    // mirroring [`retry_pending_fetches`]): see [`inspect_deferred_spends`].
+    let spends = inspect_deferred_spends(state, driver, &tracked, script_hash, spends).await?;
+    Ok(spends)
+}
+
+/// One in-run re-inspection pass over the entries deferred by
+/// [`confirmed_spends`] (N5, mirroring [`retry_pending_fetches`]): a skipped
+/// inspection must not be final. An entry that fails again goes back to the
+/// queue — its memo was never recorded, so later history legs keep
+/// re-inspecting it — and `CaughtUp` stays withheld while the queue is
+/// non-empty.
+async fn inspect_deferred_spends(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+    tracked: &HashSet<OutPoint>,
+    script_hash: ElectrumScriptHash,
+    mut spends: Vec<SpendEvent>,
+) -> Result<Vec<SpendEvent>, MonitorEvent> {
+    let deferred = state
+        .deferred_spends
+        .remove(&script_hash)
+        .unwrap_or_default();
+    for (txid, confirmed_at) in deferred {
+        match drive(driver, state.client.get_transaction(txid)).await {
+            Err(err) => return Err(io_lost(&err)),
+            Ok(Ok(full_tx)) => {
+                spends.extend(
+                    inspect_confirmed_entry(
+                        state,
+                        driver,
+                        tracked,
+                        script_hash,
+                        txid,
+                        confirmed_at,
+                        full_tx,
+                    )
+                    .await?,
+                );
+            }
+            Ok(Err(e)) => {
+                let failures = state.client.total_tx_fetch_failures();
+                if failures > MAX_TX_FETCH_FAILURES {
+                    return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+                        detail: format!(
+                            "{failures} transaction-fetch failures (limit {MAX_TX_FETCH_FAILURES}); connection treated as broken"
+                        ),
+                    }));
+                }
+                warn!(
+                    "Spend inspection of {txid} still failing; left for the next history leg: {e}"
+                );
+                state
+                    .deferred_spends
+                    .entry(script_hash)
+                    .or_default()
+                    .push((txid, confirmed_at));
+            }
         }
+    }
 
-        let block_hash = observe_history_block(state, driver, confirmed_at).await?;
+    Ok(spends)
+}
 
-        for previous_output in spend_inputs {
-            let spend = SpendEvent {
-                spent_outpoint: previous_output,
-                spent_by: txid,
-                block_hash: Some(block_hash),
-                // Real depth (N2): the spend's block measured against the
-                // observed tip — never a hardcoded 1.
-                confirmation_depth: state.adapter.depth_of(confirmed_at),
-            };
-            // D5: anchor the spend row at its block so a reorg of that
-            // block purges and re-derives it.
-            state.adapter.record_spend(&spend, confirmed_at);
-            spends.push(spend);
-        }
+/// Inspect one confirmed script-history entry whose transaction is in hand:
+/// derive the spends of tracked outpoints, observe the entry's confirming
+/// block (D5), anchor the spend rows, convert the WI-4 candidates, and
+/// record the inspected-txid memo. Shared by [`confirmed_spends`] and its
+/// in-run re-inspection pass.
+async fn inspect_confirmed_entry(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+    tracked: &HashSet<OutPoint>,
+    script_hash: ElectrumScriptHash,
+    txid: Txid,
+    confirmed_at: u32,
+    full_tx: FullTx,
+) -> Result<Vec<SpendEvent>, MonitorEvent> {
+    // WI-4 (t2 parity): a history entry for an OWNED mempool candidate
+    // whose tx confirmed between the subscribe response and this
+    // inspection converts the candidate — the same history-sweep
+    // conversion surface as the discovery fold (CONTRACT rule 2). The
+    // header fetch below is shared with the spend path.
+    let is_candidate = state.adapter.has_unconfirmed_candidate(txid);
+    let spend_inputs: Vec<OutPoint> = full_tx
+        .tx
+        .input
+        .iter()
+        .map(|input| input.previous_output)
+        .filter(|previous_output| tracked.contains(previous_output))
+        .collect();
 
-        // WI-4 (t2 parity): convert the confirmed candidate(s) of this tx.
-        // Pushed straight onto the pending queue so they precede the spend
-        // facts the caller folds via `on_spends` (Confirmed-before-Spent
-        // across the D-G gate).
-        if is_candidate {
-            let conversions = state
-                .adapter
-                .on_candidate_confirmation(txid, confirmed_at, block_hash);
-            state.pending.extend(conversions);
-        }
-
+    if spend_inputs.is_empty() && !is_candidate {
         state
             .inspected_txids
             .entry(script_hash)
             .or_default()
             .insert(txid, confirmed_at);
+        return Ok(Vec::new());
     }
 
+    let block_hash = observe_history_block(state, driver, confirmed_at).await?;
+
+    let mut spends = Vec::new();
+    for previous_output in spend_inputs {
+        let spend = SpendEvent {
+            spent_outpoint: previous_output,
+            spent_by: txid,
+            block_hash: Some(block_hash),
+            // Real depth (N2): the spend's block measured against the
+            // observed tip — never a hardcoded 1.
+            confirmation_depth: state.adapter.depth_of(confirmed_at),
+        };
+        // D5: anchor the spend row at its block so a reorg of that
+        // block purges and re-derives it.
+        state.adapter.record_spend(&spend, confirmed_at);
+        spends.push(spend);
+    }
+
+    // WI-4 (t2 parity): convert the confirmed candidate(s) of this tx.
+    // Pushed straight onto the pending queue so they precede the spend
+    // facts the caller folds via `on_spends` (Confirmed-before-Spent
+    // across the D-G gate).
+    if is_candidate {
+        let conversions = state
+            .adapter
+            .on_candidate_confirmation(txid, confirmed_at, block_hash);
+        state.pending.extend(conversions);
+    }
+
+    state
+        .inspected_txids
+        .entry(script_hash)
+        .or_default()
+        .insert(txid, confirmed_at);
     Ok(spends)
 }
 
@@ -1557,15 +1682,15 @@ mod tests {
         let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
         assert_eq!(events.len(), 1);
         adapter.record_spend(&spend(1, 0, 2, 7), 7);
-        assert_eq!(adapter.owned_rows.len(), 2);
+        assert_eq!(adapter.owned_rows().len(), 2);
 
         // Fork at 7: the spend row is purged, the confirmed row survives.
         adapter
             .invalidate_from(7)
             .expect("fork above checkpoint purges");
-        assert_eq!(adapter.owned_rows.len(), 1);
-        assert_eq!(adapter.owned_rows[0].state, OutputState::Confirmed);
-        assert!(adapter.confirmed_seen.contains(&(txid(1), 0)));
+        assert_eq!(adapter.owned_rows().len(), 1);
+        assert_eq!(adapter.owned_rows()[0].state, OutputState::Confirmed);
+        assert!(adapter.has_confirmed(txid(1), 0));
 
         // Fork at the checkpoint itself: loud across-checkpoint error (D5).
         assert!(matches!(
@@ -1595,10 +1720,10 @@ mod tests {
                 parent_hash: hash(5),
             })
             .expect("reorg above checkpoint purges");
-        assert_eq!(adapter.owned_rows, []);
-        assert_eq!(adapter.observed_blocks.get(&6), Some(&hash(9)));
+        assert!(adapter.owned_rows().is_empty());
+        assert_eq!(adapter.observed_block(6), Some(hash(9)));
         // The stale anchor above the fork is gone with the old chain.
-        assert!(!adapter.observed_blocks.contains_key(&7));
+        assert_eq!(adapter.observed_block(7), None);
     }
 
     /// D1 stream-integration point: each leg of the frigate event stream
@@ -1648,7 +1773,7 @@ mod tests {
             "the checkpoint never commits onto a shallow height"
         );
         assert!(
-            adapter.owned_rows.is_empty(),
+            adapter.owned_rows().is_empty(),
             "no owned row is anchored for a held discovery"
         );
 
@@ -1727,7 +1852,7 @@ mod tests {
             "shallow bundle held whole"
         );
         assert!(
-            adapter.owned_rows.is_empty(),
+            adapter.owned_rows().is_empty(),
             "no rows anchored for a held block"
         );
 

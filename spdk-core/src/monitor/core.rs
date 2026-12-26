@@ -357,6 +357,11 @@ fn session_legs<'a, C: ChainMonitorCore>(
         LiveTick,
         LiveFold(VecDeque<BlockDataBundle>, Option<(Height, BlockHash)>),
         LiveTip(Option<(Height, BlockHash)>),
+        /// CM-FIX (grok review 2026-12-25 finding 9 residual): the pull
+        /// leg's D-E stream facts — the pull-observed `Tip`, then
+        /// `CaughtUp` — after the last sweep-derived fact, before the live
+        /// leg's opening `Extension` fact (CONTRACT rule 11).
+        SweepReport(Option<(Height, BlockHash)>),
         Done,
     }
 
@@ -368,9 +373,11 @@ fn session_legs<'a, C: ChainMonitorCore>(
                 zero_match,
                 checkpoint,
                 live,
+                None,
+                false,
                 Leg::<C>::Refresh,
             ),
-            |(mut core_slot, fold, zero_match, checkpoint, mut live, mut leg)| async move {
+            |(mut core_slot, fold, zero_match, checkpoint, mut live, mut sweep_tip, mut sweep_complete, mut leg)| async move {
                 loop {
                     match leg {
                         Leg::Refresh => {
@@ -403,10 +410,16 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                                 done: false,
                                             };
                                         }
-                                        _ => leg = Leg::Drain,
+                                        _ => {
+                                            sweep_complete = true;
+                                            leg = Leg::Drain;
+                                        }
                                     }
                                 }
-                                Ok(None) => leg = Leg::Drain,
+                                Ok(None) => {
+                                    sweep_complete = true;
+                                    leg = Leg::Drain;
+                                }
                                 Err(fact) => {
                                     return Some((
                                         vec![MonitorEvent::Disconnected(fact)],
@@ -416,6 +429,8 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             zero_match,
                                             checkpoint,
                                             live,
+                                            sweep_tip,
+                                            sweep_complete,
                                             Leg::Done,
                                         ),
                                     ));
@@ -429,6 +444,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             }
                             match data.next().await {
                                 Some(Ok(bundle)) => {
+                                    sweep_tip = Some((bundle.height, bundle.block_hash));
                                     let (events, stop) = fold_session_bundle(
                                         &bundle,
                                         fold,
@@ -449,6 +465,8 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                                 zero_match,
                                                 checkpoint,
                                                 live,
+                                            sweep_tip,
+                                            sweep_complete,
                                                 next,
                                             ),
                                         ));
@@ -464,11 +482,16 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             zero_match,
                                             checkpoint,
                                             live,
+                                            sweep_tip,
+                                            sweep_complete,
                                             Leg::Done,
                                         ),
                                     ));
                                 }
-                                None => leg = Leg::Drain,
+                                None => {
+                                    sweep_complete = true;
+                                    leg = Leg::Drain;
+                                }
                             }
                         }
                         Leg::Drain => {
@@ -482,7 +505,13 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             // can confirm a held output, and its held spend
                             // must release in the SAME drain.
                             fold.release_held_spends(&mut events);
-                            leg = if live.is_some() {
+                            // CM-FIX (grok F9 residual): a COMPLETED sweep
+                            // reports its readiness facts; a graded stop
+                            // never does (a sweep that did not reach the
+                            // backend's reported completion is not ready).
+                            leg = if sweep_complete {
+                                Leg::SweepReport(sweep_tip.take())
+                            } else if live.is_some() {
                                 Leg::LiveOpen
                             } else {
                                 Leg::Done
@@ -490,7 +519,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             if !events.is_empty() {
                                 return Some((
                                     events,
-                                    (core_slot, fold, zero_match, checkpoint, live, leg),
+                                    (core_slot, fold, zero_match, checkpoint, live, sweep_tip, sweep_complete, leg),
                                 ));
                             }
                         }
@@ -500,7 +529,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                 leg = Leg::LiveTick;
                                 return Some((
                                     vec![fact],
-                                    (core_slot, fold, zero_match, checkpoint, live, leg),
+                                    (core_slot, fold, zero_match, checkpoint, live, sweep_tip, sweep_complete, leg),
                                 ));
                             }
                             leg = Leg::Done;
@@ -532,6 +561,8 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             zero_match,
                                             checkpoint,
                                             live,
+                                            sweep_tip,
+                                            sweep_complete,
                                             Leg::Done,
                                         ),
                                     ));
@@ -555,6 +586,8 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             zero_match,
                                             checkpoint,
                                             live,
+                                            sweep_tip,
+                                            sweep_complete,
                                             next,
                                         ),
                                     ));
@@ -575,12 +608,46 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             zero_match,
                                             checkpoint,
                                             live,
+                                            sweep_tip,
+                                            sweep_complete,
                                             Leg::Done,
                                         ),
                                     ));
                                 }
                                 None => leg = Leg::Done,
                             }
+                        }
+                        Leg::SweepReport(tip) => {
+                            // D-E (CONTRACT rule 11): the pull leg's stream
+                            // facts — the tip observed in the pull's OWN data
+                            // path (the last served bundle's `(height,
+                            // hash)`), then `CaughtUp` once the sweep reached
+                            // the backend's reported completion — after the
+                            // last sweep-derived fact, BEFORE the live leg's
+                            // opening `Extension` fact.
+                            let mut events = Vec::new();
+                            if let Some((height, block_hash)) = tip {
+                                events.push(MonitorEvent::Tip { height, block_hash });
+                            }
+                            events.push(MonitorEvent::CaughtUp);
+                            leg = if live.is_some() {
+                                Leg::LiveOpen
+                            } else {
+                                Leg::Done
+                            };
+                            return Some((
+                                events,
+                                (
+                                    core_slot,
+                                    fold,
+                                    zero_match,
+                                    checkpoint,
+                                    live,
+                                    sweep_tip,
+                                    sweep_complete,
+                                    leg,
+                                ),
+                            ));
                         }
                         Leg::Done => return None,
                     }
