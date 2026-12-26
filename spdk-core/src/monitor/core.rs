@@ -476,7 +476,12 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             // made deep — the D5-held tail confirms here (or
                             // through the re-served bundles above) on the
                             // SAME session.
-                            let events = fold.drain_deep();
+                            let mut events = fold.drain_deep();
+                            // CM-FIX (grok review 2026-12-25 finding 4):
+                            // release after EVERY drain — this leg's drain
+                            // can confirm a held output, and its held spend
+                            // must release in the SAME drain.
+                            fold.release_held_spends(&mut events);
                             leg = if live.is_some() {
                                 Leg::LiveOpen
                             } else {

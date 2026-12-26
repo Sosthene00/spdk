@@ -291,6 +291,34 @@ impl MonitorFold {
         Ok(())
     }
 
+    /// CM-FIX (grok review 2026-12-25 finding 3): settle the connect tip
+    /// once the pull sweep is COMPLETE. While the sweep is in flight
+    /// [`Self::observe_tip`] deliberately does not advance the depth tip —
+    /// the sweep re-derives the jumped view, and advancing depth on the jump
+    /// would confirm un-re-derived heights prematurely (D5). After the sweep
+    /// completes, though, the observed connect tip is a data-path fact (D3):
+    /// it advances the depth tip and drains what it has made deep — an
+    /// already-deep held discovery confirms with NO further header (the
+    /// quiet-chain case) — and the drain releases the output's held spends
+    /// (grok finding 4: release after EVERY drain).
+    ///
+    /// A tip height whose observed hash DIFFERS from the reported one is
+    /// stale (its chain died during the sweep): settling it drains NOTHING,
+    /// invalidates NOTHING, and moves NOTHING — a live header re-derives the
+    /// depth view for the surviving chain.
+    pub fn settle_connect_tip(&mut self, height: u32, hash: BlockHash) -> Vec<MonitorEvent> {
+        if let Some(&seen) = self.observed_blocks.get(&height)
+            && seen != hash
+        {
+            return Vec::new();
+        }
+        self.observed_blocks.insert(height, hash);
+        self.note_height(height);
+        let mut events = self.drain_deep();
+        self.release_held_spends(&mut events);
+        events
+    }
+
     /// N7/D-K header-leg checkpoint progress: commit the checkpoint onto the
     /// deepest OBSERVED height the current depth tip makes deep. The
     /// committed hash was observed in the backend's own data path (D3) — a
@@ -738,7 +766,18 @@ impl MonitorFold {
         for spend in spends {
             let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
             if self.output_held(&key) {
-                self.pending_spends.push(spend);
+                // Exactly-once hold (CM-FIX grok F4 acceptance, S16b): a
+                // re-sweep re-derives the SAME confirmed spend while its
+                // output is still held — the outpoint already sits in the
+                // hold buffer, and a second entry would double-emit `Spent` on release
+                // (exactly-once). Hold it once; later deliveries of the same
+                // outpoint dedup away.
+                let already_held = self.pending_spends.iter().any(|held| {
+                    (held.spent_outpoint.txid, held.spent_outpoint.vout) == key
+                });
+                if !already_held {
+                    self.pending_spends.push(spend);
+                }
                 continue;
             }
             events.push(MonitorEvent::Spent(spend));
@@ -778,9 +817,23 @@ impl MonitorFold {
             return;
         }
         let mut still_held = Vec::new();
-        for spend in held {
+        for mut spend in held {
             let key = (spend.spent_outpoint.txid, spend.spent_outpoint.vout);
             if self.confirmed_seen.contains(&key) {
+                // Truthful depth on release (CM-FIX grok F3/F4): a spend
+                // derived DURING the sweep carries its block's depth against
+                // the sweep's shallower depth tip, but the drain that
+                // releases it measures against the settling tip. Re-measure
+                // from the spend block's observed height — the consumer must
+                // never see a stale depth on a released spend.
+                if let Some(hash) = spend.block_hash
+                    && let Some((&height, _)) = self
+                        .observed_blocks
+                        .iter()
+                        .find(|(_, block_hash)| **block_hash == hash)
+                {
+                    spend.confirmation_depth = self.depth_of(height);
+                }
                 events.push(MonitorEvent::Spent(spend));
             } else {
                 still_held.push(spend);
@@ -796,7 +849,7 @@ mod tests {
     use bitcoin::hashes::Hash as _;
     use bitcoin::{BlockHash, OutPoint, Txid};
 
-    use super::{MonitorFold, SweepDiscovery};
+    use super::{BlockLink, MonitorFold, SweepDiscovery};
     use crate::monitor::{MonitorEvent, SpendEvent};
     use crate::scanner::DiscoveredOutput;
 
@@ -922,6 +975,90 @@ mod tests {
         assert_eq!(events.len(), 2, "Confirmed then released Spent, got {events:?}");
         assert!(matches!(events[0], MonitorEvent::Confirmed(ref o) if o.txid == txid(1)));
         assert!(matches!(events[1], MonitorEvent::Spent(_)));
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 3): after the sweep completes,
+    /// the connect tip is a data-path fact and drains an already-deep held
+    /// discovery — no new header required. While the sweep is in flight the
+    /// same tip holds (`observe_tip` never advances the depth tip).
+    #[test]
+    fn connect_tip_settles_the_depth_buffer_once_the_sweep_completes() {
+        let mut fold = MonitorFold::new((h(0), hash(0)));
+
+        // During the sweep: the discovery at 100 is 7 confs deep against the
+        // connect tip 106, but the tip must NOT advance depth in flight.
+        fold.observe_tip(106, hash(106))
+            .expect("connect tip continuity");
+        let events = fold
+            .on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
+        assert!(
+            events.is_empty(),
+            "held while the sweep is in flight, got {events:?}"
+        );
+
+        // Sweep complete: the connect tip settles the buffer.
+        let events = fold.settle_connect_tip(106, hash(106));
+        match &events[0] {
+            MonitorEvent::Confirmed(output) => {
+                assert_eq!(output.txid, txid(1));
+                assert_eq!(
+                    output.block_hash,
+                    Some(hash(100)),
+                    "confirms under its own hash"
+                );
+                assert_eq!(output.confirmation_depth, 7, "truthful D5 depth");
+            }
+            other => panic!("expected Confirmed, got {other:?}"),
+        }
+        assert_eq!(
+            fold.checkpoint(),
+            (h(100), hash(100)),
+            "the drain commits the confirmed height"
+        );
+        assert!(
+            fold.pending_spends.is_empty() && fold.pending_confirms.is_empty(),
+            "nothing stays held behind the settled tip"
+        );
+    }
+
+    /// CM-FIX (grok review 2026-12-25 finding 3): a connect tip re-observed
+    /// with a DIFFERENT hash during the sweep is stale (its chain died) —
+    /// settling it must neither drain nor invalidate anything; a live
+    /// header re-derives the depth view.
+    #[test]
+    fn a_stale_connect_tip_neither_drains_nor_invalidates() {
+        let mut fold = MonitorFold::new((h(0), hash(0)));
+        fold.observe_tip(106, hash(106))
+            .expect("connect tip continuity");
+        fold.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
+
+        // The sweep re-observes the tip height with a different hash: the
+        // connect tip died with a pre-fork chain.
+        fold.observe_block(BlockLink {
+            height: 106,
+            hash: hash(207),
+            parent_hash: hash(105),
+        })
+        .expect("no continuity anchor at 105 to contradict");
+
+        let events = fold.settle_connect_tip(106, hash(106));
+        assert!(
+            events.is_empty(),
+            "a stale tip drains nothing, got {events:?}"
+        );
+        assert!(
+            fold.owned_rows.is_empty(),
+            "a stale tip anchors no owned row"
+        );
+        assert_eq!(
+            fold.checkpoint(),
+            (h(0), hash(0)),
+            "a stale tip never moves the checkpoint"
+        );
+        assert!(
+            !fold.pending_confirms.is_empty(),
+            "the held discovery survives for the re-derived chain"
+        );
     }
 
     /// D5 purge on the shared fold: rows anchored at and above the fork

@@ -838,7 +838,19 @@ async fn run_sweep(
                     // readiness is gated on the N5 re-fetch queue — see
                     // [`caught_up_gate`].
                     match caught_up_gate(state) {
-                        Ok(true) => state.pending.push_back(MonitorEvent::CaughtUp),
+                        Ok(true) => {
+                            state.pending.push_back(MonitorEvent::CaughtUp);
+                            // CM-FIX (grok review 2026-12-25 finding 3): the
+                            // sweep is complete — the observed connect tip is
+                            // now a data-path fact and settles the depth
+                            // buffer from the connect tip alone: an
+                            // already-deep held discovery confirms with NO
+                            // further header (the quiet-chain case), and the
+                            // drain releases its held spends (finding 4).
+                            let drained =
+                                state.adapter.settle_connect_tip(tip.height, tip_hash);
+                            state.pending.extend(drained);
+                        }
                         Ok(false) => {}
                         Err(fact) => return Err(fact),
                     }
@@ -940,7 +952,12 @@ fn fold_headers(
                 detail: format!("header-continuity check failed at height {height}: {e}"),
             }));
         }
-        let drained = state.adapter.drain_deep();
+        let mut drained = state.adapter.drain_deep();
+        // CM-FIX (grok review 2026-12-25 finding 4): the header leg's drain
+        // can confirm a previously HELD output — its held spend releases in
+        // the SAME drain (Confirmed-before-Spent), with no re-sweep, no
+        // history re-injection and no scripthash notification.
+        state.adapter.release_held_spends(&mut drained);
         state.pending.extend(drained);
         // CM-FIX grok F6: never header-commit the checkpoint PAST a height
         // that still has a queued fetch. A checkpoint at or above the queued
@@ -1899,8 +1916,9 @@ mod tests {
         );
         assert!(
             matches!(&events[1], MonitorEvent::Spent(s)
-                if s.spent_outpoint == outpoint(1, 0) && s.confirmation_depth == 1),
-            "second event must be the held Spent with its truthful depth, got {:?}",
+                if s.spent_outpoint == outpoint(1, 0) && s.confirmation_depth == 5),
+            "second event must be the held Spent re-measured against the \
+             current tip (block 10 is 5 deep at tip 14), got {:?}",
             events[1]
         );
     }
