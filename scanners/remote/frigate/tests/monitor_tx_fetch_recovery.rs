@@ -5,7 +5,7 @@
 //! (F-rev1214); the monitor's history fold must behave the same — a failed
 //! `get_transaction` may never be a logged warning and continue.
 //!
-//! Two consumer-visible contracts are pinned (both currently FAIL):
+//! Two consumer-visible contracts are pinned (both enforced below):
 //!
 //! * T6M — a skipped fetch is re-requested in-run. The first
 //!   `blockchain.transaction.get` CALL for the funding tx fails (all 3

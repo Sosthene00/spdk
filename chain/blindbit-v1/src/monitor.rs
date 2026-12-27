@@ -516,10 +516,12 @@ impl BlindbitMonitor {
     /// birthday) so a birth wallet actually sees payments mined before the
     /// bind; [`BindPoint::CaughtUp`] binds at the verified tip for an
     /// already-caught-up wallet. The session is returned unswept and
-    /// WITHOUT a live leg: the consumer runs the one-shot startup sweep
-    /// over the remaining range via
-    /// [`ChainMonitorCore::block_data_stream`] (full tweak index) before
-    /// consuming live events.
+    /// WITHOUT a live leg: the startup sweep is a GATE here — the sweep
+    /// itself runs as the first leg of the session's `events()` stream
+    /// (CONTRACT rules 3/5: the full tweak index over
+    /// `checkpoint+1..=verified_tip`), before any live event flows. Call
+    /// [`MonitorSession::startup_sweep`] once, then consume `events()`
+    /// ticks; add a live leg via `connect_and_bind_with_live`.
     pub async fn connect_and_bind(
         client: BlindbitClient,
         dust_limit: Amount,
@@ -669,7 +671,11 @@ impl BlindbitMonitor {
             // (most history holds no payment for this wallet) — the
             // cumulative gate would false-trip into a `Disconnected` fact
             // long before the sweep reaches the tip. The per-block
-            // capability cross-check still refuses a lying backend.
+            // capability cross-check still refuses a lying backend. The
+            // suspension is SCOPED to the birth sweep (CM-FIX, grok
+            // fix-series review 2026-12-27 minors): the session re-arms the
+            // gate when the sweep reports `CaughtUp`, so post-catch-up empty
+            // growth is graded again.
             session = session.with_zero_match_suspended();
         }
         if with_live {

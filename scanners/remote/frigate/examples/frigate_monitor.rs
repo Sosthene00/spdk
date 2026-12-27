@@ -38,10 +38,11 @@ async fn main() -> anyhow::Result<()> {
     println!("{}", sp_client.receiving_code());
 
     // A real consumer persists its checkpoint (height, BLOCK HASH) and its
-    // tracked outputs (script -> outpoints) and passes both back here; the
-    // genesis hash stands in for a first run.
+    // tracked outputs (script -> outpoints) and passes both back here. D3/D4:
+    // the hash must be the hash AT the checkpoint height — the genesis
+    // checkpoint `(0, genesis hash)` is the consistent first run.
     let checkpoint = (
-        Height::from_consensus(1)?,
+        Height::from_consensus(0)?,
         genesis_block(NETWORK).block_hash(),
     );
 

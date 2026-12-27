@@ -1001,6 +1001,33 @@ async fn connect_and_subscribe(
 /// history fold (whose tail re-requests queued fetches). Header FACTS stay
 /// deferred (WI-3): the sweep's facts and `CaughtUp` precede every live-leg
 /// header fact. The gate's release is the ONLY exit that opens the live leg.
+/// The header-commit ceiling: the lowest confirming height still queued for
+/// in-run delivery. CM-FIX grok F6: never header-commit the checkpoint PAST
+/// a height that still has a queued re-fetch. CM-FIX (grok fix-series
+/// review 2026-12-27, minors): the cap ALSO covers deferred spend
+/// inspections (F10) — `CaughtUp` withholds on both queues, and a
+/// checkpoint committed past a still-deferred spend's height lets a
+/// reconnect re-subscribe past the spend forever. Mempool legs (height 0)
+/// have no confirming block to be jumped past, so they do not cap the
+/// commit.
+fn commit_ceiling(
+    retry_fetches: &HashMap<Txid, PendingFetch>,
+    deferred_spends: &HashMap<ElectrumScriptHash, Vec<(Txid, u32)>>,
+) -> Option<u32> {
+    retry_fetches
+        .values()
+        .map(|fetch| fetch.height)
+        .filter(|height| *height > 0)
+        .chain(
+            deferred_spends
+                .values()
+                .flatten()
+                .map(|&(_, height)| height)
+                .filter(|height| *height > 0),
+        )
+        .min()
+}
+
 async fn drain_withhold_step(
     state: &mut EventStream<'_>,
     driver: &mut FrigateWorker,
@@ -1155,16 +1182,11 @@ fn fold_headers(
         // so the fold's own commit logic scans only heights strictly below
         // the queued one; the true tip is restored immediately after (the
         // drain above already ran on it).
-        let queued_ceiling = state
-            .retry_fetches
-            .values()
-            .map(|fetch| fetch.height)
-            .filter(|height| *height > 0)
-            .min();
         // CM-FIX grok F6 (cap logic moved into the fold, CM-FIX F13: the
         // fold fields are no longer `pub`): never header-commit the
         // checkpoint PAST a height that still has a queued fetch — see
         // [`MonitorFold::commit_deep_observed_capped`].
+        let queued_ceiling = commit_ceiling(&state.retry_fetches, &state.deferred_spends);
         state.adapter.commit_deep_observed_capped(queued_ceiling);
         state.pending.push_back(MonitorEvent::Tip {
             height: Height::from_consensus(height).map_err(|e| {
@@ -1432,9 +1454,11 @@ async fn inspect_confirmed_entry(
             // observed tip — never a hardcoded 1.
             confirmation_depth: state.adapter.depth_of(confirmed_at),
         };
-        // D5: anchor the spend row at its block so a reorg of that
-        // block purges and re-derives it.
-        state.adapter.record_spend(&spend, confirmed_at);
+        // CM-FIX (grok fix-series review 2026-12-27, minors): the `Spent`
+        // owned row is recorded by the fold when the event LEAVES it —
+        // `on_spends` may still HOLD this spend (D-G/F5), and a row recorded
+        // here would claim a spend the consumer has not seen. The fold
+        // anchors the row at the spend's own observed block (D5).
         spends.push(spend);
     }
 
@@ -1589,6 +1613,114 @@ mod tests {
 
     fn outpoint(byte: u8, vout: u32) -> OutPoint {
         OutPoint::new(txid(byte), vout)
+    }
+
+    /// CM-FIX (grok fix-series review 2026-12-27, minors): the `Spent`
+    /// owned row is recorded when the spend EVENT leaves the fold — never
+    /// while the D-G/F5 gate still holds it (the consumer's owned set must
+    /// not claim a spend it has not been told about). The row anchors at
+    /// the spend's own block (D5) at release time.
+    #[test]
+    fn a_held_spend_records_its_spent_row_only_when_the_event_leaves_the_fold() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(2);
+        // The output is 1 deep at its own block — held; the next observation
+        // confirms it, so the spend is gated on its OWN block only (F5).
+        let held = adapter
+            .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        assert!(held.is_empty(), "the discovery is 1 deep — held");
+        let confirmed = adapter.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert_eq!(confirmed.len(), 1, "the discovery confirms at depth 2");
+
+        // The spend's own block (7) is 1 deep against tip 7 — held (F5).
+        let events = adapter.on_spends(vec![spend(1, 0, 2, 7)]);
+        assert!(
+            events.is_empty(),
+            "a shallow spend block holds the spend, got {events:?}"
+        );
+        assert!(
+            adapter
+                .owned_rows()
+                .iter()
+                .all(|row| row.state != OutputState::Spent),
+            "a held spend must not surface a `Spent` owned row before its event leaves the fold, got {:?}",
+            adapter.owned_rows()
+        );
+
+        // The tip advances past the spend block's depth: the release emits
+        // the `Spent` event and records the row anchored at block 7 (D5).
+        adapter
+            .observe_block(BlockLink {
+                height: 8,
+                hash: hash(8),
+                parent_hash: hash(7),
+            })
+            .expect("fresh height records");
+        let mut events = Vec::new();
+        adapter.release_held_spends(&mut events);
+        assert!(
+            matches!(events.last(), Some(MonitorEvent::Spent(_))),
+            "the deep spend block releases the held spend, got {events:?}"
+        );
+        let row = adapter
+            .owned_rows()
+            .iter()
+            .find(|row| row.state == OutputState::Spent && row.txid == txid(1))
+            .expect("the released spend records its owned row");
+        assert_eq!(row.block_height, 7, "the row anchors at the spend's own block (D5)");
+        assert_eq!(row.vout, 0);
+    }
+
+    /// CM-FIX (grok fix-series review 2026-12-27, minors): the header-commit
+    /// cap covers EVERY undelivered confirmed fact whose height a reconnect
+    /// must re-sweep — queued re-fetches (F6) AND deferred spend inspections
+    /// (F10). `CaughtUp` withholds on both queues; a checkpoint committed
+    /// past a still-deferred spend's height lets the reconnect re-subscribe
+    /// past the spend forever.
+    #[test]
+    fn the_header_commit_cap_covers_deferred_spend_heights() {
+        let retry: HashMap<Txid, PendingFetch> = HashMap::new();
+        // Deferred spends only: the cap is the deferred height.
+        let mut deferred: HashMap<ElectrumScriptHash, Vec<(Txid, u32)>> = HashMap::new();
+        deferred.insert(
+            ElectrumScriptHash::from(bitcoin::ScriptBuf::new().as_script()),
+            vec![(txid(3), 42)],
+        );
+        assert_eq!(
+            commit_ceiling(&retry, &deferred),
+            Some(42),
+            "a deferred spend's confirming height caps the header commit"
+        );
+
+        // The lowest queued height across BOTH queues wins.
+        let mut retry: HashMap<Txid, PendingFetch> = HashMap::new();
+        let sk = SecretKey::from_slice(&[7u8; 32]).expect("valid sk");
+        retry.insert(
+            txid(4),
+            PendingFetch {
+                tweak_key: PublicKey::from_secret_key(
+                    &bitcoin::secp256k1::Secp256k1::signing_only(),
+                    &sk,
+                ),
+                height: 40,
+            },
+        );
+        assert_eq!(
+            commit_ceiling(&retry, &deferred),
+            Some(40),
+            "the minimum across queued fetches and deferred spends caps the commit"
+        );
+
+        // A mempool leg (height 0) has no confirming block — it never caps.
+        let mut mempool_only: HashMap<ElectrumScriptHash, Vec<(Txid, u32)>> = HashMap::new();
+        mempool_only.insert(
+            ElectrumScriptHash::from(bitcoin::ScriptBuf::new().as_script()),
+            vec![(txid(5), 0)],
+        );
+        assert_eq!(
+            commit_ceiling(&HashMap::new(), &mempool_only),
+            None,
+            "mempool legs (height 0) do not cap the commit"
+        );
     }
 
     fn spend(byte: u8, vout: u32, spent_by: u8, block: u8) -> SpendEvent {

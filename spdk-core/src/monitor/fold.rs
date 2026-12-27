@@ -947,6 +947,14 @@ impl MonitorFold {
                 }
                 continue;
             }
+            // CM-FIX (grok fix-series review 2026-12-27, minors): the
+            // `Spent` owned row is recorded when the event LEAVES the fold —
+            // never while a gate may still hold it (the consumer's owned set
+            // must not claim a spend it has not been told about). The row
+            // anchors at the spend's own observed block (D5).
+            if let Some(height) = self.spend_block_height(&spend) {
+                self.record_spend(&spend, height);
+            }
             events.push(MonitorEvent::Spent(spend));
         }
         self.release_held_spends(&mut events);
@@ -966,13 +974,18 @@ impl MonitorFold {
     /// CM-FIX (grok review 2026-12-25 finding 5): D5 gate on the spend's
     /// OWN block — a spend is reportable only once its containing block is
     /// `depth` deep against the observed tip, exactly like the output's
-    /// confirmation. A spend with no observed block cannot be
-    /// depth-attested and passes the gate (the glue never folds one:
-    /// mempool spends never convert, CONTRACT rule 2).
+    /// confirmation. CM-FIX (grok fix-series review 2026-12-27, minors):
+    /// the gate FAILS CLOSED — a spend whose containing block hash was
+    /// never observed on this fold's data path cannot be depth-attested, so
+    /// it is HELD (never emitted at depth 1) until the block is observed
+    /// and deep. The production glue observes the spend header before
+    /// folding (`observe_history_block`); mempool spends never convert
+    /// (CONTRACT rule 2), so an unobserved hash is an invariant breach,
+    /// not a pass.
     fn spend_block_deep(&self, spend: &SpendEvent) -> bool {
         match self.spend_block_height(spend) {
             Some(height) => self.confirms(height),
-            None => true,
+            None => false,
         }
     }
 
@@ -1025,6 +1038,10 @@ impl MonitorFold {
                         .find(|(_, block_hash)| **block_hash == hash)
                 {
                     spend.confirmation_depth = self.depth_of(height);
+                    // CM-FIX (grok fix-series review 2026-12-27, minors):
+                    // the row leaves the fold WITH the event — anchored at
+                    // the spend's own block (D5).
+                    self.record_spend(&spend, height);
                 }
                 events.push(MonitorEvent::Spent(spend));
             } else {
@@ -1081,6 +1098,67 @@ mod tests {
             tweak: bitcoin::secp256k1::Scalar::ONE,
             label: None,
         }
+    }
+
+    /// CM-FIX (grok fix-series review 2026-12-27, minors): the spend depth
+    /// gate FAILS CLOSED — a spend whose containing block hash has never
+    /// been observed on this fold's data path cannot be depth-attested, so
+    /// it is HELD (never emitted at depth 1). It releases once its block is
+    /// observed and deep, like any other held spend.
+    #[test]
+    fn a_spend_whose_block_is_unobserved_is_held_until_its_block_is_observed_and_deep() {
+        let mut fold = MonitorFold::new((h(5), hash(5))).with_confirm_depth(2);
+        // The output is 1 deep at the fold of its own block — held; the next
+        // observation makes it deep and confirms it, so the spend below is
+        // gated on its OWN block only (F5).
+        let held = fold.on_sweep_discovery(&discovery(
+            6,
+            Some(hash(6)),
+            vec![(txid(1), 0, discovered())],
+        ));
+        assert!(held.is_empty(), "the discovery is 1 deep — held");
+        let confirmed = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert_eq!(confirmed.len(), 1, "the discovery confirms at depth 2");
+
+        // The spend's block hash was NEVER observed: fail closed — hold.
+        let spend = SpendEvent {
+            spent_outpoint: OutPoint::new(txid(1), 0),
+            spent_by: txid(2),
+            block_hash: Some(hash(9)),
+            confirmation_depth: 1,
+        };
+        let events = fold.on_spends(vec![spend]);
+        assert!(
+            events.is_empty(),
+            "an unobserved spend block must fail the gate closed, got {events:?}"
+        );
+        assert_eq!(
+            fold.pending_spends.len(),
+            1,
+            "the spend waits in the hold buffer"
+        );
+
+        // The spend block is observed (advancing the tip) and becomes deep:
+        // the held spend releases with truthful depth.
+        fold.observe_block(BlockLink {
+            height: 9,
+            hash: hash(9),
+            parent_hash: hash(8),
+        })
+        .expect("fresh height records");
+        fold.observe_block(BlockLink {
+            height: 10,
+            hash: hash(10),
+            parent_hash: hash(9),
+        })
+        .expect("fresh height records");
+        let mut events = Vec::new();
+        fold.release_held_spends(&mut events);
+        assert!(
+            matches!(events.last(), Some(MonitorEvent::Spent(_))),
+            "the observed, deep spend block releases the held spend, got {events:?}"
+        );
+        assert_eq!(fold.pending_spends.len(), 0, "the hold buffer drains");
     }
 
     fn spend(byte: u8, vout: u32, spent_by: u8, block: u8) -> SpendEvent {

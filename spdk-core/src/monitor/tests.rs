@@ -587,6 +587,74 @@ fn session_with_suspended_zero_match_gate_survives_long_empty_sweeps() {
     );
 }
 
+/// CM-FIX (grok fix-series review 2026-12-27, minors): the birth D-J
+/// suspension ENDS when the birth sweep reaches the tip — the gate re-arms
+/// at the sweep's `CaughtUp`, so a later tick's FIRST-OBSERVED empty growth
+/// is graded again (a long-lived birth session must not leave the graded
+/// signal off forever).
+#[test]
+fn session_birth_suspension_re_arms_after_the_sweep_reaches_the_tip() {
+    // Tick 1: the birth sweep 1..=200, all empty — the suspended gate
+    // must survive it.
+    let tick1: Vec<Result<BlockDataBundle, ChainError>> = (1..=200u32)
+        .map(|height| {
+            Ok(bundle(
+                height,
+                u8::try_from(height).expect("fits"),
+                vec![],
+                vec![],
+            ))
+        })
+        .collect();
+    // Tick 2: the chain advanced 200 -> 346 and every new block is empty —
+    // the RE-ARMED gate grades the first-observed empty stretch and
+    // escalates past the tip-delta limit.
+    let tick2: Vec<Result<BlockDataBundle, ChainError>> = (201..=346u32)
+        .map(|height| {
+            Ok(bundle(
+                height,
+                u8::try_from(height % 256).expect("fits"),
+                vec![],
+                vec![],
+            ))
+        })
+        .collect();
+    let mut session = MonitorSession::new(
+        TickingCore {
+            caps: CapabilitySet::none(),
+            tips: Mutex::new(vec![
+                Some((
+                    Height::from_consensus(200).expect("valid"),
+                    BlockHash::from_byte_array([200; 32]),
+                )),
+                Some((
+                    Height::from_consensus(346).expect("valid"),
+                    BlockHash::from_byte_array([250; 32]),
+                )),
+            ]),
+            batches: Mutex::new(vec![tick1, tick2]),
+        },
+        (Height::from_consensus(0).expect("valid"), dummy_hash()),
+    )
+    .with_zero_match_suspended();
+    session.startup_sweep().expect("sweep gate");
+
+    let first = collect(&mut session);
+    assert!(
+        first.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
+        "the birth sweep's empty history must not trip the suspended gate, got {first:?}"
+    );
+    let second = collect(&mut session);
+    assert!(
+        matches!(
+            second.last(),
+            Some(MonitorEvent::Disconnected(ChainError::Consistency { .. }))
+        ),
+        "after the birth sweep reached the tip the gate re-arms: the new empty \
+         stretch escalates to a fact, got {second:?}"
+    );
+}
+
 /// D-J graded signal: a match resets the zero-match stretch, so empty
 /// stretches that never exceed the limit within one grade window stay clean.
 #[test]

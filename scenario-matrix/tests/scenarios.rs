@@ -2752,21 +2752,31 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
         // checkpoint through the FULL index (rule 5), then the live tick
         // folds the cut-through deltas of the same blocks through the SAME
         // session fold and reports the new tip as a fact.
-        let tip_fact = loop {
-            match next_stream_event(&mut events).await {
-                MonitorEvent::Tip { height, block_hash } => break (height, block_hash),
-                MonitorEvent::Extension(_) | MonitorEvent::CaughtUp => {}
-                other => panic!("unexpected event on the live tick, got {other:?}"),
+        // CM-FIX (grok fix-series review 2026-12-27, minors): drain through
+        // the LIVE tip. The first `Tip` is the pull leg's fact (the
+        // re-sweep's last served bundle); the live fold of the same window's
+        // cut-through deltas runs after `CaughtUp` and must dedupe against
+        // the pull truth (exactly-once, D-I) before the live `Tip` closes
+        // the tick.
+        let mut tips: Vec<(bitcoin::absolute::Height, bitcoin::BlockHash)> = Vec::new();
+        loop {
+            match tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events)).await {
+                Ok(Some(MonitorEvent::Tip { height, block_hash })) => {
+                    tips.push((height, block_hash));
+                }
+                Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+                Ok(Some(other)) => panic!("unexpected event on the live tick, got {other:?}"),
+                Ok(None) => break,
+                Err(elapsed) => panic!("liveness timeout on the live tick ({elapsed})"),
             }
-        };
+        }
         assert_eq!(
-            tip_fact,
-            (height(12), derived_hash(0xDD, 12)),
-            "the advanced tip is reported as a fact"
-        );
-        assert!(
-            next_monitor_event(&mut events).await.is_none(),
-            "the quiet tick ends the stream"
+            tips.as_slice(),
+            &[
+                (height(12), derived_hash(0xDD, 12)),
+                (height(12), derived_hash(0xDD, 12)),
+            ],
+            "the pull leg's Tip fact AND the live leg's Tip fact both close the tick — the live fold ran and deduped against the pull truth, got {tips:?}"
         );
     }
     let (mut index_hits, mut cut_hits) = fixture.flavor_hits();
@@ -2914,28 +2924,35 @@ async fn s7b_blindbit_session_tail_confirms_on_the_same_session() {
     let tip_fact: (bitcoin::absolute::Height, bitcoin::BlockHash);
     {
         let mut confirmed_acc: Vec<spdk_core::monitor::OutputEvent> = Vec::new();
+        let mut tips: Vec<(bitcoin::absolute::Height, bitcoin::BlockHash)> = Vec::new();
         let mut events = session.events().expect("second tick");
-        // The Tip fact is the tick's LAST event — read the raw stream
-        // (next_monitor_event filters stream facts out) and stop on it.
+        // CM-FIX (grok fix-series review 2026-12-27, minors): drain through
+        // the LIVE tip — the first `Tip` is the pull leg's fact (the
+        // re-sweep of the uncommitted window); the live fold of the same
+        // window's cut-through deltas runs after `CaughtUp` and must dedupe
+        // against the pull truth (exactly-once) before the live `Tip`
+        // closes the tick.
         loop {
-            let event = tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
-                .await
-                .expect("liveness timeout (fixture misbehaved)")
-                .expect("the advance tick stream ended before its tip fact");
-            match event {
-                MonitorEvent::Confirmed(out) => confirmed_acc.push(out),
-                MonitorEvent::Tip {
-                    height,
-                    block_hash,
-                } => {
-                    tip_fact = (height, block_hash);
-                    break;
+            match tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events)).await {
+                Ok(Some(MonitorEvent::Confirmed(out))) => confirmed_acc.push(out),
+                Ok(Some(MonitorEvent::Tip { height, block_hash })) => {
+                    tips.push((height, block_hash));
                 }
-                MonitorEvent::Extension(_) | MonitorEvent::CaughtUp => {}
-                other => panic!("unexpected event on the advance tick, got {other:?}"),
+                Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+                Ok(Some(other)) => panic!("unexpected event on the advance tick, got {other:?}"),
+                Ok(None) => break,
+                Err(elapsed) => panic!(
+                    "timed out waiting for the advance tick ({elapsed}); confirmed {confirmed_acc:?}, tips {tips:?}"
+                ),
             }
         }
         confirmed = confirmed_acc;
+        tip_fact = *tips.last().expect("the advance tick reports its tip fact");
+        assert_eq!(
+            tips.len(),
+            2,
+            "the pull leg AND the live leg each report the advanced tip — the live fold ran and deduped against the pull truth, got {tips:?}"
+        );
     }
     assert_eq!(
         confirmed.len(),

@@ -90,5 +90,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        // D-H is consumer cadence: a quiet tick ends the stream instantly —
+        // wait between ticks instead of busy-looping the server (CM-FIX,
+        // grok fix-series review 2026-12-27 minors).
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }

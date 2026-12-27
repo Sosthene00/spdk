@@ -32,7 +32,7 @@ bitcoin = { version = "0.32.8", features = ["serde", "rand", "base64"] }
 miniscript = "13.0.0"
 bitcoin_hashes = "0.14.101"
 rayon = "1.10.0"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 # ring only (no aws_lc_rs): reqwest already enables rustls/ring; a second
 # provider feature would make rustls::ClientConfig::builder() panic on
 # provider ambiguity.

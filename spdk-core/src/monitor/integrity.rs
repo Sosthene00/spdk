@@ -164,7 +164,10 @@ pub fn probe_chain_identity(
 /// payment for the wallet), so the cumulative gate would false-trip long
 /// before the sweep reaches the tip. A suspended gate records nothing and
 /// never hard-fails; the backend's per-block capability cross-check still
-/// refuses a lying backend. Resume sessions keep the gate armed.
+/// refuses a lying backend. Resume sessions keep the gate armed. The
+/// suspension is SCOPED to the birth sweep (CM-FIX, grok fix-series review
+/// 2026-12-27 minors): the session re-arms the gate when a pull sweep
+/// reports `CaughtUp` — see [`ZeroMatchGate::rearm`].
 #[derive(Debug)]
 pub struct ZeroMatchGate {
     tracker: ZeroMatchTracker,
@@ -196,6 +199,16 @@ impl ZeroMatchGate {
     #[must_use]
     pub const fn is_suspended(&self) -> bool {
         self.suspended
+    }
+
+    /// CM-FIX (grok fix-series review 2026-12-27, minors): re-arm the graded
+    /// signal — a birth sweep's suspension ends when the sweep reaches the
+    /// tip (the session re-arms the gate when a pull sweep reports
+    /// `CaughtUp`), so later FIRST-OBSERVED empty growth is graded again.
+    /// The tracker records nothing while suspended, so the graded signal
+    /// restarts clean.
+    pub const fn rearm(&mut self) {
+        self.suspended = false;
     }
 
     /// Record an empty range; `Ok(Warn)` while inside the limit,

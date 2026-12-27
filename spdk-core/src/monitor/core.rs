@@ -258,7 +258,11 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
     /// before the sweep reaches the tip. A suspended gate records nothing
     /// and never hard-fails; empty-but-valid data is still refused by the
     /// backend's per-block capability cross-check. Resume sessions keep the
-    /// gate armed (the default).
+    /// gate armed (the default). The suspension is SCOPED to the birth
+    /// sweep (CM-FIX, grok fix-series review 2026-12-27 minors): the
+    /// session re-arms the gate when a pull sweep reports `CaughtUp`, so a
+    /// long-lived birth session still grades first-observed empty growth
+    /// after catch-up.
     #[must_use]
     pub const fn with_zero_match_suspended(mut self) -> Self {
         self.zero_match.suspend();
@@ -643,6 +647,13 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             // the backend's reported completion — after the
                             // last sweep-derived fact, BEFORE the live leg's
                             // opening `Extension` fact.
+                            // CM-FIX (grok fix-series review 2026-12-27,
+                            // minors): a birth sweep's D-J suspension ends
+                            // HERE — the sweep reached the tip, so later
+                            // ticks' first-observed empty growth is graded
+                            // again (the tracker recorded nothing while
+                            // suspended, so the signal restarts clean).
+                            zero_match.rearm();
                             let mut events = Vec::new();
                             if let Some((height, block_hash)) = tip {
                                 events.push(MonitorEvent::Tip { height, block_hash });
