@@ -46,13 +46,13 @@ use futures::lock::Mutex as AsyncMutex;
 use futures::stream::{Stream, unfold};
 use log::{info, warn};
 use silentpayments::receiving::Receiver as SpReceiver;
+#[cfg(test)]
+use spdk_core::monitor::BlockDataBundle;
 pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
     BackendExtension, CapabilitySet, ChainError, ChainMonitor, MonitorEvent, MonitorFold,
     SpendEvent, probe_chain_identity,
 };
-#[cfg(test)]
-use spdk_core::monitor::BlockDataBundle;
 use spdk_core::scanner::DiscoveredOutput;
 
 use chain_correctness::continuity::BlockLink;
@@ -369,6 +369,8 @@ impl ChainMonitor for FrigateMonitor {
             deferred_spends: HashMap::new(),
             retry_fetches: HashMap::new(),
             deferred_headers: Vec::new(),
+            connect_tip: None,
+            progress_complete: false,
             // D1 provenance: the stream opens on the pull sweep, so the
             // first item is the extension fact with `via_push_stream = false`
             // (pull is truth); the leg switch to the push stream re-tags.
@@ -423,6 +425,13 @@ struct EventStream<'a> {
     /// live leg — the sweep's facts (and `CaughtUp`) precede them, and the
     /// sweep's folds are not interleaved with tip advances it re-derives.
     deferred_headers: Vec<(u32, bitcoin::block::Header)>,
+    /// CM-FIX grok fix-series review 2026-12-27 (Major 1): the connect-time
+    /// tip report, kept for the F3 settle when the withheld readiness
+    /// releases ([`release_or_withhold`]) — possibly many notifications later.
+    connect_tip: Option<(u32, BlockHash)>,
+    /// The pull sweep's history fold reached progress 1.0; from here on
+    /// [`run_sweep`] steps drain the withhold instead of re-subscribing.
+    progress_complete: bool,
     pending: VecDeque<MonitorEvent>,
     phase: Phase,
 }
@@ -450,7 +459,7 @@ async fn next_event(
         match state.phase {
             Phase::Done => return None,
             Phase::Sweep => match run_sweep(state, driver).await {
-                Ok(()) => {
+                Ok(SweepOutcome::Released) => {
                     // Tag the leg switch on the unified surface (D1):
                     // everything from here on is served by the adapted push
                     // leg — `via_push_stream = true`.
@@ -465,6 +474,15 @@ async fn next_event(
                         continue;
                     }
                     state.phase = Phase::Live;
+                }
+                Ok(SweepOutcome::Withheld) => {
+                    // CM-FIX grok fix-series review 2026-12-27 (Major 1 — F6
+                    // residual): readiness is withheld — the sweep phase
+                    // STAYS open. The facts folded so far flush to the
+                    // consumer; the next [`Phase::Sweep`] step drains the
+                    // withhold ([`drain_withhold_step`]) instead of
+                    // re-subscribing. The live leg does not open before
+                    // `CaughtUp` (CONTRACT rule 11).
                 }
                 Err(fact) => {
                     state.pending.push_back(fact);
@@ -580,7 +598,7 @@ async fn fold_single_history_entry(
             // queue.
             state.retry_fetches.remove(&tx_hash);
             full_tx
-        },
+        }
         Ok(Err(e)) => {
             let failures = state.client.total_tx_fetch_failures();
             if failures > MAX_TX_FETCH_FAILURES {
@@ -600,19 +618,15 @@ async fn fold_single_history_entry(
             return Ok(());
         }
     };
-    let discovered = match process_outputs(
-        &full_tx.tx,
-        &state.b_scan,
-        &state.sp_receiver,
-        &tweak_key,
-    ) {
-        Ok(discovered) => discovered,
-        Err(e) => {
-            return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
-                detail: format!("transaction {tx_hash} could not be processed: {e}"),
-            }));
-        }
-    };
+    let discovered =
+        match process_outputs(&full_tx.tx, &state.b_scan, &state.sp_receiver, &tweak_key) {
+            Ok(discovered) => discovered,
+            Err(e) => {
+                return Err(FrigateAdapter::disconnected(ChainError::SweepFailed {
+                    detail: format!("transaction {tx_hash} could not be processed: {e}"),
+                }));
+            }
+        };
 
     // Subscribe the discovered scripts (confirmed AND mempool candidates —
     // WI-4/t2 parity: only the script history surface can convert a
@@ -713,7 +727,9 @@ async fn retry_pending_fetches(
 /// scanner's retry-before-CaughtUp rule). Withhold `CaughtUp` while the
 /// queue drains; a budget-exhausted queue is not readiness either — it is a
 /// broken connection (N5's terminal semantics). `false` = withhold (the
-/// fetches retry on later history legs), `Err` = terminal fact.
+/// sweep phase STAYS OPEN while the queues drain — the fetches retry on
+/// later history, header and scripthash legs; see [`run_sweep`]), `Err` =
+/// terminal fact.
 fn caught_up_gate(state: &EventStream<'_>) -> Result<bool, MonitorEvent> {
     // CM-FIX grok F10: a deferred spend-path inspection is the SAME kind of
     // pending work as a queued re-fetch — its memo was never recorded, so
@@ -732,7 +748,7 @@ fn caught_up_gate(state: &EventStream<'_>) -> Result<bool, MonitorEvent> {
         }));
     }
     warn!(
-        "pull sweep complete with {} queued re-fetch(es) and {} deferred spend inspection(s) — `CaughtUp` withheld until they drain",
+        "pull sweep complete with {} queued re-fetch(es) and {} deferred spend inspection(s) — `CaughtUp` withheld; the sweep phase stays open until they drain",
         state.retry_fetches.len(),
         state.deferred_spends.values().map(Vec::len).sum::<usize>(),
     );
@@ -745,7 +761,7 @@ fn caught_up_gate(state: &EventStream<'_>) -> Result<bool, MonitorEvent> {
 async fn run_sweep(
     state: &mut EventStream<'_>,
     driver: &mut FrigateWorker,
-) -> Result<(), MonitorEvent> {
+) -> Result<SweepOutcome, MonitorEvent> {
     // WI-3 header leg: subscribe to headers at every stream open. The tip
     // report is a D3 data-path observation — its hash anchors later
     // header-leg checkpoint commits — and the `Tip` fact (D-E) opens the
@@ -753,6 +769,149 @@ async fn run_sweep(
     // tip that jumps the observed view (the monitor was offline) is
     // re-derived by this very sweep, and advancing depth on the jump would
     // confirm un-re-derived heights prematurely (D5).
+    // CM-FIX grok fix-series review 2026-12-27 (Major 1 — F6 residual): the
+    // sweep phase stays OPEN while readiness is withheld. `CaughtUp` is a
+    // readiness FACT (CONTRACT rule 11): a sweep that completes with queued
+    // re-fetches or deferred spend inspections must not open the live leg,
+    // or the withhold latches for the stream's life — nothing in Phase::Live
+    // re-checks the gate, so `CaughtUp` never arrives and the F3 settle of
+    // the connect tip never runs. The gate check below ends this function
+    // either way: [`SweepOutcome::Released`] opens the live leg;
+    // [`SweepOutcome::Withheld`] keeps the sweep phase open and flushes the
+    // facts folded so far — the next step ([`drain_withhold_step`]) keeps
+    // folding notifications and retrying the queues WITHOUT re-subscribing.
+    if state.progress_complete {
+        return drain_withhold_step(state, driver).await;
+    }
+
+    connect_and_subscribe(state, driver).await?;
+
+    // CM-FIX grok fix-series review 2026-12-27 (Major 1 — F6 residual): the
+    // sweep phase stays OPEN while readiness is withheld. `CaughtUp` is a
+    // readiness FACT (CONTRACT rule 11): a sweep that completes with queued
+    // re-fetches or deferred spend inspections must not open the live leg,
+    // or the withhold latches for the stream's life — nothing in Phase::Live
+    // re-checks the gate, so `CaughtUp` never arrives and the F3 settle of
+    // the connect tip never runs. The loop keeps folding notifications after
+    // progress 1.0: a header notification triggers the queued re-fetches
+    // (scanner.rs header-retry parity — headers arrive on every new block
+    // even with no wallet activity) and a script-hash notification
+    // re-inspects the script's deferred spends, so the queues drain without
+    // a reconnect; once they drain, the held-open sweep releases `CaughtUp`,
+    // settles the connect tip, and only then returns (the live leg opens).
+    // A queue that cannot drain trips the N5 budget and surfaces as the
+    // terminal `Disconnected` fact (rule 4).
+    loop {
+        let notification = match drive(driver, state.client.events.next())
+            .await
+            .map_err(|err| io_lost(&err))?
+        {
+            Some(Event::Notification(notification)) => notification,
+            Some(_) => continue,
+            None => {
+                return Err(FrigateAdapter::disconnected(ChainError::ConnectionLost {
+                    detail: "event stream closed during the pull sweep".to_owned(),
+                }));
+            }
+        };
+        match notification {
+            Notification::SpSubscribe(notification) => {
+                fold_history(state, driver, &notification.history).await?;
+                if notification.progress >= 1.0 {
+                    state.progress_complete = true;
+                    // Pull-is-truth (CONTRACT rule 5): the sweep inspects the
+                    // script-history pull surface itself instead of waiting
+                    // for a script-hash push to trigger the inspection — a
+                    // dropped push can never leave the consumer stale across
+                    // a re-sweep that completes (progress 1.0). A sweep that
+                    // dies early reports its Disconnected fact (rule 4); the
+                    // reconnect re-sweep re-derives everything. Spends are
+                    // folded AFTER the discoveries so Confirmed-before-Spent
+                    // ordering holds (CONTRACT rule 1).
+                    for script_hash in state.tracked_scripts.keys().copied().collect::<Vec<_>>() {
+                        let spends = confirmed_spends(state, driver, script_hash).await?;
+                        let events = state.adapter.on_spends(spends);
+                        state.pending.extend(events);
+                    }
+                    info!("pull sweep from checkpoint complete");
+                    // D-E (WI-3): the history fold is done. `CaughtUp` is a
+                    // readiness FACT after the last sweep-derived fact,
+                    // before the live leg's opening `Extension` fact;
+                    // terminality and recovery stay consumer policy (D6).
+                    // CM-FIX grok F6: readiness is gated on the N5 re-fetch
+                    // queue — see [`caught_up_gate`]. A withhold returns
+                    // [`SweepOutcome::Withheld`] here: the sweep phase stays
+                    // open and [`drain_withhold_step`] drains the queues.
+                    return release_or_withhold(state);
+                }
+            }
+            Notification::Header(header) => {
+                // WI-3: a header notification that races the sweep is
+                // deferred to the live leg — the sweep's own facts (and
+                // `CaughtUp`) must precede every live-leg header fact, and
+                // the sweep's folds must not be interleaved with tip
+                // advances they are about to re-derive.
+                state
+                    .deferred_headers
+                    .push((header.height(), *header.header()));
+            }
+            Notification::ScriptHash(_) | Notification::Unknown(_) => {}
+        }
+    }
+}
+
+/// Outcome of one [`run_sweep`] step: [`SweepOutcome::Released`] emitted
+/// `CaughtUp` (the caller opens the live leg); [`SweepOutcome::Withheld`]
+/// leaves readiness withheld — the caller stays in the sweep phase, flushes
+/// `pending`, and the next step drains the withhold.
+enum SweepOutcome {
+    Released,
+    Withheld,
+}
+
+/// CM-FIX grok F6 release point: check [`caught_up_gate`] once the sweep's
+/// history fold is done. On a drained queue, emit `CaughtUp` and settle the
+/// connect tip (the F3 settle — an already-deep held discovery confirms with
+/// NO further header, and the drain releases its held spends); on a withhold,
+/// report [`SweepOutcome::Withheld`] so the sweep phase stays open; a
+/// budget-exhausted queue returns the terminal fact.
+fn release_or_withhold(state: &mut EventStream<'_>) -> Result<SweepOutcome, MonitorEvent> {
+    match caught_up_gate(state) {
+        Ok(true) => {
+            state.pending.push_back(MonitorEvent::CaughtUp);
+            let (tip_height, tip_hash) = state
+                .connect_tip
+                .expect("connect tip observed before the readiness gate");
+            // CM-FIX (grok review 2026-12-25 finding 3): the
+            // sweep is complete — the observed connect tip is
+            // now a data-path fact and settles the depth
+            // buffer from the connect tip alone: an
+            // already-deep held discovery confirms with NO
+            // further header (the quiet-chain case), and the
+            // drain releases its held spends (finding 4).
+            let drained = state.adapter.settle_connect_tip(tip_height, tip_hash);
+            state.pending.extend(drained);
+            Ok(SweepOutcome::Released)
+        }
+        Ok(false) => Ok(SweepOutcome::Withheld),
+        Err(fact) => Err(fact),
+    }
+}
+
+/// CM-FIX grok fix-series review 2026-12-27 (Major 1 — F6 residual): the
+/// connect-time subscriptions of the pull sweep, extracted from
+/// [`run_sweep`]. The tip report is a D3 data-path observation — its hash
+/// anchors later header-leg checkpoint commits — and the `Tip` fact (D-E)
+/// opens the stream's facts. The reported tip does NOT advance the depth
+/// tip: a tip that jumps the observed view (the monitor was offline) is
+/// re-derived by this very sweep, and advancing depth on the jump would
+/// confirm un-re-derived heights prematurely (D5). The connect tip is kept
+/// on the stream for the F3 settle when the withheld readiness releases
+/// ([`release_or_withhold`]) — possibly many notifications later.
+async fn connect_and_subscribe(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+) -> Result<(), MonitorEvent> {
     let tip = drive(driver, state.client.subscribe_header())
         .await
         .map_err(|err| io_lost(&err))?
@@ -769,13 +928,20 @@ async fn run_sweep(
     let tip_hash = tip.header.block_hash();
     if let Err(e) = state.adapter.observe_tip(tip.height, tip_hash) {
         return Err(FrigateAdapter::disconnected(ChainError::Consistency {
-            detail: format!("connect-tip continuity check failed at height {}: {e}", tip.height),
+            detail: format!(
+                "connect-tip continuity check failed at height {}: {e}",
+                tip.height
+            ),
         }));
     }
     state.pending.push_back(MonitorEvent::Tip {
         height: tip_height,
         block_hash: tip_hash,
     });
+    // CM-FIX grok fix-series review 2026-12-27 (Major 1): the connect tip is
+    // kept on the stream for the F3 settle when the withheld readiness
+    // releases ([`release_or_withhold`]) — possibly many notifications later.
+    state.connect_tip = Some((tip.height, tip_hash));
 
     let subscribe_params = request::SpSubscribe {
         scan_priv_key: state.b_scan,
@@ -821,75 +987,76 @@ async fn run_sweep(
             Ok(Ok(_)) => {}
         }
     }
+    Ok(())
 
-    loop {
-        match drive(driver, state.client.events.next())
-            .await
-            .map_err(|err| io_lost(&err))?
-        {
-            Some(Event::Notification(Notification::SpSubscribe(notification))) => {
-                fold_history(state, driver, &notification.history).await?;
-                if notification.progress >= 1.0 {
-                    // Pull-is-truth (CONTRACT rule 5): the sweep inspects the
-                    // script-history pull surface itself instead of waiting
-                    // for a script-hash push to trigger the inspection — a
-                    // dropped push can never leave the consumer stale across
-                    // a re-sweep that completes (progress 1.0). A sweep that
-                    // dies early reports its Disconnected fact (rule 4); the
-                    // reconnect re-sweep re-derives everything. Spends are
-                    // folded AFTER the discoveries so Confirmed-before-Spent
-                    // ordering holds (CONTRACT rule 1).
-                    for script_hash in state.tracked_scripts.keys().copied().collect::<Vec<_>>() {
-                        let spends = confirmed_spends(state, driver, script_hash).await?;
-                        let events = state.adapter.on_spends(spends);
-                        state.pending.extend(events);
-                    }
-                    info!("pull sweep from checkpoint complete");
-                    // D-E (WI-3): the sweep ended — the history fold is done
-                    // and the stream is live. `CaughtUp` is a readiness FACT
-                    // after the last sweep-derived fact, before the live
-                    // leg's opening `Extension` fact; terminality and
-                    // recovery stay consumer policy (D6). CM-FIX grok F6:
-                    // readiness is gated on the N5 re-fetch queue — see
-                    // [`caught_up_gate`].
-                    match caught_up_gate(state) {
-                        Ok(true) => {
-                            state.pending.push_back(MonitorEvent::CaughtUp);
-                            // CM-FIX (grok review 2026-12-25 finding 3): the
-                            // sweep is complete — the observed connect tip is
-                            // now a data-path fact and settles the depth
-                            // buffer from the connect tip alone: an
-                            // already-deep held discovery confirms with NO
-                            // further header (the quiet-chain case), and the
-                            // drain releases its held spends (finding 4).
-                            let drained =
-                                state.adapter.settle_connect_tip(tip.height, tip_hash);
-                            state.pending.extend(drained);
-                        }
-                        Ok(false) => {}
-                        Err(fact) => return Err(fact),
-                    }
-                    return Ok(());
-                }
-            }
-            Some(Event::Notification(Notification::Header(header))) => {
-                // WI-3: a header notification that races the sweep is
-                // deferred to the live leg — the sweep's own facts (and
-                // `CaughtUp`) must precede every live-leg header fact, and
-                // the sweep's folds must not be interleaved with tip
-                // advances they are about to re-derive.
-                state
-                    .deferred_headers
-                    .push((header.height(), *header.header()));
-            }
-            Some(_) => {}
-            None => {
-                return Err(FrigateAdapter::disconnected(ChainError::ConnectionLost {
-                    detail: "event stream closed during the pull sweep".to_owned(),
-                }));
-            }
-        }
+}
+
+/// One step of the held-open sweep while readiness is withheld (CM-FIX grok
+/// fix-series review 2026-12-27, Major 1 — F6 residual): fold ONE
+/// notification and re-check the gate, so the withhold cannot latch for the
+/// stream's life. A header notification triggers the queued re-fetches
+/// (`scanner.rs` `on_header` parity — headers arrive on every new block even
+/// with no wallet activity); a script-hash notification re-inspects the
+/// script's deferred spends (N5); a silent-payments history delta re-runs the
+/// history fold (whose tail re-requests queued fetches). Header FACTS stay
+/// deferred (WI-3): the sweep's facts and `CaughtUp` precede every live-leg
+/// header fact. The gate's release is the ONLY exit that opens the live leg.
+async fn drain_withhold_step(
+    state: &mut EventStream<'_>,
+    driver: &mut FrigateWorker,
+) -> Result<SweepOutcome, MonitorEvent> {
+    // CM-FIX grok fix-series review 2026-12-27 (Major 1 — F6 residual): the
+    // racing headers the sweep already consumed sit in `deferred_headers` —
+    // their FACTS stay deferred to the live leg (WI-3), but they are still
+    // the retry trigger (scanner.rs on_header parity): step the withhold
+    // drain on them WITHOUT waiting for a new notification, so a withhold
+    // entered with no further wire traffic still drains (a backend pushes
+    // headers alongside the subscribe response and per block — the drain
+    // must not depend on a push arriving after the withhold began). Each
+    // step performs one real re-request pass: failed entries re-queue and
+    // the failure budget grows toward its terminal trip, succeeded entries
+    // drain the queue toward the release — no spin without progress. A
+    // withhold that rests only on `deferred_spends` still waits for a real
+    // script-hash notification (only that leg can drain it).
+    if !state.deferred_headers.is_empty() && !state.retry_fetches.is_empty() {
+        retry_pending_fetches(state, driver).await?;
+        return release_or_withhold(state);
     }
+    let notification = match drive(driver, state.client.events.next())
+        .await
+        .map_err(|err| io_lost(&err))?
+    {
+        Some(Event::Notification(notification)) => notification,
+        Some(_) => return release_or_withhold(state),
+        None => {
+            return Err(FrigateAdapter::disconnected(ChainError::ConnectionLost {
+                detail: "event stream closed during the pull sweep".to_owned(),
+            }));
+        }
+    };
+    match notification {
+        Notification::SpSubscribe(notification) => {
+            fold_history(state, driver, &notification.history).await?;
+        }
+        Notification::Header(header) => {
+            // Periodic retry trigger (scanner.rs on_header parity): the
+            // queued re-fetches are re-requested without waiting for the
+            // next silent-payment event.
+            retry_pending_fetches(state, driver).await?;
+            state
+                .deferred_headers
+                .push((header.height(), *header.header()));
+        }
+        Notification::ScriptHash(sh) => {
+            // The inspection drains this script's deferred spend-path
+            // entries (N5), mirroring the live leg's handling.
+            let spends = confirmed_spends(state, driver, sh.script_hash()).await?;
+            let events = state.adapter.on_spends(spends);
+            state.pending.extend(events);
+        }
+        Notification::Unknown(_) => {}
+    }
+    release_or_withhold(state)
 }
 
 /// One step of the live push leg (the optimization): map silent-payments
@@ -1460,20 +1627,29 @@ mod tests {
 
         // Below the checkpoint: already reflected in it, never re-emitted.
         assert_eq!(
-            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(2), 0, discovered())])),
+            adapter.on_sweep_discovery(&discovery(
+                4,
+                Some(hash(4)),
+                vec![(txid(2), 0, discovered())]
+            )),
             []
         );
         assert_eq!(adapter.checkpoint(), (h(5), hash(5)), "no regression");
 
         // Re-delivered history is idempotent (no duplicate Confirmed).
         assert_eq!(
-            adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0, discovered())])),
+            adapter.on_sweep_discovery(&discovery(
+                5,
+                Some(hash(5)),
+                vec![(txid(1), 0, discovered())]
+            )),
             []
         );
 
         // A confirmed height without a backend-attested hash reports a fact
         // and emits nothing (D3/D4).
-        let events = adapter.on_sweep_discovery(&discovery(6, None, vec![(txid(3), 0, discovered())]));
+        let events =
+            adapter.on_sweep_discovery(&discovery(6, None, vec![(txid(3), 0, discovered())]));
         assert!(
             matches!(
                 &events[0],
@@ -1495,18 +1671,30 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
 
         assert_eq!(
-            adapter.on_sweep_discovery(&discovery(4, Some(hash(4)), vec![(txid(1), 0, discovered())])),
+            adapter.on_sweep_discovery(&discovery(
+                4,
+                Some(hash(4)),
+                vec![(txid(1), 0, discovered())]
+            )),
             []
         );
         assert_eq!(adapter.checkpoint(), (h(5), hash(5)));
 
-        let events = adapter.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(2), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            5,
+            Some(hash(5)),
+            vec![(txid(2), 0, discovered())],
+        ));
         assert!(matches!(
             &events[0],
             MonitorEvent::Confirmed(output) if output.txid == txid(2) && output.block_hash == Some(hash(5))
         ));
 
-        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(3), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            6,
+            Some(hash(6)),
+            vec![(txid(3), 0, discovered())],
+        ));
         assert!(matches!(
             &events[0],
             MonitorEvent::Confirmed(output) if output.txid == txid(3) && output.block_hash == Some(hash(6))
@@ -1522,12 +1710,11 @@ mod tests {
     fn height0_discoveries_are_candidates_only() {
         let mut adapter = FrigateAdapter::new((h(1), hash(1))).with_confirm_depth(1);
 
-        let events =
-            adapter.on_sweep_discovery(&discovery(
-                0,
-                None,
-                vec![(txid(1), 0, discovered()), (txid(1), 0, discovered())],
-            ));
+        let events = adapter.on_sweep_discovery(&discovery(
+            0,
+            None,
+            vec![(txid(1), 0, discovered()), (txid(1), 0, discovered())],
+        ));
         assert_eq!(events.len(), 1, "duplicate candidate deduped");
         match &events[0] {
             MonitorEvent::Unconfirmed(output) => {
@@ -1545,7 +1732,11 @@ mod tests {
         assert_eq!(adapter.unconfirmed(), &[(txid(1), 0)]);
 
         // Conversion only in a history sweep: the candidate confirms afterwards.
-        let events = adapter.on_sweep_discovery(&discovery(2, Some(hash(2)), vec![(txid(1), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            2,
+            Some(hash(2)),
+            vec![(txid(1), 0, discovered())],
+        ));
         match &events[0] {
             MonitorEvent::Confirmed(output) => {
                 assert_eq!(output.block_hash, Some(hash(2)));
@@ -1679,7 +1870,11 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(1);
         // Confirmed discovery at 6 (advances the checkpoint) + a derived
         // spend anchored at 7.
-        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            6,
+            Some(hash(6)),
+            vec![(txid(1), 0, discovered())],
+        ));
         assert_eq!(events.len(), 1);
         adapter.record_spend(&spend(1, 0, 2, 7), 7);
         assert_eq!(adapter.owned_rows().len(), 2);
@@ -1761,8 +1956,11 @@ mod tests {
         let mut adapter = FrigateAdapter::new((h(0), hash(0)));
 
         // Block 100 folds with the observed tip at 100: 1 conf < 6 → held.
-        let events =
-            adapter.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            100,
+            Some(hash(100)),
+            vec![(txid(1), 0, discovered())],
+        ));
         assert!(
             events.is_empty(),
             "shallow discovery must be held, got {events:?}"
@@ -1792,8 +1990,11 @@ mod tests {
 
         // The fifth subsequent block (tip 105) makes block 100 exactly 6
         // deep: the held discovery confirms under its own hash.
-        let events =
-            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            105,
+            Some(hash(105)),
+            vec![(txid(2), 0, discovered())],
+        ));
         assert_eq!(
             events.len(),
             1,
@@ -1819,8 +2020,11 @@ mod tests {
 
         // The tip-block discovery is itself shallow: held (dedup of the
         // already-confirmed key is separate from the hold queue).
-        let events =
-            adapter.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![(txid(2), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            105,
+            Some(hash(105)),
+            vec![(txid(2), 0, discovered())],
+        ));
         assert!(events.is_empty(), "tip-block discovery stays held");
     }
 
@@ -1894,7 +2098,11 @@ mod tests {
         // Shallow at tip 6: held.
         assert!(
             adapter
-                .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]))
+                .on_sweep_discovery(&discovery(
+                    6,
+                    Some(hash(6)),
+                    vec![(txid(1), 0, discovered())]
+                ))
                 .is_empty()
         );
 
@@ -1917,7 +2125,11 @@ mod tests {
 
         // ...and the re-delivered height-6 discovery (new chain's hash) is
         // now 6 deep: it confirms under the POST-reorg hash only.
-        let events = adapter.on_sweep_discovery(&discovery(6, Some(hash(9)), vec![(txid(1), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            6,
+            Some(hash(9)),
+            vec![(txid(1), 0, discovered())],
+        ));
         assert_eq!(
             events.len(),
             1,
@@ -1943,7 +2155,11 @@ mod tests {
         // Held at the live tip (1 conf < 6).
         assert!(
             adapter
-                .on_sweep_discovery(&discovery(11, Some(hash(11)), vec![(txid(1), 0, discovered())]))
+                .on_sweep_discovery(&discovery(
+                    11,
+                    Some(hash(11)),
+                    vec![(txid(1), 0, discovered())]
+                ))
                 .is_empty()
         );
         // Tip candidates record the observed chain (12 becomes the fork anchor).
@@ -1967,7 +2183,11 @@ mod tests {
         // (18) must die with the chain: against the surviving chain (<= 11)
         // the re-delivered discovery at 12 is only 2 deep — HELD, never
         // confirmed against the dead tip's 7.
-        let events = adapter.on_sweep_discovery(&discovery(12, Some(hash(52)), vec![(txid(2), 0, discovered())]));
+        let events = adapter.on_sweep_discovery(&discovery(
+            12,
+            Some(hash(52)),
+            vec![(txid(2), 0, discovered())],
+        ));
         assert!(
             events.is_empty(),
             "post-fork discovery is held against the surviving chain, got {events:?}"
@@ -2005,7 +2225,11 @@ mod tests {
             .expect("honest tip observation");
         assert!(
             adapter
-                .on_sweep_discovery(&discovery(9, Some(hash(9)), vec![(txid(1), 0, discovered())]))
+                .on_sweep_discovery(&discovery(
+                    9,
+                    Some(hash(9)),
+                    vec![(txid(1), 0, discovered())]
+                ))
                 .is_empty(),
             "a 2-conf discovery is held inside the depth buffer"
         );
@@ -2129,13 +2353,9 @@ mod tests {
 
         // Receiver side (the real scanner path): derive the
         // `DiscoveredOutput` the network glue hands the adapter.
-        let mut discovered = process_outputs(
-            &payment,
-            &b_scan,
-            &sp_receiver,
-            &tweak.public_key(&secp),
-        )
-        .expect("scan");
+        let mut discovered =
+            process_outputs(&payment, &b_scan, &sp_receiver, &tweak.public_key(&secp))
+                .expect("scan");
         assert_eq!(discovered.len(), 1, "the fabricated payment is ours");
         let outpoint = OutPoint::new(payment_txid, 0);
         let discovered = discovered.remove(&outpoint).expect("discovered output");

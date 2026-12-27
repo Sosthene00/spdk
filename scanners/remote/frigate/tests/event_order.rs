@@ -63,8 +63,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// BIP-352 `send_and_receive_test_vectors.json`, entry 6 — same provenance as
 /// `vectors.rs` (receiving side, taproot-only inputs, no labels).
-pub const SCAN_PRIV_KEY_HEX: &str = "0f694e068028a717f8af6b9411f9a133dd3565258714cc226594b34db90c1f2c";
-pub const SPEND_PRIV_KEY_HEX: &str = "9d6ad855ce3417ef84e836892e5a56392bfba05fa5d97ccea30e266f540e08b3";
+pub const SCAN_PRIV_KEY_HEX: &str =
+    "0f694e068028a717f8af6b9411f9a133dd3565258714cc226594b34db90c1f2c";
+pub const SPEND_PRIV_KEY_HEX: &str =
+    "9d6ad855ce3417ef84e836892e5a56392bfba05fa5d97ccea30e266f540e08b3";
 const INPUT_PUB_KEY_SUM_HEX: &str =
     "038180a2125f9d6dd116e1a6139be4d72fd5057dab6aaabaa5654817c11baeb3ba";
 pub const EXPECTED_TWEAK_HEX: &str =

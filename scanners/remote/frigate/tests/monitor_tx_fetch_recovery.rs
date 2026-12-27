@@ -30,18 +30,18 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bitcoin::Network;
+use bitcoin::OutPoint;
 use bitcoin::absolute::Height;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::secp256k1::SecretKey;
-use bitcoin::OutPoint;
 use fixture::{
-    BLOCK_N, FixtureOpts, REQUEST_ATTEMPTS, SCAN_PRIV_KEY_HEX, SPEND_PRIV_KEY_HEX,
-    build_fixture, confirmed_history_entry, funding_transaction, hex_decode, hex_encode,
-    spawn_fake_server, tweak_entry_hex, tweak_hex,
+    BLOCK_N, FixtureOpts, REQUEST_ATTEMPTS, SCAN_PRIV_KEY_HEX, SPEND_PRIV_KEY_HEX, build_fixture,
+    confirmed_history_entry, funding_transaction, hex_decode, hex_encode, spawn_fake_server,
+    tweak_entry_hex, tweak_hex,
 };
 use frigate::FrigateMonitor;
 use futures::{Stream, StreamExt as _};
-use spdk_core::monitor::{ChainError, ChainMonitor as _, MonitorEvent};
+use spdk_core::monitor::{BackendExtension, ChainError, ChainMonitor as _, MonitorEvent};
 use spdk_wallet::client::{SpClient, SpendKey};
 use tokio::time::timeout;
 
@@ -166,10 +166,10 @@ async fn t6m_monitor_retries_skipped_tx_fetch_in_run() {
 
     let confirmed_pos = events
         .iter()
-        .position(
-            |event| matches!(event, MonitorEvent::Confirmed(output)
-                if output.txid == funding_txid && output.vout == 0),
-        )
+        .position(|event| {
+            matches!(event, MonitorEvent::Confirmed(output)
+                if output.txid == funding_txid && output.vout == 0)
+        })
         .unwrap_or_else(|| {
             panic!(
                 "Confirmed for outpoint {outpoint} never reported: the monitor skipped a \
@@ -209,7 +209,11 @@ async fn t7m_monitor_intermittent_fetch_failures_disconnect() {
     for (i, txid) in failing.iter().enumerate() {
         let filler = fixture::filler_transaction(i as u64 + 1);
         extra_txs.push(filler.clone());
-        sp_history.push(tweak_entry_hex(BLOCK_N, txid, fixture::INPUT_PUB_KEY_SUM_HEX));
+        sp_history.push(tweak_entry_hex(
+            BLOCK_N,
+            txid,
+            fixture::INPUT_PUB_KEY_SUM_HEX,
+        ));
         // SP history entries are TxTweaks and MUST carry a tweak_key; the
         // filler's tweak scans to nothing because the filler tx has no
         // silent-payment output.
@@ -271,23 +275,72 @@ async fn t7m_monitor_intermittent_fetch_failures_disconnect() {
     );
 }
 
-/// F6M (CM-FIX grok F6): a failed IN-RUN retry withholds `CaughtUp` and
-/// freezes the header-leg checkpoint below the queued height — a reconnect
-/// re-delivers the tx.
+/// A child of the fixture's advanced header: parent-hash continuity with the
+/// header notification at `BLOCK_N + 1`, so the D5 check accepts the chain
+/// `BLOCK_N → BLOCK_N+1 → BLOCK_N+2`.
+fn second_header_hex() -> String {
+    let advanced: bitcoin::block::Header =
+        bitcoin::consensus::deserialize(&fixture::hex_decode(&fixture::advanced_header_hex()))
+            .expect("valid advanced header hex");
+    let child = bitcoin::block::Header {
+        prev_blockhash: advanced.block_hash(),
+        ..advanced
+    };
+    fixture::hex_encode(&bitcoin::consensus::serialize(&child))
+}
+
+/// Collects the stream until its terminal `Disconnected` fact (the N5
+/// budget's terminal semantics); a stream that ends or wedges first fails
+/// the test with the facts collected so far.
+async fn collect_until_terminal_disconnected(
+    stream: &mut (impl Stream<Item = MonitorEvent> + Unpin),
+) -> Vec<MonitorEvent> {
+    let mut events = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(60), stream.next()).await {
+            Ok(Some(event)) => {
+                let terminal = matches!(event, MonitorEvent::Disconnected(_));
+                events.push(event);
+                if terminal {
+                    return events;
+                }
+            }
+            Ok(None) => panic!("stream ended without a `Disconnected` fact; got {events:#?}"),
+            Err(elapsed) => panic!(
+                "timed out waiting for the terminal fact of the undrainable queue \
+                 ({elapsed}); got {events:#?}"
+            ),
+        }
+    }
+}
+
+/// F6M (CM-FIX grok F6, updated by the grok fix-series review 2026-12-27
+/// Major 1 — F6 residual): a queued re-fetch that cannot drain withholds
+/// `CaughtUp`, the sweep phase STAYS OPEN (the live leg never opens while
+/// readiness is withheld), and the undrainable queue trips the N5 budget —
+/// the stream reports its terminal `Disconnected` fact. The checkpoint stays
+/// frozen below the queued height, so the reconnect (consumer policy, D6)
+/// re-delivers the tx and reports readiness.
 ///
-/// The funding tx F confirmed at `BLOCK_N`; the FIRST TWO
-/// `blockchain.transaction.get` CALLS for F fail (the initial fold AND the
-/// N5 in-run retry — 6 cumulative failed requests, below the budget of 10,
-/// so the stream stays up). F stays queued in `retry_fetches`. A header
-/// notification then drives the header leg one block past `BLOCK_N`.
+/// The funding tx F confirmed at `BLOCK_N`; ELEVEN `blockchain.transaction.get`
+/// CALLS for F fail (the budget counts EXHAUSTED CALLS, not wire requests:
+/// 11 > `MAX_TX_FETCH_FAILURES` of 10). The initial fold, the end-of-fold N5
+/// retry, and the held-open sweep's deferred-header-triggered retries all
+/// fail; F stays queued in `retry_fetches`, the racing headers at
+/// `BLOCK_N + 1` / `BLOCK_N + 2` keep the drain stepping, and the budget
+/// trips the terminal fact.
 ///
 /// Consumer-visible contracts pinned:
 ///
 /// * no `CaughtUp` while the queue still holds F — `CaughtUp` is a
-///   readiness fact, not a sweep-end marker (scanner.rs retry-before-
-///   `CaughtUp` parity);
-/// * the header-leg checkpoint commit stays strictly BELOW `BLOCK_N`, so a
-///   reconnect re-subscribes from there instead of past the tx;
+///   readiness fact, not a sweep-end marker;
+/// * the live leg never opens while readiness is withheld: no push-leg
+///   `Extension`, and the racing header's `Tip` stays deferred;
+/// * the undrainable queue ends the stream with `Disconnected` naming the
+///   transaction-fetch budget (N5's terminal semantics) — never a silent
+///   live leg;
+/// * the checkpoint commit stays strictly BELOW `BLOCK_N`, so the reconnect
+///   re-subscribes from there instead of past the tx;
 /// * on the reconnect (fetches now succeed) F's `Confirmed` IS delivered,
 ///   and with the queue drained `CaughtUp` reports readiness again.
 #[tokio::test]
@@ -297,61 +350,85 @@ async fn f6m_failed_in_run_retry_withholds_caughtup_and_freezes_checkpoint_below
     let sp_history = vec![tweak_entry_hex(BLOCK_N, &funding_txid, tweak_hex())];
     let script_history = vec![confirmed_history_entry(&funding_txid, BLOCK_N)];
 
-    // Two full gettx CALLS fail (2 * REQUEST_ATTEMPTS failed requests = 6
-    // cumulative, below the budget of 10): the initial fold and the N5
-    // in-run retry both fail, F stays queued, and the stream stays up.
+    // Eleven full gettx CALLS fail (11 * REQUEST_ATTEMPTS failed wire
+    // requests; the budget counts exhausted CALLS — 11 > 10): the initial
+    // fold, the N5 in-run retry, and the held-open sweep's drain steps all
+    // fail, F stays queued, and the withhold ends in the budget's terminal
+    // fact.
     let mut fail_gettx_requests = HashMap::new();
-    fail_gettx_requests.insert(funding_txid.to_string(), 2 * REQUEST_ATTEMPTS);
+    fail_gettx_requests.insert(funding_txid.to_string(), 11 * REQUEST_ATTEMPTS);
 
     let (mut monitor, _) = setup_monitor(
         sp_history,
         script_history,
         FixtureOpts {
             fail_gettx_requests,
-            // One header notification at BLOCK_N + 1 whose parent is the
-            // header the history fold itself observed at BLOCK_N: the header
-            // leg observes past the queued height, and an unfixed commit
-            // would move the checkpoint past it.
-            header_push: vec![fixture::header_notification(
-                &fixture::advanced_header_hex(),
-                BLOCK_N + 1,
-            )],
+            // Two header notifications: BLOCK_N + 1 whose parent is the
+            // header the history fold itself observed at BLOCK_N, and
+            // BLOCK_N + 2 chained onto it. They race the sweep and sit in
+            // `deferred_headers` — the held-open sweep steps its drain on
+            // them (their facts stay deferred to the live leg), so the
+            // queued re-fetches keep retrying until the budget trips.
+            header_push: vec![
+                fixture::header_notification(&fixture::advanced_header_hex(), BLOCK_N + 1),
+                fixture::header_notification(&second_header_hex(), BLOCK_N + 2),
+            ],
             ..FixtureOpts::default()
         },
     )
     .await;
 
-    // Stream 1: the sweep (fetch fails, F queued), the leg switch, then the
-    // header leg driving one block past BLOCK_N. Collect until the header
-    // leg's `Tip` fact for the advanced height.
+    // Stream 1: the sweep (fetches fail, F queued), then the withhold. The
+    // queue cannot drain, so the N5 budget trips: the stream ends with its
+    // terminal `Disconnected` fact.
     let mut stream = monitor.events().expect("events stream after startup sweep");
-    let mut events = Vec::new();
-    loop {
-        match timeout(Duration::from_secs(60), stream.next()).await {
-            Ok(Some(event)) => {
-                let header_tip_past_queued =
-                    matches!(&event, MonitorEvent::Tip { height, .. }
-                        if height.to_consensus_u32() > BLOCK_N);
-                events.push(event);
-                if header_tip_past_queued {
-                    break;
-                }
-            }
-            Ok(None) => panic!(
-                "stream ended before the header leg ran past BLOCK_N; got {events:#?}"
-            ),
-            Err(elapsed) => {
-                panic!("timed out waiting for monitor events ({elapsed}); got {events:#?}")
-            }
-        }
-    }
+    let events = collect_until_terminal_disconnected(&mut stream).await;
 
-    // The queue holds F: `CaughtUp` is withheld.
+    // The queue held F: `CaughtUp` was never reported.
     assert!(
-        !events.iter().any(|event| matches!(event, MonitorEvent::CaughtUp)),
+        !events
+            .iter()
+            .any(|event| matches!(event, MonitorEvent::CaughtUp)),
         "`CaughtUp` emitted while a re-fetch is still queued — a consumer persisting \
          the checkpoint from here lets header progress move past the tx forever; \
          events: {events:#?}"
+    );
+
+    // The live leg never opened while readiness was withheld: no push-leg
+    // Extension, and the racing header's `Tip` stayed deferred.
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            MonitorEvent::Extension(BackendExtension::Frigate {
+                via_push_stream: true
+            })
+        )),
+        "the live leg opened while readiness was withheld — `CaughtUp` must precede \
+         the live leg's opening `Extension` (CONTRACT rule 11); events: {events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, MonitorEvent::Tip { height, .. }
+            if height.to_consensus_u32() > BLOCK_N)),
+        "a header past the queued height was folded while readiness was withheld — \
+         the header fact must stay deferred until `CaughtUp`; events: {events:#?}"
+    );
+
+    // The terminal fact names the transaction-fetch budget.
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            MonitorEvent::Disconnected(err) => Some(match err {
+                ChainError::SweepFailed { detail } => detail.clone(),
+                other => format!("{other:?}"),
+            }),
+            _ => None,
+        })
+        .expect("Disconnected present (loop break condition)");
+    assert!(
+        message.contains("transaction-fetch"),
+        "Disconnected must name the transaction-fetch failure budget; got: {message}"
     );
 
     drop(stream);
@@ -379,9 +456,9 @@ async fn f6m_failed_in_run_retry_withholds_caughtup_and_freezes_checkpoint_below
                 }
             }
             Ok(None) => panic!("reconnect stream ended before `CaughtUp`; got {events:#?}"),
-            Err(elapsed) => panic!(
-                "timed out waiting for reconnect events ({elapsed}); got {events:#?}"
-            ),
+            Err(elapsed) => {
+                panic!("timed out waiting for reconnect events ({elapsed}); got {events:#?}")
+            }
         }
     }
     assert!(
@@ -394,7 +471,142 @@ async fn f6m_failed_in_run_retry_withholds_caughtup_and_freezes_checkpoint_below
     );
     // Readiness reports again once the queue drained.
     assert!(
-        events.iter().any(|event| matches!(event, MonitorEvent::CaughtUp)),
+        events
+            .iter()
+            .any(|event| matches!(event, MonitorEvent::CaughtUp)),
         "`CaughtUp` never re-reported after the queued fetch drained; events: {events:#?}"
+    );
+}
+
+/// F6S (CM-FIX grok fix-series review 2026-12-27, Major 1 — F6 residual):
+/// `CaughtUp` is released ON THE SAME STREAM once the queued re-fetch drains.
+/// The withhold must not latch for the stream's life: the sweep phase stays
+/// open while readiness is withheld, header notifications trigger the queued
+/// re-fetches (scanner.rs header-retry parity), and once the queue drains the
+/// held-open sweep releases `CaughtUp` and settles the connect tip BEFORE the
+/// live leg opens.
+///
+/// The funding tx F confirmed at `BLOCK_N`; the FIRST TWO
+/// `blockchain.transaction.get` CALLS for F fail (the initial fold AND the
+/// end-of-fold N5 retry — 6 cumulative failed requests, below the budget),
+/// so the sweep completes with F queued and `CaughtUp` withheld. The header
+/// notification at `BLOCK_N + 1` then triggers the re-fetch: it succeeds,
+/// F's `Confirmed` folds, and the same stream reports `CaughtUp`.
+///
+/// Consumer-visible contracts pinned (all on ONE stream, no reconnect):
+///
+/// * `Confirmed(F)` and `CaughtUp` are both delivered on the first stream;
+/// * `Confirmed` precedes `CaughtUp` (the recovered output is a sweep fact,
+///   and settle drains with it — the F3 settle is no longer skipped);
+/// * `CaughtUp` precedes the push-leg `Extension` (CONTRACT rule 11);
+/// * the racing header's `Tip` follows the leg switch (WI-3 deferral).
+#[tokio::test]
+async fn f6s_same_stream_queue_drain_releases_caughtup_before_the_live_leg() {
+    let (funding, _tweak) = funding_transaction();
+    let funding_txid = funding.compute_txid();
+
+    // Two full gettx CALLS fail (2 * REQUEST_ATTEMPTS failed requests = 6
+    // cumulative, below the budget of 10): the initial fold and the
+    // end-of-fold retry both fail, F stays queued at the end of the sweep,
+    // and `CaughtUp` is withheld. The header-triggered retry succeeds.
+    let mut fail_gettx_requests = HashMap::new();
+    fail_gettx_requests.insert(funding_txid.to_string(), 2 * REQUEST_ATTEMPTS);
+
+    let (mut monitor, _) = setup_monitor(
+        vec![tweak_entry_hex(BLOCK_N, &funding_txid, tweak_hex())],
+        vec![confirmed_history_entry(&funding_txid, BLOCK_N)],
+        FixtureOpts {
+            fail_gettx_requests,
+            // One header notification at BLOCK_N + 1 whose parent is the
+            // header the history fold itself observed at BLOCK_N: it
+            // triggers the queued re-fetch while the sweep phase is held
+            // open, then folds as the live leg's first header fact.
+            header_push: vec![fixture::header_notification(
+                &fixture::advanced_header_hex(),
+                BLOCK_N + 1,
+            )],
+            ..FixtureOpts::default()
+        },
+    )
+    .await;
+
+    // ONE stream: no reconnect, no drop — the withhold must release here.
+    // Collect through the live leg's first header fact: the leg switch and
+    // the deferred header's `Tip` flush on the polls AFTER `CaughtUp`, so
+    // the break condition is the advanced `Tip`.
+    let mut stream = monitor.events().expect("events stream after startup sweep");
+    let mut events = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(60), stream.next()).await {
+            Ok(Some(event)) => {
+                let advanced_tip = matches!(&event, MonitorEvent::Tip { height, .. }
+                    if height.to_consensus_u32() == BLOCK_N + 1);
+                events.push(event);
+                if advanced_tip {
+                    break;
+                }
+            }
+            Ok(None) => panic!("stream ended before the withhold released; got {events:#?}"),
+            Err(elapsed) => panic!(
+                "timed out waiting for `CaughtUp` on the SAME stream: the withhold \
+                 latched for the stream's life and the live leg opened without \
+                 readiness ever being re-checked ({elapsed}); got {events:#?}"
+            ),
+        }
+    }
+
+    let confirmed_pos = events
+        .iter()
+        .position(|event| {
+            matches!(event, MonitorEvent::Confirmed(output)
+            if output.txid == funding_txid && output.vout == 0)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the drained re-fetch never folded F's `Confirmed` on the same stream; \
+                 events: {events:#?}"
+            )
+        });
+    let caught_up_pos = events
+        .iter()
+        .position(|event| matches!(event, MonitorEvent::CaughtUp))
+        .expect("CaughtUp present (loop break condition)");
+    assert!(
+        confirmed_pos < caught_up_pos,
+        "the recovered `Confirmed` must precede `CaughtUp` — a sweep fact whose \
+         drain releases the readiness report and settles the connect tip; \
+         events: {events:#?}"
+    );
+
+    let live_leg_pos = events
+        .iter()
+        .rposition(|event| {
+            matches!(
+                event,
+                MonitorEvent::Extension(BackendExtension::Frigate {
+                    via_push_stream: true
+                })
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!("the push leg never opened after `CaughtUp`; events: {events:#?}")
+        });
+    assert!(
+        caught_up_pos < live_leg_pos,
+        "`CaughtUp` must precede the live leg's opening `Extension` (CONTRACT \
+         rule 11); events: {events:#?}"
+    );
+
+    let advanced_tip_pos = events
+        .iter()
+        .position(|event| {
+            matches!(event, MonitorEvent::Tip { height, .. }
+            if height.to_consensus_u32() == BLOCK_N + 1)
+        })
+        .unwrap_or_else(|| panic!("the racing header's `Tip` never reported; events: {events:#?}"));
+    assert!(
+        live_leg_pos < advanced_tip_pos,
+        "the header held back during the withhold must fold on the live leg, after \
+         the leg-switch fact (WI-3); events: {events:#?}"
     );
 }

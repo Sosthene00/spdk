@@ -77,7 +77,12 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    and the backend's continuity check purges and re-derives (rule 9).
    `MonitorEvent::CaughtUp` reports that the pull sweep reached the
    backend's reported completion — emitted once per stream, after the last
-   sweep-derived fact, before the live leg's opening `Extension` fact. Both
+   sweep-derived fact, before the live leg's opening `Extension` fact. A
+   backend whose readiness gate withholds `CaughtUp` while a re-fetch or
+   deferral queue is non-empty (rule 4) keeps its sweep phase open until
+   that queue drains or the failure budget trips: the live leg opens only
+   after `CaughtUp`, and header/script-hash notifications keep triggering
+   the queued re-requests while the withhold holds. Both
    are readiness facts only: terminality and recovery stay consumer policy
    (D6). Header notifications are data-path observations: they advance the
    observed tip and may commit the checkpoint onto deep observed heights

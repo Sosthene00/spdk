@@ -40,8 +40,10 @@ async fn main() -> anyhow::Result<()> {
     // A real consumer persists its checkpoint (height, BLOCK HASH) and its
     // tracked outputs (script -> outpoints) and passes both back here; the
     // genesis hash stands in for a first run.
-    let checkpoint =
-        (Height::from_consensus(1)?, genesis_block(NETWORK).block_hash());
+    let checkpoint = (
+        Height::from_consensus(1)?,
+        genesis_block(NETWORK).block_hash(),
+    );
 
     // cross_check = None: no bitcoind attestation, so the monitor does not
     // declare VerifiedTipWithHash. Pass Some(&bitcoind_rpc) to run the

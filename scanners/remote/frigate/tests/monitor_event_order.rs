@@ -49,7 +49,7 @@ use electrum_streaming_client::ElectrumScriptHash;
 use fixture::{
     BLOCK_N, EXPECTED_TWEAK_HEX, Fixture, SCAN_PRIV_KEY_HEX, SPEND_PRIV_KEY_HEX,
     confirmed_history_entry, funding_transaction_with_outputs, hex_decode, hex_encode,
-    spending_transaction, spawn_fake_server, tweak_entry_hex,
+    spawn_fake_server, spending_transaction, tweak_entry_hex,
 };
 use frigate::FrigateMonitor;
 use futures::{Stream, StreamExt as _};
@@ -90,8 +90,7 @@ where
 
 fn wallet() -> (SecretKey, SpClient) {
     let scan_sk = SecretKey::from_slice(&hex_decode(SCAN_PRIV_KEY_HEX)).expect("valid scan key");
-    let spend_sk =
-        SecretKey::from_slice(&hex_decode(SPEND_PRIV_KEY_HEX)).expect("valid spend key");
+    let spend_sk = SecretKey::from_slice(&hex_decode(SPEND_PRIV_KEY_HEX)).expect("valid spend key");
     let sp_client =
         SpClient::new(scan_sk, SpendKey::Secret(spend_sk), Network::Bitcoin).expect("valid wallet");
     (scan_sk, sp_client)
@@ -330,12 +329,13 @@ async fn t3m_dual_outpoint_same_script_sweep_reports_only_the_spent_sibling() {
         "exactly one Spent event expected; events: {events:#?}"
     );
     assert_eq!(
-        spent_events[0].spent_outpoint,
-        spent_outpoint,
+        spent_events[0].spent_outpoint, spent_outpoint,
         "Spent must name exactly the spent sibling (not {sibling_outpoint}); events: {events:#?}"
     );
     assert!(
-        !spent_events.iter().any(|spent| spent.spent_outpoint == sibling_outpoint),
+        !spent_events
+            .iter()
+            .any(|spent| spent.spent_outpoint == sibling_outpoint),
         "the unspent sibling must never be reported spent; events: {events:#?}"
     );
 }
@@ -410,7 +410,9 @@ async fn t5m_get_history_failure_terminates_stream_with_disconnected() {
             MonitorEvent::Disconnected(err) => Some(err.to_string()),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("stream stayed up after get_history failure; events: {events:#?}"));
+        .unwrap_or_else(|| {
+            panic!("stream stayed up after get_history failure; events: {events:#?}")
+        });
     assert!(
         message.contains(&script_hash),
         "Disconnected must name the failed history inspection for {script_hash}; got: {message}"
@@ -452,7 +454,9 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
         "run 1 must confirm the funding output; events: {events:#?}"
     );
     assert!(
-        !events.iter().any(|event| matches!(event, MonitorEvent::Spent(_))),
+        !events
+            .iter()
+            .any(|event| matches!(event, MonitorEvent::Spent(_))),
         "run 1 must not report a spend (the output is unspent on this chain); events: {events:#?}"
     );
     assert_eq!(
@@ -476,7 +480,10 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
         vec![],
         vec![
             confirmed_history_entry(&funding_txid, BLOCK_N),
-            confirmed_history_entry(&spending_transaction(funding_txid).compute_txid(), spend_height),
+            confirmed_history_entry(
+                &spending_transaction(funding_txid).compute_txid(),
+                spend_height,
+            ),
         ],
         1,
         false,
@@ -498,8 +505,7 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
         "the offline spend must be reported exactly once after reconnect; events: {events:#?}"
     );
     assert_eq!(
-        spent_events[0].spent_outpoint,
-        outpoint,
+        spent_events[0].spent_outpoint, outpoint,
         "the spend must name the tracked outpoint; events: {events:#?}"
     );
 }
