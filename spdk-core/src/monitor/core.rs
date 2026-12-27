@@ -17,7 +17,7 @@ use futures::{Stream, StreamExt as _};
 use crate::monitor::capability::CapabilitySet;
 use crate::monitor::error::ChainError;
 use crate::monitor::events::{BackendExtension, MonitorEvent, SpendEvent};
-use crate::monitor::fold::MonitorFold;
+use crate::monitor::fold::{DeliveryLeg, MonitorFold};
 use crate::monitor::integrity::{ZeroMatchGate, commit_on_observed, integrity_fact};
 use chain_correctness::checkpoint::ObservedBlock;
 
@@ -450,6 +450,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         fold,
                                         checkpoint,
                                         Some(&mut *zero_match),
+                                        DeliveryLeg::Pull,
                                     );
                                     let next = Leg::Pull {
                                         core,
@@ -573,9 +574,17 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             if let Some(bundle) = bundles.pop_front() {
                                 // D-I: the live delta folds through the SAME
                                 // session fold as the pull leg — one depth
-                                // gate, one dedupe, one checkpoint.
-                                let (events, stop) =
-                                    fold_session_bundle(&bundle, fold, checkpoint, None);
+                                // gate, one dedupe, one checkpoint. D2: it
+                                // arrives as the LIVE leg — a held height's
+                                // canonical holder is never overwritten by
+                                // it (pull is truth).
+                                let (events, stop) = fold_session_bundle(
+                                    &bundle,
+                                    fold,
+                                    checkpoint,
+                                    None,
+                                    DeliveryLeg::Live,
+                                );
                                 let next = Leg::LiveFold(bundles, tip);
                                 if !events.is_empty() || stop {
                                     return Some((
@@ -668,6 +677,7 @@ fn fold_session_bundle(
     fold: &mut MonitorFold,
     checkpoint: &mut (Height, BlockHash),
     zero_match: Option<&mut ZeroMatchGate>,
+    leg: DeliveryLeg,
 ) -> (Vec<MonitorEvent>, bool) {
     // D-J: grade the pull leg's empty blocks on FIRST observation only —
     // the per-tick re-sweep re-serves heights the fold already observed,
@@ -705,7 +715,7 @@ fn fold_session_bundle(
             confirmation_depth: bundle.confirmation_depth,
         })
         .collect();
-    let mut events = fold.on_confirmed_block(bundle, &spends);
+    let mut events = fold.on_confirmed_block(bundle, &spends, leg);
     // D3 (rule 7): the session checkpoint commits ONLY through
     // commit_on_observed, on the fold's hash-backed advance against this
     // leg's own observations.

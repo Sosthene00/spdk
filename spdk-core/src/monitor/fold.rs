@@ -26,6 +26,21 @@ use crate::monitor::{
 };
 use crate::scanner::DiscoveredOutput;
 
+/// Which leg delivered a confirmed bundle to the fold (D2: pull is truth).
+/// A PULL delivery of a height already held in the depth buffer REPLACES the
+/// held bundle — the live leg may have held it first through cut-through
+/// /tweaks, which misses spent silent-payment outputs and full-index tweaks,
+/// so discarding the full-index re-serve would make the incomplete live
+/// delta the canonical scan of that height. A LIVE delivery of a held height
+/// still dedupes away: it must never overwrite the canonical holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryLeg {
+    /// The pull leg (`ChainMonitorCore::block_data_stream`) — the truth leg.
+    Pull,
+    /// The live/push leg — an accelerator, never canonical.
+    Live,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepDiscovery {
     /// Block height; `0` marks a mempool (height-0) candidate batch.
@@ -634,23 +649,62 @@ impl MonitorFold {
         &mut self,
         block: &BlockDataBundle,
         spends: &[SpendEvent],
+        leg: DeliveryLeg,
     ) -> Vec<MonitorEvent> {
         if block.height < self.checkpoint.0 {
             return Vec::new();
         }
 
-        // CM-FIX (grok review 2026-12-25 finding 2/8): exactly-once across
-        // re-served pulls and live deltas — a block height already held in
-        // the depth buffer is the canonical holder. A re-delivery of the
-        // same height is dropped: its hash was already fork-checked by the
-        // caller against `observed_blocks`, so a duplicate fold here could
-        // only double-emit (or double-hold) the same facts. The canonical
-        // entry drains below, as deep as the observed tip allows.
-        if self
+        // CM-FIX (grok review 2026-12-25 finding 2/8; grok fix-series review
+        // 2026-12-27 M2): exactly-once across re-served pulls and live
+        // deltas — a block height already held in the depth buffer has a
+        // canonical holder, and a duplicate delivery drains it instead of
+        // double-folding. WHICH delivery may grow the holder is D2 (pull is
+        // truth): a PULL delivery MERGES its matches into the held bundle,
+        // because the live leg may have held the height first through
+        // cut-through /tweaks — a scan that misses spent silent-payment
+        // outputs and full-index tweaks; dropping the pull's full-index
+        // re-serve left the incomplete live delta canonical, and the
+        // checkpoint commits past the height so the missing facts never
+        // surface. The merge is a union (never a replacement): a later
+        // pull-leg re-delivery that serves FEWER matches for a held height
+        // must not erase facts the fold already holds. The re-delivery's
+        // hash was already fork-checked by the caller against
+        // `observed_blocks`. A LIVE delivery still dedupes away: it must
+        // never grow the canonical holder. The canonical entry drains
+        // below, as deep as the observed tip allows.
+        if let Some(pos) = self
             .pending_blocks
             .iter()
-            .any(|(held, _)| held.height == block.height)
+            .position(|(held, _)| held.height == block.height)
         {
+            if leg == DeliveryLeg::Pull {
+                let (held_block, held_spends) = &mut self.pending_blocks[pos];
+                for matched in &block.matched_outputs {
+                    if !held_block.matched_outputs.iter().any(|held_match| {
+                        (held_match.txid, held_match.vout) == (matched.txid, matched.vout)
+                    }) {
+                        held_block.matched_outputs.push(matched.clone());
+                    }
+                }
+                for input in &block.matched_inputs {
+                    if !held_block
+                        .matched_inputs
+                        .iter()
+                        .any(|held_input| held_input.outpoint == input.outpoint)
+                    {
+                        held_block.matched_inputs.push(input.clone());
+                    }
+                }
+                for spend in spends {
+                    if !held_spends
+                        .iter()
+                        .any(|held| held.spent_outpoint == spend.spent_outpoint)
+                    {
+                        held_spends.push(spend.clone());
+                    }
+                }
+            }
             let mut events = self.drain_deep();
             self.release_held_spends(&mut events);
             return events;

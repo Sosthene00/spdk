@@ -1542,7 +1542,7 @@ async fn subscribe_outputs(
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash as _;
-    use spdk_core::monitor::{Capability, MatchedInput, MatchedOutput};
+    use spdk_core::monitor::{Capability, DeliveryLeg, MatchedInput, MatchedOutput};
 
     fn hash(byte: u8) -> BlockHash {
         BlockHash::from_byte_array([byte; 32])
@@ -1774,7 +1774,7 @@ mod tests {
         };
         let spends = vec![spend(1, 0, 2, 2)];
 
-        let events = adapter.on_confirmed_block(&blk, &spends);
+        let events = adapter.on_confirmed_block(&blk, &spends, DeliveryLeg::Pull);
         assert_eq!(events.len(), 2, "one Confirmed + one Spent");
         assert!(
             matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(1) && o.block_hash == Some(hash(2))),
@@ -1825,7 +1825,7 @@ mod tests {
         };
         let spends = vec![spend(1, 0, 2, 2), spend(1, 1, 2, 2)];
 
-        let events = adapter.on_confirmed_block(&blk, &spends);
+        let events = adapter.on_confirmed_block(&blk, &spends, DeliveryLeg::Pull);
         assert_eq!(events.len(), 4, "two Spent + two Confirmed");
         assert_eq!(
             events
@@ -2052,7 +2052,9 @@ mod tests {
             confirmation_depth: 1,
         };
         assert!(
-            adapter.on_confirmed_block(&blk100, &[]).is_empty(),
+            adapter
+                .on_confirmed_block(&blk100, &[], DeliveryLeg::Pull)
+                .is_empty(),
             "shallow bundle held whole"
         );
         assert!(
@@ -2068,7 +2070,7 @@ mod tests {
             matched_inputs: vec![],
             confirmation_depth: 1,
         };
-        let events = adapter.on_confirmed_block(&blk105, &[]);
+        let events = adapter.on_confirmed_block(&blk105, &[], DeliveryLeg::Pull);
         assert_eq!(
             events.len(),
             1,

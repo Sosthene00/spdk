@@ -1004,3 +1004,129 @@ fn session_quiet_tick_reports_caughtup_before_the_live_leg() {
         "CaughtUp precedes the live leg's opening Extension fact, got {events:?}"
     );
 }
+
+/// CM-FIX (grok fix-series review 2026-12-27 M2, D2 inversion): the live leg
+/// can fold a new tip height FIRST (cut-through /tweaks) while the pull leg
+/// is still behind — the bundle is then held shallow in `pending_blocks` by
+/// the LIVE delivery. The next tick's pull re-serves the same height through
+/// the FULL tweak index, and cut-through misses spent silent-payment outputs
+/// (chain/blindbit-v1/src/monitor.rs:7-9), so the full-index bundle carries
+/// facts the held live bundle lacks. The height-dedupe must not discard it:
+/// a PULL delivery of a held height MERGES its matches into the held bundle
+/// (a union — never a replacement, so an emptier re-delivery cannot erase
+/// held facts). Live deltas may accelerate; they never grow the canonical
+/// scan of the height. With the dedupe dropping the re-serve, the
+/// checkpoint commits past the height and the missing `Confirmed`/`Spent`
+/// facts never surface on any later tick.
+#[test]
+fn pull_re_serve_of_a_live_held_height_completes_the_held_bundle() {
+    let outpoint_b = OutPoint::new(dummy_txid(9), 0);
+    let out = |byte: u8| MatchedOutput {
+        txid: dummy_txid(byte),
+        vout: 0,
+        spend: None,
+    };
+    // The pull leg's full-index view of block 16: output A AND the spent B.
+    let full16 = || {
+        bundle(
+            16,
+            16,
+            vec![out(1), out(9)],
+            vec![MatchedInput {
+                outpoint: outpoint_b,
+                spent_by: dummy_txid(2),
+            }],
+        )
+    };
+    let empty = |range: std::ops::RangeInclusive<u32>| -> Vec<Result<BlockDataBundle, ChainError>> {
+        range
+            .map(|h| Ok(bundle(h, u8::try_from(h).expect("fits u8"), Vec::new(), Vec::new())))
+            .collect()
+    };
+    // Tick 1: tip 15; the sweep serves 1..=15 (all empty). Tick 2: the
+    // re-sweep re-serves the uncommitted window 11..=15.
+    let tick1 = empty(1..=15);
+    let tick2 = empty(11..=15);
+    // Tick 3: the re-sweep re-serves 11..=17 INCLUDING block 16 through the
+    // FULL tweak index — the delivery the height-dedupe must not discard.
+    let mut tick3 = empty(11..=15);
+    tick3.push(Ok(full16()));
+    tick3.push(Ok(bundle(17, 17, Vec::new(), Vec::new())));
+    // Tick 4: tip 21; block 16 is now exactly 6 deep and drains under its
+    // own hash. Tick 5: the checkpoint has committed past 16 — the pull
+    // window starts above it, so block 16 is never re-served again.
+    let mut tick4 = empty(11..=15);
+    tick4.push(Ok(full16()));
+    tick4.extend(empty(17..=21));
+    let tick5: Vec<Result<BlockDataBundle, ChainError>> = Vec::new();
+    // The live leg of tick 2 observes the advanced tip 16 and folds block 16
+    // through cut-through FIRST: output A only — the spent B is invisible to
+    // cut-through. The bundle is shallow (1 conf): held by the LIVE delivery.
+    let live_ticks = vec![
+        Ok(quiet_tip_tick(15)),
+        Ok(LiveTick {
+            tip: Some((height(16), TickingCore::block_hash(16))),
+            bundles: vec![bundle(16, 16, vec![out(1)], Vec::new())],
+        }),
+        Ok(quiet_tip_tick(17)),
+        Ok(quiet_tip_tick(21)),
+        Ok(quiet_tip_tick(21)),
+    ];
+    let tips = |heights: [u32; 5]| -> Vec<Option<(Height, BlockHash)>> {
+        heights
+            .iter()
+            .map(|&h| Some((height(h), TickingCore::block_hash(h))))
+            .collect()
+    };
+    let mut session = MonitorSession::new(
+        TickingCore {
+            caps: CapabilitySet::none(),
+            tips: Mutex::new(tips([15, 15, 17, 21, 21])),
+            batches: Mutex::new(vec![tick1, tick2, tick3, tick4, tick5]),
+        },
+        (height(0), TickingCore::block_hash(0)),
+    )
+    .with_live_source(
+        Box::new(MockLiveSource {
+            ticks: Mutex::new(live_ticks),
+        }),
+        BackendExtension::Blindbit { cut_through: true },
+    );
+    session.startup_sweep().expect("sweep");
+
+    let _ = collect(&mut session); // tick 1: quiet.
+    // Tick 2: the live-folded block 16 is shallow — held whole.
+    let events = collect(&mut session);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MonitorEvent::Confirmed(_) | MonitorEvent::Spent(_))),
+        "the live-folded shallow bundle stays held, got {events:?}"
+    );
+    let mut all = collect(&mut session);
+    all.extend(collect(&mut session));
+
+    let confirmed_a = all
+        .iter()
+        .filter(|e| matches!(e, MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)))
+        .count();
+    let confirmed_b_pos = all
+        .iter()
+        .position(|e| matches!(e, MonitorEvent::Confirmed(o) if o.txid == dummy_txid(9)))
+        .expect(
+            "the pull-leg full-index re-serve must MERGE into the live-held bundle: \
+             cut-through missed the spent output B and the pull is truth (D2)",
+        );
+    let spent_b_pos = all
+        .iter()
+        .position(|e| matches!(e, MonitorEvent::Spent(s) if s.spent_outpoint == outpoint_b))
+        .expect("the spent output B the cut-through missed must surface from the merged bundle");
+    assert_eq!(
+        confirmed_a, 1,
+        "output A confirms exactly once, got {all:?}"
+    );
+    assert!(
+        confirmed_b_pos < spent_b_pos,
+        "Confirmed-before-Spent survives the merged bundle, got {all:?}"
+    );
+}
