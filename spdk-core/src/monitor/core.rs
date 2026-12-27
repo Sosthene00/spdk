@@ -350,7 +350,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
             /// Kept alive here: the pull stream borrows the core through it.
             core: &'a C,
             data: Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + 'a>>,
-            done: bool,
         },
         Drain,
         LiveOpen,
@@ -404,11 +403,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                                 core_slot.take().expect("just checked");
                                             let data =
                                                 core.block_data_stream(start_height..=tip_height);
-                                            leg = Leg::Pull {
-                                                core,
-                                                data,
-                                                done: false,
-                                            };
+                                            leg = Leg::Pull { core, data };
                                         }
                                         _ => {
                                             sweep_complete = true;
@@ -437,11 +432,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                 }
                             }
                         }
-                        Leg::Pull { core, mut data, done } => {
-                            if done {
-                                leg = Leg::Drain;
-                                continue;
-                            }
+                        Leg::Pull { core, mut data } => {
                             match data.next().await {
                                 Some(Ok(bundle)) => {
                                     sweep_tip = Some((bundle.height, bundle.block_hash));
@@ -452,10 +443,16 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         Some(&mut *zero_match),
                                         DeliveryLeg::Pull,
                                     );
-                                    let next = Leg::Pull {
-                                        core,
-                                        data,
-                                        done: stop,
+                                    // CM-FIX (grok fix-series review 2026-12-27
+                                    // Major 3): a graded fact from the fold
+                                    // (D-J hard-fail, integrity, checkpoint
+                                    // commit) ends the STREAM — Drain must not
+                                    // re-open the live leg after the
+                                    // `Disconnected` fact (CONTRACT rule 4).
+                                    let next = if stop {
+                                        Leg::Done
+                                    } else {
+                                        Leg::Pull { core, data }
                                     };
                                     if !events.is_empty() || stop {
                                         return Some((
@@ -508,8 +505,10 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             fold.release_held_spends(&mut events);
                             // CM-FIX (grok F9 residual): a COMPLETED sweep
                             // reports its readiness facts; a graded stop
-                            // never does (a sweep that did not reach the
-                            // backend's reported completion is not ready).
+                            // never reaches this leg (it ends the stream on
+                            // the fact — Major 3, a sweep that did not reach
+                            // the backend's reported completion is not
+                            // ready).
                             leg = if sweep_complete {
                                 Leg::SweepReport(sweep_tip.take())
                             } else if live.is_some() {
@@ -585,7 +584,17 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                     None,
                                     DeliveryLeg::Live,
                                 );
-                                let next = Leg::LiveFold(bundles, tip);
+                                // CM-FIX (grok fix-series review 2026-12-27
+                                // Major 3): a graded fact from the live fold
+                                // (integrity, checkpoint commit) ends the
+                                // STREAM — the remaining tick bundles must not
+                                // surface events after the `Disconnected` fact
+                                // (CONTRACT rule 4).
+                                let next = if stop {
+                                    Leg::Done
+                                } else {
+                                    Leg::LiveFold(bundles, tip)
+                                };
                                 if !events.is_empty() || stop {
                                     return Some((
                                         events,
@@ -669,8 +678,11 @@ fn session_legs<'a, C: ChainMonitorCore>(
 
 /// Fold one session-leg bundle (a pull re-serve or a live delta) into the
 /// shared fold and sync the session checkpoint. Returns the events to emit
-/// and whether the tick must stop after them (a graded fact ends the tick,
-/// D6). `zero_match` grades the PULL leg's empty blocks (D-J); the live leg
+/// and whether the tick must stop after them — a graded fact ends the
+/// STREAM (`Leg::Done`, D6; grok fix-series review 2026-12-27 Major 3: the
+/// pull leg must not fall through to Drain, which would re-open the live
+/// leg, and the live fold must not serve its remaining bundles).
+/// `zero_match` grades the PULL leg's empty blocks (D-J); the live leg
 /// passes `None` — live emptiness is the backend's own graded signal.
 fn fold_session_bundle(
     bundle: &BlockDataBundle,

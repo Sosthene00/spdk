@@ -2593,6 +2593,65 @@ async fn s4b_blindbit_session_empty_but_valid_is_a_graded_zero_match() {
     );
 }
 
+/// S4c — CM-FIX (grok fix-series review 2026-12-27 Major 3): a graded D-J
+/// hard-fail on a LIVE-bound session ends the tick. S4b binds
+/// `connect_and_resume` with no live source, so the disconnect path was
+/// never exercised through Drain's live-leg re-open: after the ONE terminal
+/// `Disconnected` fact the stream must end — no `Extension`, no
+/// `Confirmed`/`Tip` may follow the disconnect (CONTRACT rule 4).
+#[tokio::test]
+async fn s4c_blindbit_live_session_dj_hard_fail_ends_the_tick() {
+    let wallet = wallet();
+    let genesis = genesis_block(Network::Regtest).block_hash();
+    let mut script = BlindbitScript::new_chain(400, 0xCE);
+    script.empty_but_valid = true;
+    let fixture = BlindbitFixture::start(script);
+
+    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
+    let mut live = backend_blindbit_v1::BlindbitMonitor::connect_and_resume_with_live(
+        client,
+        Amount::from_sat(0),
+        Network::Regtest,
+        wallet.b_scan,
+        wallet.sp_receiver,
+        HashSet::new(),
+        (height(0), genesis),
+    )
+    .await
+    .expect("live resume session bound");
+    live.startup_sweep().expect("one-shot gate");
+    let mut events = live.events().expect("events stream after sweep");
+    // The pull leg sweeps 1..=400 through the shared fold; the D-J gate
+    // hard-fails mid-sweep and the tick must end on the fact — the live
+    // leg must never open after the disconnect. RAW stream items: the
+    // re-opened live leg announces itself with an `Extension` fact, which
+    // the fact-skipping [`next_monitor_event`] would silently swallow.
+    let err = loop {
+        match next_stream_event(&mut events).await {
+            MonitorEvent::Disconnected(err) => break err,
+            MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp => {}
+            other => panic!("unexpected pre-disconnect event, got {other:?}"),
+        }
+    };
+    assert!(
+        matches!(err, ChainError::Consistency { .. }),
+        "the graded zero-match hard-fail is a Consistency fact, got {err:?}"
+    );
+    assert!(
+        tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
+            .await
+            .expect("liveness timeout (fixture misbehaved)")
+            .is_none(),
+        "no RAW stream item may follow the terminal Disconnected fact (CONTRACT rule 4) — the live leg re-opened after the disconnect (grok Major 3)"
+    );
+    let (index_hits, _) = fixture.flavor_hits();
+    assert!(
+        index_hits.len() < 400,
+        "the graded signal aborted the sweep at {} served blocks, never reaching the mis-configured tail",
+        index_hits.len()
+    );
+}
+
 /// S5b — blindbit SESSION variant of S5 (flavor routing + the unified tick
 /// contract, CM-FIX grok F2): EVERY session tick re-attests the tip and
 /// re-sweeps the uncommitted window `checkpoint+1..=tip` through the FULL
