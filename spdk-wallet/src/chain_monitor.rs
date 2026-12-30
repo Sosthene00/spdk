@@ -31,11 +31,23 @@
 //! merge catch-up, D5 depth, reorg facts or live delivery into one
 //! internal driver.
 //!
-//! # The ONE long-lived event stream
+//! # The ONE long-lived event stream (events-only consumer API)
 //!
 //! After construction the consumer opens [`ChainMonitor::events`] ONCE and
 //! keeps polling it — for BOTH backends (this supersedes the D-H
-//! consumer-driven tick at the consumer layer):
+//! consumer-driven tick at the consumer layer). The consumer API has NO
+//! pull methods: no `capabilities()`, no `checkpoint()`, no
+//! `startup_sweep()`. Opening the stream STARTS the catch-up (the facade
+//! arms the wrapped engine's one-shot sweep gate internally; the sweep is
+//! the stream's first leg), and everything the consumer used to pull
+//! arrives as facts on the stream:
+//!
+//! - the opening `Capabilities` fact carries the backend's REAL declared set
+//!   (rule 12, D2: capabilities are never faked);
+//! - checkpoint commits arrive as `MonitorEvent::Checkpoint` facts — the
+//!   consumer persists the last one and passes its `(height, block_hash)`
+//!   pair back into [`ChainMonitor::connect`] on reconnect;
+//! - readiness arrives as `CaughtUp`.
 //!
 //! - blindbit: the polling lives INSIDE the facade. Each wrapped session tick is followed by an
 //!   in-monitor wait of [`BlindbitConfig::poll_interval`]; the wait is part of the driven stream
@@ -43,7 +55,8 @@
 //!   in-flight HTTP — no spawned task outlives the stream). Per-tick repeats of the opening facts
 //!   are collapsed: one `Extension`, one `CaughtUp`, and a `Tip` only when the observed tip
 //!   actually changes. A failed poll is a `Disconnected` fact that ENDS the stream — the facade
-//!   never silently retries; recovery is a new `ChainMonitor` from the last checkpoint.
+//!   never silently retries; recovery is a new `ChainMonitor` from the last persisted
+//!   `Checkpoint` pair.
 //! - frigate: [`frigate::FrigateMonitor::events`] is already long-lived and is served through
 //!   unchanged.
 
@@ -61,8 +74,7 @@ use frigate::{BitcoindRpc, FrigateMonitor};
 use futures::{Stream, StreamExt as _};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
-    BackendExtension, CapabilitySet, ChainError, ChainMonitor as BackendSurface, MonitorEvent,
-    MonitorSession,
+    BackendExtension, ChainError, ChainMonitor as BackendSurface, MonitorEvent, MonitorSession,
 };
 
 /// Blindbit backend configuration (consumer redesign): the client, the
@@ -169,16 +181,16 @@ enum Engine {
 }
 
 /// The concrete consumer chain monitor: constructed once from wallet keys,
-/// a network, a hash-backed checkpoint and a [`BackendConfig`]; after
-/// construction the consumer talks to this one type through the
-/// [`spdk_core::monitor::ChainMonitor`] surface it implements.
+/// a network, a hash-backed checkpoint and a [`BackendConfig`]. After
+/// construction the consumer ONLY reads the long-lived [`ChainMonitor::events`]
+/// stream — the consumer API has no `capabilities`, `checkpoint` or
+/// `startup_sweep` pull methods (events-only consumer redesign): capabilities
+/// arrive as the opening `Capabilities` fact, checkpoint commits as
+/// `MonitorEvent::Checkpoint` facts, readiness as `CaughtUp`, and the
+/// reconnect input is the last persisted `Checkpoint` pair passed back into
+/// [`ChainMonitor::connect`].
 pub struct ChainMonitor {
     engine: Engine,
-    /// Mirror of the wrapped engine's one-shot startup-sweep gate: the
-    /// facade refuses `events` before the sweep with the same
-    /// [`ChainError::ContractViolation`] the engines enforce, WITHOUT
-    /// holding the engine borrow (the long-lived stream needs it).
-    swept: bool,
 }
 
 impl ChainMonitor {
@@ -240,10 +252,79 @@ impl ChainMonitor {
                 .await?,
             )),
         };
-        Ok(Self {
-            engine,
-            swept: false,
-        })
+        Ok(Self { engine })
+    }
+
+    /// The ONE long-lived event stream (events-only consumer API): opening
+    /// the stream STARTS the catch-up — the consumer never calls a
+    /// `startup_sweep` gate. The facade arms the wrapped engine's one-shot
+    /// sweep gate INTERNALLY here and the sweep runs as the stream's first
+    /// leg (pull is truth, CONTRACT rule 3/5): catch-up facts, the fold's
+    /// `MonitorEvent::Checkpoint` commits and `CaughtUp` all arrive on this
+    /// one stream. Re-opening on the same instance finds the engine gate
+    /// already armed — that is not an error.
+    ///
+    /// The stream is SELF-DESCRIBING (CONTRACT rule 12): its FIRST fact is
+    /// `MonitorEvent::Capabilities` carrying the wrapped backend's REAL
+    /// declared set (D2: capabilities are never faked) — the consumer type
+    /// has no `capabilities()` getter.
+    ///
+    /// The consumer persists the last `MonitorEvent::Checkpoint` payload and
+    /// passes that `(height, block_hash)` pair back into
+    /// [`ChainMonitor::connect`] on reconnect. A failed poll surfaces as a
+    /// `Disconnected` fact that ENDS the stream — recovery is a new
+    /// [`ChainMonitor`] constructed from the last persisted `Checkpoint`
+    /// pair; the monitor never retries.
+    ///
+    /// # Errors
+    ///
+    /// Backend stream-open failures surface as [`ChainError`] — the monitor
+    /// never scans on a mis-attested chain.
+    pub fn events(
+        &mut self,
+    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
+        match &mut self.engine {
+            #[cfg(feature = "backend-blindbit-v1")]
+            Engine::Blindbit {
+                session,
+                poll_interval,
+            } => {
+                // Catch-up starts when the stream is opened: arm the
+                // wrapped session's one-shot gate HERE (internal engine
+                // machinery — the consumer API has no startup_sweep). A
+                // re-open on the same instance finds the gate already
+                // armed (the engine's one-shot `Consistency`) — not an
+                // error.
+                match (**session).startup_sweep() {
+                    Ok(()) | Err(ChainError::Consistency { .. }) => {}
+                    Err(fact) => return Err(fact),
+                }
+                // The stream is SELF-DESCRIBING (consumer redesign): the
+                // FIRST fact carries the wrapped backend's REAL declared
+                // set (D2: capabilities are never faked).
+                let caps = *BackendSurface::capabilities(&**session);
+                Ok(Box::pin(
+                    futures::stream::iter([MonitorEvent::Capabilities(caps)]).chain(
+                        blindbit_long_lived_stream(session, *poll_interval),
+                    ),
+                ))
+            }
+            #[cfg(feature = "frigate")]
+            Engine::Frigate(monitor) => {
+                // Catch-up starts when the stream is opened (see the
+                // blindbit arm): the wrapped engine's one-shot gate is
+                // armed internally, never by the consumer.
+                match (**monitor).startup_sweep() {
+                    Ok(()) | Err(ChainError::Consistency { .. }) => {}
+                    Err(fact) => return Err(fact),
+                }
+                let caps = *BackendSurface::capabilities(&**monitor);
+                Ok(Box::pin(
+                    futures::stream::iter([MonitorEvent::Capabilities(caps)])
+                        .chain((**monitor).events()?),
+                ))
+            }
+        }
     }
 }
 
@@ -414,71 +495,3 @@ fn blindbit_long_lived_stream<'a>(
     )
 }
 
-#[cfg(feature = "backend-blindbit-v1")]
-impl BackendSurface for ChainMonitor {
-    fn capabilities(&self) -> &CapabilitySet {
-        match &self.engine {
-            #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit { session, .. } => BackendSurface::capabilities(&**session),
-            #[cfg(feature = "frigate")]
-            Engine::Frigate(monitor) => BackendSurface::capabilities(&**monitor),
-        }
-    }
-
-    fn checkpoint(&self) -> (Height, BlockHash) {
-        match &self.engine {
-            #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit { session, .. } => BackendSurface::checkpoint(&**session),
-            #[cfg(feature = "frigate")]
-            Engine::Frigate(monitor) => BackendSurface::checkpoint(&**monitor),
-        }
-    }
-
-    fn startup_sweep(&mut self) -> Result<(), ChainError> {
-        let swept = match &mut self.engine {
-            #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit { session, .. } => (**session).startup_sweep(),
-            #[cfg(feature = "frigate")]
-            Engine::Frigate(monitor) => (**monitor).startup_sweep(),
-        };
-        if swept.is_ok() {
-            self.swept = true;
-        }
-        swept
-    }
-
-    fn events(
-        &mut self,
-    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
-        match &mut self.engine {
-            #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit {
-                session,
-                poll_interval,
-            } => {
-                if !self.swept {
-                    return Err(ChainError::ContractViolation {
-                        detail: "startup sweep is mandatory before live events".to_owned(),
-                    });
-                }
-                // The stream is SELF-DESCRIBING (consumer redesign): the
-                // FIRST fact carries the wrapped backend's REAL declared
-                // set (D2: capabilities are never faked).
-                let caps = *BackendSurface::capabilities(&**session);
-                Ok(Box::pin(
-                    futures::stream::iter([MonitorEvent::Capabilities(caps)]).chain(
-                        blindbit_long_lived_stream(session, *poll_interval),
-                    ),
-                ))
-            }
-            #[cfg(feature = "frigate")]
-            Engine::Frigate(monitor) => {
-                let caps = *BackendSurface::capabilities(&**monitor);
-                Ok(Box::pin(
-                    futures::stream::iter([MonitorEvent::Capabilities(caps)])
-                        .chain((**monitor).events()?),
-                ))
-            }
-        }
-    }
-}

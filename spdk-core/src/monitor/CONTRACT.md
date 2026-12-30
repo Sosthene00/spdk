@@ -10,12 +10,16 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
 2. **Unconfirmed→Confirmed only in a history sweep.** Conversion of a mempool
    candidate to a confirmation happens exclusively while sweeping history;
    live events never confirm retroactively.
-3. **The startup sweep is a gate; the sweep is the first leg of `events()`.**
-   `ChainMonitor::startup_sweep` performs no I/O (D-D): it arms the one-shot
-   gate — consuming `events` before it is refused with
-   `ChainError::ContractViolation`; a second sweep is refused with
-   `ChainError::Consistency`. The sweep itself is the first leg of every
-   `events()` stream: a pull leg over `checkpoint()+1..=verified_tip`
+3. **The sweep is the first leg of `events()`; catch-up starts when the
+   consumer stream opens.** The engine/session layer keeps a one-shot gate:
+   `MonitorSession` (and the frigate engine) arm it through `startup_sweep`,
+   consuming their `events` before it is refused with
+   `ChainError::ContractViolation`, a second sweep with
+   `ChainError::Consistency` — INTERNAL machinery, never a consumer step
+   (consumer redesign): `spdk_wallet::ChainMonitor` exposes NO
+   `startup_sweep`; opening its long-lived stream arms the wrapped engine's
+   gate internally and the catch-up runs as the stream's FIRST leg — the
+   sweep itself is a pull leg over the bound `checkpoint+1..=verified_tip`
    (`ChainMonitorCore::verified_tip`, D-F) through the shared fold
    (`MonitorFold`) before any live source is folded (pull is truth, rule 5).
    A backend that cannot attest a verified tip synchronously yields no pull
@@ -44,16 +48,24 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    queue is non-empty), and past the cumulative budget the stream reports its
    terminal fact. What is never done is ending one surface's stream with an
    immediate `FetchFailed` for a failure another surface would defer.
-5. **Push is an optimization, pull is truth.** Every reconnect re-sweeps from
-   the last `checkpoint()`; a push stream (when declared, `push_stream`
-   capability) only accelerates delivery.
+5. **Push is an optimization, pull is truth.** Every reconnect re-sweeps
+   from the last persisted `MonitorEvent::Checkpoint` payload: the consumer
+   persists the last `Checkpoint` event's `(height, block_hash)` pair and
+   passes it back into the `ChainMonitor` constructor on reconnect (events-only
+   consumer redesign — there is no `checkpoint()` getter to read); a push
+   stream (when declared, `push_stream` capability) only accelerates delivery.
 6. **Mempool (height-0) discoveries are candidates only.** They never move the
    checkpoint, never confirm, and are only emitted when the backend declares
    `mempool_leg`. Consumers branch on that capability, never on backend
    identity (D2).
-7. **Checkpoints commit on hash.** `checkpoint()` is `(height, block_hash)`;
-   the hash must have been seen in the active backend's own data path — never
-   a bare height from an external URL (D3/D4).
+7. **Checkpoints commit on hash, and surface as `Checkpoint` events.** The
+   committed pair `(height, block_hash)` reaches the consumer as a
+   `MonitorEvent::Checkpoint` fact on the stream (events-only consumer
+   redesign — the consumer type has no `checkpoint()` getter); the hash must
+   have been seen in the active backend's own data path — never
+   a bare height from an external URL (D3/D4). The consumer persists the last
+   `Checkpoint` event and passes its pair back into the constructor on
+   reconnect (rule 5); mempool candidates never move it.
 8. **Facts only; terminality is consumer policy (D6).** `ChainError` and
    `Disconnected` report facts. Deciding that a failure is terminal, and any
    recovery/retry policy, belongs to the consumer (Dana).
@@ -112,5 +124,5 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    blindbit declares `verified_tip_with_hash`, frigate declares it only
    after a passed `BitcoindRpc` cross-check). Backend and session streams
    are unchanged: the facade adds the fact at its stream boundary, and the
-   queryable `capabilities()` surface stays until the events-only API
-   migration.
+   events-only consumer API has NO `capabilities()` getter — capabilities
+   arrive ONLY as this opening fact.

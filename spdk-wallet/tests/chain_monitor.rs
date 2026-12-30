@@ -11,25 +11,81 @@
 //!   hash-backed checkpoint (the wrapped `FrigateMonitor`'s adapter starts at exactly that pair).
 //! * C3 — the blindbit `poll_interval` defaults to 10 s, a non-zero override is accepted, and zero
 //!   is refused at construction (a zero interval busy-loops the server).
+//! * E1 — events-only consumer API: the facade stream opens with NO `startup_sweep` call;
+//!   catch-up runs as the stream's first leg (catch-up facts, the fold's `Checkpoint` commit,
+//!   `CaughtUp`).
+//! * E2 — the `Checkpoint` payload persists and reconstructs: a new `ChainMonitor::connect` with
+//!   the persisted `(height, block_hash)` pair re-sweeps only `checkpoint+1..=tip` — the
+//!   pre-checkpoint payment is NOT re-served.
 //!
 //! The facade constructor takes NO genesis, birthday, or `BindPoint`: the
 //! hash-backed checkpoint is the only start point (first-run wallets pass
 //! `(birthday - 1, hash)` themselves). That absence is enforced by the
 //! compiler — these tests only ever pass a `(Height, BlockHash)` pair.
 
+/// A (tweak, output key, utxo JSON) triple whose block tweak derives —
+/// through the wallet's own matcher arithmetic — the output key planted in
+/// the block's new-utxos filter and served as the block's matched utxo
+/// (the shared blindbit payment fixture pattern).
+#[cfg(feature = "backend-blindbit-v1")]
+fn blindbit_payment(
+    b_scan: bitcoin::secp256k1::SecretKey,
+    receiver: &silentpayments::receiving::Receiver,
+) -> (bitcoin::secp256k1::PublicKey, Vec<u8>, serde_json::Value) {
+    use bitcoin::hashes::Hash as _;
+    use silentpayments::utils::receiving::calculate_ecdh_shared_secret;
+
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let tweak_sk =
+        bitcoin::secp256k1::SecretKey::from_slice(&[11u8; 32]).expect("valid tweak sk");
+    let tweak = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &tweak_sk);
+    let secret = calculate_ecdh_shared_secret(&tweak, &b_scan);
+    let output_key = receiver
+        .generate_output_keys_from_shared_secret(&secret)
+        .expect("output keys")
+        .into_values()
+        .next()
+        .expect("one output key");
+    let txid = bitcoin::Txid::from_byte_array([0xaa; 32]);
+    let script_hex = {
+        let mut bytes = vec![0x51u8, 0x20];
+        bytes.extend_from_slice(&output_key.serialize());
+        bytes.iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            write!(hex, "{b:02x}").expect("string write");
+            hex
+        })
+    };
+    let utxo = serde_json::json!({
+        "txid": txid.to_string(),
+        "vout": 0,
+        "value": 1000,
+        "scriptpubkey": script_hex,
+        "block_height": 0, // overwritten by the caller
+        "block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "timestamp": 0,
+        "spent": false,
+    });
+    (tweak, output_key.serialize().to_vec(), utxo)
+}
+
 #[cfg(feature = "backend-blindbit-v1")]
 mod blindbit_variant {
     use std::collections::HashSet;
+    use std::time::Duration;
 
     use bitcoin::absolute::Height;
     use bitcoin::hashes::Hash as _;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use bitcoin::{Amount, BlockHash, Network};
+    use futures::StreamExt as _;
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
-    use spdk_core::monitor::ChainMonitor as _;
+    use spdk_core::monitor::MonitorEvent;
     use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
+
+    use crate::blindbit_payment;
 
     fn height(h: u32) -> Height {
         Height::from_consensus(h).expect("valid height")
@@ -57,41 +113,70 @@ mod blindbit_variant {
         (scan_sk, receiver)
     }
 
-    /// C1: constructing from `BackendConfig::Blindbit` binds the wrapped
-    /// session to the CALLER's hash-backed checkpoint (no genesis, no
-    /// birthday, no `BindPoint` — the pair is the only start point).
+    /// C1: constructing from `BackendConfig::Blindbit` binds the CALLER's
+    /// hash-backed checkpoint (no genesis, no birthday, no `BindPoint` —
+    /// the pair is the only start point). Events-only API: opening the
+    /// stream with NO `startup_sweep` call starts the catch-up AT the bound
+    /// checkpoint — the sweep covers `checkpoint+1..=tip`, proven by a
+    /// payment planted at `checkpoint + 1` (51) arriving as `Confirmed`.
     #[tokio::test]
     async fn blindbit_variant_binds_the_supplied_checkpoint() {
-        // Fake regtest blindbit: chain 1..=60, checkpoint committed at 50.
-        let fixture = scenario_matrix::BlindbitFixture::start(
-            scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
-        );
-        let client = BlindbitClient::new(&fixture.url).expect("client");
+        // Fake regtest blindbit: chain 1..=60, checkpoint committed at 50,
+        // a wallet payment planted at 51 (the first block a sweep bound at
+        // 50 must cover).
+        const PAY_HEIGHT: u32 = 51;
         let (b_scan, receiver) = test_keys();
-        let checkpoint = (height(50), derived_hash(0xAA, 50));
+        let (tweak, out_key, mut utxo) = blindbit_payment(b_scan, &receiver);
+        let mut script = scenario_matrix::BlindbitScript::new_chain(60, 0xAA);
+        {
+            let block = script.blocks.get_mut(&PAY_HEIGHT).expect("pay block");
+            block.full_tweaks = vec![tweak];
+            block.cut_through_tweaks = vec![tweak];
+            block.filter_elements = vec![out_key];
+            utxo["block_height"] = serde_json::json!(PAY_HEIGHT);
+            utxo["block_hash"] = serde_json::json!(derived_hash(0xAA, PAY_HEIGHT).to_string());
+            block.utxos = vec![utxo];
+        }
+        let fixture = scenario_matrix::BlindbitFixture::start(script);
+        let client = BlindbitClient::new(&fixture.url).expect("client");
 
         let mut monitor = ChainMonitor::connect(
             b_scan,
             receiver,
             Network::Regtest,
-            checkpoint,
+            (height(50), derived_hash(0xAA, 50)),
             HashSet::new(),
             BackendConfig::Blindbit(BlindbitConfig::new(client, Amount::from_sat(546))),
         )
         .await
         .expect("blindbit facade connect");
 
-        assert_eq!(
-            monitor.checkpoint(),
-            checkpoint,
-            "the wrapped engine is bound to the supplied hash-backed pair"
-        );
-        // The wrapped engine answers through the facade: the one-shot
-        // startup sweep gate arms and a second sweep is refused.
-        monitor.startup_sweep().expect("first sweep arms");
+        // Events-only API: NO `startup_sweep` call — opening the stream
+        // starts the catch-up from the bound checkpoint.
+        let mut events = monitor
+            .events()
+            .expect("stream opens without any startup_sweep call");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (mut confirmed, mut caught_up) = (false, false);
+        while !(confirmed && caught_up) {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("catch-up facts arrive in time")
+                .expect("the stream stays open through catch-up");
+            match event {
+                MonitorEvent::Confirmed(_) => confirmed = true,
+                MonitorEvent::CaughtUp => caught_up = true,
+                MonitorEvent::Capabilities(_)
+                | MonitorEvent::Extension(_)
+                | MonitorEvent::Tip { .. }
+                | MonitorEvent::Checkpoint { .. } => {}
+                other => panic!("unexpected catch-up fact: {other:?}"),
+            }
+        }
         assert!(
-            monitor.startup_sweep().is_err(),
-            "a second startup sweep is refused through the facade"
+            confirmed,
+            "the payment at checkpoint+1 (51) is served — the sweep covered \
+             51..=tip, so the caller's checkpoint (50) is the bound start point"
         );
     }
 }
@@ -99,13 +184,15 @@ mod blindbit_variant {
 #[cfg(feature = "frigate")]
 mod frigate_variant {
     use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
     use bitcoin::absolute::Height;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use bitcoin::{Network, ScriptBuf};
+    use futures::StreamExt as _;
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
-    use spdk_core::monitor::ChainMonitor as _;
+    use spdk_core::monitor::MonitorEvent;
     use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
 
     fn height(h: u32) -> Height {
@@ -128,8 +215,14 @@ mod frigate_variant {
         (scan_sk, receiver)
     }
 
-    /// C2: constructing from `BackendConfig::Frigate` binds the wrapped
-    /// `FrigateMonitor`'s adapter to the CALLER's hash-backed checkpoint.
+    /// C2: the `BackendConfig::Frigate` variant opens its catch-up stream
+    /// with NO `startup_sweep` call — catch-up starts when the stream is
+    /// opened (opening `Capabilities`, then the sweep leg's opening
+    /// `Extension` fact), from the hash-backed checkpoint the caller
+    /// supplied: the pair stays the only start point (no genesis, no
+    /// birthday, no `BindPoint`; binding semantics are pinned engine-side —
+    /// the events-only API surfaces the pair through the `Checkpoint` facts
+    /// the consumer persists).
     #[tokio::test]
     async fn frigate_variant_binds_the_supplied_checkpoint() {
         let headers = scenario_matrix::chain_headers(10);
@@ -138,13 +231,12 @@ mod frigate_variant {
         )
         .await;
         let (b_scan, receiver) = test_keys();
-        let checkpoint = (height(5), headers[4].block_hash());
 
-        let monitor = ChainMonitor::connect(
+        let mut monitor = ChainMonitor::connect(
             b_scan,
             receiver,
             Network::Regtest,
-            checkpoint,
+            (height(5), headers[4].block_hash()),
             HashSet::new(),
             BackendConfig::Frigate(FrigateConfig {
                 url: fixture.addr.clone(),
@@ -156,10 +248,27 @@ mod frigate_variant {
         .await
         .expect("frigate facade connect");
 
-        assert_eq!(
-            monitor.checkpoint(),
-            checkpoint,
-            "the wrapped engine is bound to the supplied hash-backed pair"
+        // Events-only API: NO `startup_sweep` call — the stream opens and
+        // runs its catch-up legs (no ContractViolation refusal).
+        let mut events = monitor
+            .events()
+            .expect("stream opens without any startup_sweep call");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let first = tokio::time::timeout_at(deadline, events.next())
+            .await
+            .expect("the opening fact arrives in time")
+            .expect("the stream is open");
+        assert!(
+            matches!(first, MonitorEvent::Capabilities(_)),
+            "the frigate stream's first fact is the self-describing Capabilities, got {first:?}"
+        );
+        let second = tokio::time::timeout_at(deadline, events.next())
+            .await
+            .expect("the sweep leg's opening fact arrives in time")
+            .expect("the stream stays open into the sweep leg");
+        assert!(
+            matches!(second, MonitorEvent::Extension(_)),
+            "the catch-up sweep leg opens on the same stream (pull is truth), got {second:?}"
         );
     }
 }
@@ -239,7 +348,7 @@ mod blindbit_long_lived_stream {
     use futures::{Stream, StreamExt as _};
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
-    use spdk_core::monitor::{ChainError, ChainMonitor as _, MonitorEvent};
+    use spdk_core::monitor::{ChainError, MonitorEvent};
     use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
 
@@ -293,13 +402,15 @@ mod blindbit_long_lived_stream {
     }
 
     /// Drain the opening facts of the first internal tick (Extension, Tip,
-    /// `CaughtUp`) and return the observed tip height.
-    async fn opening_facts<S>(events: &mut S) -> Height
+    /// `CaughtUp`) and return the observed tip height together with the
+    /// fold's `Checkpoint` commit fact when it fires with the opening
+    /// facts.
+    async fn opening_facts<S>(events: &mut S) -> (Height, Option<(Height, BlockHash)>)
     where
         S: Stream<Item = MonitorEvent> + Unpin,
     {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let (mut tip, mut extension, mut caught_up) = (None, false, false);
+        let (mut tip, mut extension, mut caught_up, mut checkpoint) = (None, false, false, None);
         while !(tip.is_some() && extension && caught_up) {
             let event = tokio::time::timeout_at(deadline, events.next())
                 .await
@@ -309,13 +420,15 @@ mod blindbit_long_lived_stream {
                 MonitorEvent::Extension(_) => extension = true,
                 MonitorEvent::CaughtUp => caught_up = true,
                 MonitorEvent::Tip { height, .. } if tip.is_none() => tip = Some(height),
-                // The stream-opening declaration and the fold commit fact
-                // flow with the opening facts.
-                MonitorEvent::Capabilities(_) | MonitorEvent::Checkpoint { .. } => {}
+                MonitorEvent::Checkpoint { height, block_hash } => {
+                    checkpoint = Some((height, block_hash));
+                }
+                // The stream-opening declaration flows with the opening facts.
+                MonitorEvent::Capabilities(_) => {}
                 other => panic!("unexpected opening fact: {other:?}"),
             }
         }
-        tip.expect("tip observed")
+        (tip.expect("tip observed"), checkpoint)
     }
 
     /// L1: ONE stream spans quiet blindbit ticks — the stream stays open
@@ -328,10 +441,9 @@ mod blindbit_long_lived_stream {
             scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
         );
         let mut monitor = connect_monitor(&fixture).await;
-        monitor.startup_sweep().expect("sweep arms");
         let mut events = monitor.events().expect("stream opens");
 
-        let first_tip = opening_facts(&mut events).await;
+        let (first_tip, _) = opening_facts(&mut events).await;
         assert_eq!(first_tip, height(60), "the connect-time tip report");
 
         // Quiet period LONGER than a poll interval (several internal quiet
@@ -396,10 +508,9 @@ mod blindbit_long_lived_stream {
             scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
         );
         let mut monitor = connect_monitor(&fixture).await;
-        monitor.startup_sweep().expect("sweep arms");
         let mut events = monitor.events().expect("stream opens");
 
-        let first_tip = opening_facts(&mut events).await;
+        let (first_tip, _) = opening_facts(&mut events).await;
         assert_eq!(first_tip, height(60));
         let (index_at_open, cut_at_open) = fixture.flavor_hits();
 
@@ -443,10 +554,9 @@ mod blindbit_long_lived_stream {
             scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
         );
         let mut monitor = connect_monitor(&fixture).await;
-        monitor.startup_sweep().expect("sweep arms");
         let mut events = monitor.events().expect("stream opens");
 
-        let first_tip = opening_facts(&mut events).await;
+        let (first_tip, checkpoint) = opening_facts(&mut events).await;
         assert_eq!(first_tip, height(60));
 
         // Stage the failure: the tip advances onto an UNSCRIPTED height —
@@ -482,14 +592,16 @@ mod blindbit_long_lived_stream {
             "the monitor never re-opens the stream after Disconnected"
         );
 
-        // No silent progress either: the checkpoint is exactly the pair
-        // tick 1 committed (tip 60, depth 6 -> height 55) — the failed
-        // poll advanced nothing (never 60, never the staged 65).
+        // No silent progress either: the fold's `Checkpoint` commit fact on
+        // the first tick is exactly the deep pair for tip 60 (depth 6 ->
+        // height 55) — the failed poll advanced nothing (never 60, never
+        // the staged 65). The consumer persists THIS pair for reconnect.
         drop(events);
         assert_eq!(
-            monitor.checkpoint(),
-            (height(55), derived_hash(0xAA, 55)),
-            "a failed poll moves nothing silently"
+            checkpoint,
+            Some((height(55), derived_hash(0xAA, 55))),
+            "a failed poll moves nothing silently — the persisted resume pair \
+             is the first tick's Checkpoint commit"
         );
     }
 }
@@ -515,7 +627,7 @@ mod stream_capabilities {
     use futures::StreamExt as _;
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
-    use spdk_core::monitor::{CapabilitySet, ChainMonitor as _, MonitorEvent};
+    use spdk_core::monitor::{CapabilitySet, MonitorEvent};
     use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
 
@@ -568,8 +680,9 @@ mod stream_capabilities {
         )
         .await
         .expect("blindbit facade connect");
-        monitor.startup_sweep().expect("sweep arms");
 
+        // Events-only API: NO `startup_sweep` call — the stream opens
+        // straight into its catch-up.
         let mut events = monitor.events().expect("stream opens");
         let first = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
@@ -609,7 +722,7 @@ mod frigate_stream_capabilities {
     use futures::StreamExt as _;
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
-    use spdk_core::monitor::{CapabilitySet, ChainMonitor as _, MonitorEvent};
+    use spdk_core::monitor::{CapabilitySet, MonitorEvent};
     use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
 
     fn height(h: u32) -> Height {
@@ -657,8 +770,9 @@ mod frigate_stream_capabilities {
         )
         .await
         .expect("frigate facade connect");
-        monitor.startup_sweep().expect("sweep arms");
 
+        // Events-only API: NO `startup_sweep` call — the stream opens
+        // straight into its catch-up.
         let mut events = monitor.events().expect("stream opens");
         let first = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
@@ -707,8 +821,9 @@ mod frigate_stream_capabilities {
         )
         .await
         .expect("attested frigate facade connect");
-        monitor.startup_sweep().expect("sweep arms");
 
+        // Events-only API: NO `startup_sweep` call — the stream opens
+        // straight into its catch-up.
         let mut events = monitor.events().expect("stream opens");
         let first = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
@@ -724,6 +839,239 @@ mod frigate_stream_capabilities {
             ),
             "the agreeing cross-check adds verified_tip_with_hash to the \
              stream's opening declaration"
+        );
+    }
+}
+
+#[cfg(feature = "backend-blindbit-v1")]
+mod blindbit_events_only {
+    //! The events-only consumer API (consumer redesign): the consumer
+    //! `ChainMonitor` has NO pull methods — no `capabilities()`, no
+    //! `checkpoint()`, no `startup_sweep()`. Opening the stream STARTS the
+    //! catch-up, and everything the consumer used to pull arrives as facts:
+    //!
+    //! * E1 — the facade stream opens with NO `startup_sweep` call and the
+    //!   catch-up runs as the stream's first leg: opening `Capabilities`,
+    //!   catch-up facts, the fold's `MonitorEvent::Checkpoint` commit when
+    //!   the resume pair commits (tip 60, depth 6 → the pair (55, hash)),
+    //!   then `CaughtUp`.
+    //! * E2 — reconnect is driven by the last `Checkpoint` event: the
+    //!   consumer persists the payload and reconstructs a new
+    //!   `ChainMonitor::connect` from the `(height, block_hash)` pair; the
+    //!   reconnect re-sweeps ONLY `checkpoint+1..=tip` — the payment below
+    //!   the persisted checkpoint is NOT re-served.
+
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Amount, BlockHash, Network};
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::MonitorEvent;
+    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
+    use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
+
+    use crate::blindbit_payment;
+
+    /// Short test interval: quiet ticks must not wait the 10 s default.
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    fn derived_hash(prefix: u8, h: u32) -> BlockHash {
+        let mut bytes = [prefix; 32];
+        bytes[..4].copy_from_slice(&h.to_be_bytes());
+        BlockHash::from_byte_array(bytes)
+    }
+
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// A 60-block chain (prefix 0xAA) with ONE wallet payment planted at
+    /// height 55 — exactly the pair the fold commits for tip 60 at depth 6.
+    fn fixture_with_payment_at_55() -> scenario_matrix::BlindbitFixture {
+        const PAY_HEIGHT: u32 = 55;
+        let (b_scan, receiver) = test_keys();
+        let (tweak, out_key, mut utxo) = blindbit_payment(b_scan, &receiver);
+        let mut script = scenario_matrix::BlindbitScript::new_chain(60, 0xAA);
+        {
+            let block = script.blocks.get_mut(&PAY_HEIGHT).expect("pay block");
+            block.full_tweaks = vec![tweak];
+            block.cut_through_tweaks = vec![tweak];
+            block.filter_elements = vec![out_key];
+            utxo["block_height"] = serde_json::json!(PAY_HEIGHT);
+            utxo["block_hash"] = serde_json::json!(derived_hash(0xAA, PAY_HEIGHT).to_string());
+            block.utxos = vec![utxo];
+        }
+        scenario_matrix::BlindbitFixture::start(script)
+    }
+
+    async fn connect_at(
+        fixture: &scenario_matrix::BlindbitFixture,
+        checkpoint: (Height, BlockHash),
+    ) -> ChainMonitor {
+        let client = BlindbitClient::new(&fixture.url).expect("client");
+        let (b_scan, receiver) = test_keys();
+        ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            checkpoint,
+            HashSet::new(),
+            BackendConfig::Blindbit(
+                BlindbitConfig::new(client, Amount::from_sat(546))
+                    .with_poll_interval(POLL_INTERVAL)
+                    .expect("short non-zero interval"),
+            ),
+        )
+        .await
+        .expect("blindbit facade connect")
+    }
+
+    /// E1: the stream opens with NO `startup_sweep` call — catch-up runs as
+    /// the stream's FIRST leg: the opening `Capabilities`, catch-up facts
+    /// (the planted payment's `Confirmed`), the fold's `Checkpoint` commit
+    /// for the resume pair, then `CaughtUp`.
+    #[tokio::test]
+    async fn stream_opens_catch_up_without_a_sweep_call_and_serves_the_checkpoint_fact() {
+        let fixture = fixture_with_payment_at_55();
+        let mut monitor = connect_at(&fixture, (height(50), derived_hash(0xAA, 50))).await;
+
+        // Events-only API: NO `startup_sweep` call anywhere in this test.
+        let mut events = monitor
+            .events()
+            .expect("stream opens without any startup_sweep call");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (mut confirmed, mut caught_up, mut checkpoint) = (false, false, None);
+        let mut first = true;
+        while !(confirmed && caught_up && checkpoint.is_some()) {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("catch-up facts arrive in time")
+                .expect("the stream stays open through catch-up");
+            if first {
+                assert!(
+                    matches!(event, MonitorEvent::Capabilities(_)),
+                    "the stream is self-describing: the FIRST fact is Capabilities, got {event:?}"
+                );
+                first = false;
+                continue;
+            }
+            match event {
+                MonitorEvent::Confirmed(_) => confirmed = true,
+                MonitorEvent::CaughtUp => caught_up = true,
+                MonitorEvent::Checkpoint { height, block_hash } => {
+                    checkpoint = Some((height, block_hash));
+                }
+                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+                other => panic!("unexpected catch-up fact: {other:?}"),
+            }
+        }
+        assert_eq!(
+            checkpoint,
+            Some((height(55), derived_hash(0xAA, 55))),
+            "the fold's Checkpoint commit for tip 60 at depth 6 is the resume pair"
+        );
+        assert!(
+            confirmed,
+            "the catch-up serves the planted payment's Confirmed on the same stream"
+        );
+    }
+
+    /// E2: reconnect is driven by the last `Checkpoint` event — the
+    /// consumer persists the payload from E1's commit and reconstructs a
+    /// new `ChainMonitor` from the `(height, block_hash)` pair; the
+    /// reconnect re-sweeps ONLY `checkpoint+1..=tip`, so the payment below
+    /// the persisted checkpoint is NOT re-served.
+    #[tokio::test]
+    async fn persisted_checkpoint_payload_drives_the_reconnect() {
+        let fixture = fixture_with_payment_at_55();
+
+        // Run 1: catch-up from the original checkpoint, persist the LAST
+        // `Checkpoint` event's payload (the fold commits progressively as
+        // the sweep makes heights deep — the consumer persists the final
+        // commit, the pair that stands at `CaughtUp`).
+        let mut monitor = connect_at(&fixture, (height(50), derived_hash(0xAA, 50))).await;
+        let mut events = monitor.events().expect("first run stream opens");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut persisted: Option<(Height, BlockHash)> = None;
+        let mut caught_up = false;
+        while !caught_up {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("the first run's facts arrive in time")
+                .expect("the first run's stream stays open");
+            match event {
+                MonitorEvent::Checkpoint { height, block_hash } => {
+                    persisted = Some((height, block_hash));
+                }
+                MonitorEvent::CaughtUp => caught_up = true,
+                MonitorEvent::Capabilities(_)
+                | MonitorEvent::Extension(_)
+                | MonitorEvent::Tip { .. }
+                | MonitorEvent::Confirmed(_) => {}
+                other => panic!("unexpected first-run fact: {other:?}"),
+            }
+        }
+        drop(events);
+        drop(monitor);
+        assert_eq!(
+            persisted,
+            Some((height(55), derived_hash(0xAA, 55))),
+            "the consumer persists the Checkpoint event's (height, block_hash) pair"
+        );
+
+        // Run 2 (reconnect): construct from the PERSISTED pair only.
+        let mut reconnect = connect_at(&fixture, persisted.expect("persisted pair")).await;
+        let mut events = reconnect
+            .events()
+            .expect("reconnect stream opens without any startup_sweep call");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (mut tip, mut caught_up, mut re_served) = (None, false, false);
+        while !(caught_up && tip.is_some()) {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("the reconnect's facts arrive in time")
+                .expect("the reconnect's stream stays open");
+            match event {
+                MonitorEvent::Confirmed(_) => re_served = true,
+                MonitorEvent::CaughtUp => caught_up = true,
+                MonitorEvent::Tip { height, .. } if tip.is_none() => tip = Some(height),
+                MonitorEvent::Capabilities(_)
+                | MonitorEvent::Extension(_)
+                | MonitorEvent::Checkpoint { .. } => {}
+                other => panic!("unexpected reconnect fact: {other:?}"),
+            }
+        }
+        assert_eq!(
+            tip,
+            Some(height(60)),
+            "the reconnect observes the same tip on its catch-up"
+        );
+        assert!(
+            !re_served,
+            "the reconnect re-sweeps checkpoint+1..=tip (56..=60) — the payment \
+             below the persisted checkpoint (55) is NOT re-served"
         );
     }
 }
