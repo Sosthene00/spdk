@@ -19,7 +19,7 @@ longer receive fixes — every fix goes into the unified surface.
   checkpoint, owned_outpoints, config)` — wallet keys, the network, ONE
   hash-backed checkpoint `(Height, BlockHash)` and a `BackendConfig`:
   - `BackendConfig::Blindbit(BlindbitConfig)` — the blindbit oracle
-    client, a `dust_limit`, and a `poll_interval` (see below).
+    endpoint URL, a `dust_limit`, and a `poll_interval` (see below).
   - `BackendConfig::Frigate(FrigateConfig)` (feature `frigate`) — the
     electrum/friglet endpoint, `labels`, the persisted still-unspent
     `confirmed_outputs` and an

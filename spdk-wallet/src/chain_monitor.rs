@@ -20,7 +20,7 @@
 //!
 //! Construction still names the backend through [`BackendConfig`]:
 //!
-//! - [`BackendConfig::Blindbit`]: client, `dust_limit` and a `poll_interval` (default 10 s; zero is
+//! - [`BackendConfig::Blindbit`]: URL, `dust_limit` and a `poll_interval` (default 10 s; zero is
 //!   refused at construction — a zero interval busy-loops the server).
 //! - [`BackendConfig::Frigate`] (feature `"frigate"`): URL, `labels`, the persisted
 //!   still-unspent `Confirmed` outputs (the monitor rebuilds its subscriptions from them at
@@ -80,8 +80,8 @@ use spdk_core::monitor::{
 #[cfg(feature = "frigate")]
 use spdk_core::monitor::OutputEvent;
 
-/// Blindbit backend configuration (consumer redesign): the client, the
-/// dust limit and the live poll cadence.
+/// Blindbit backend configuration (consumer redesign): the oracle
+/// endpoint, the dust limit and the live poll cadence.
 ///
 /// The `poll_interval` defaults to 10 s; it cannot be constructed as zero
 /// ([`BlindbitConfig::with_poll_interval`] refuses it) — a zero interval
@@ -91,8 +91,10 @@ use spdk_core::monitor::OutputEvent;
 /// requires a new [`ChainMonitor`].
 #[cfg(feature = "backend-blindbit-v1")]
 pub struct BlindbitConfig {
-    /// The blindbit oracle client (probe + data path).
-    pub client: BlindbitClient,
+    /// The blindbit oracle endpoint (`host:port`, or an `http://` /
+    /// `https://` URL). Parsed when [`ChainMonitor::connect`] builds the
+    /// client.
+    pub url: String,
     /// Dust threshold for the dust-filtered endpoints (D6).
     pub dust_limit: Amount,
     poll_interval: Duration,
@@ -101,9 +103,9 @@ pub struct BlindbitConfig {
 #[cfg(feature = "backend-blindbit-v1")]
 impl BlindbitConfig {
     /// A config with the 10 s default `poll_interval`.
-    pub const fn new(client: BlindbitClient, dust_limit: Amount) -> Self {
+    pub fn new(url: impl Into<String>, dust_limit: Amount) -> Self {
         Self {
-            client,
+            url: url.into(),
             dust_limit,
             poll_interval: Duration::from_secs(10),
         }
@@ -218,7 +220,8 @@ impl ChainMonitor {
     /// # Errors
     ///
     /// Backend connect/identity failures surface as [`ChainError`] facts —
-    /// the monitor never scans on a mis-attested chain.
+    /// the monitor never scans on a mis-attested chain. An unparsable
+    /// blindbit URL is a [`ChainError::Consistency`] fact.
     pub async fn connect(
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
@@ -229,21 +232,27 @@ impl ChainMonitor {
     ) -> Result<Self, ChainError> {
         let engine = match config {
             #[cfg(feature = "backend-blindbit-v1")]
-            BackendConfig::Blindbit(cfg) => Engine::Blindbit {
-                session: Box::new(
-                    BlindbitMonitor::connect_and_resume_with_live(
-                        cfg.client,
-                        cfg.dust_limit,
-                        expected_network,
-                        b_scan,
-                        sp_receiver,
-                        owned_outpoints,
-                        checkpoint,
-                    )
-                    .await?,
-                ),
-                poll_interval: cfg.poll_interval,
-            },
+            BackendConfig::Blindbit(cfg) => {
+                let client =
+                    BlindbitClient::new(&cfg.url).map_err(|err| ChainError::Consistency {
+                        detail: format!("invalid blindbit url '{}': {err}", cfg.url),
+                    })?;
+                Engine::Blindbit {
+                    session: Box::new(
+                        BlindbitMonitor::connect_and_resume_with_live(
+                            client,
+                            cfg.dust_limit,
+                            expected_network,
+                            b_scan,
+                            sp_receiver,
+                            owned_outpoints,
+                            checkpoint,
+                        )
+                        .await?,
+                    ),
+                    poll_interval: cfg.poll_interval,
+                }
+            }
             #[cfg(feature = "frigate")]
             BackendConfig::Frigate(cfg) => Engine::Frigate(Box::new(
                 FrigateMonitor::connect(

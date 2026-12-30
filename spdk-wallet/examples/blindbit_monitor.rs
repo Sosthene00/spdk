@@ -14,7 +14,6 @@ use std::collections::HashSet;
 
 use futures::StreamExt as _;
 use spdk_wallet::{
-    backend_blindbit_v1::BlindbitClient,
     bitcoin::{
         Amount, Network,
         absolute::Height,
@@ -67,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
         checkpoint,
         HashSet::new(), // owned outpoints of earlier runs (persist these)
         BackendConfig::Blindbit(BlindbitConfig::new(
-            BlindbitClient::new(BLINDBIT_URL)?,
+            BLINDBIT_URL,
             Amount::from_sat(DUST_LIMIT_SATS),
         )),
     )

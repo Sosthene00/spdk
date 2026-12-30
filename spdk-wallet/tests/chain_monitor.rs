@@ -82,7 +82,6 @@ mod blindbit_variant {
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
     use spdk_core::monitor::MonitorEvent;
-    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
 
     use crate::blindbit_payment;
@@ -138,7 +137,6 @@ mod blindbit_variant {
             block.utxos = vec![utxo];
         }
         let fixture = scenario_matrix::BlindbitFixture::start(script);
-        let client = BlindbitClient::new(&fixture.url).expect("client");
 
         let mut monitor = ChainMonitor::connect(
             b_scan,
@@ -146,7 +144,7 @@ mod blindbit_variant {
             Network::Regtest,
             (height(50), derived_hash(0xAA, 50)),
             HashSet::new(),
-            BackendConfig::Blindbit(BlindbitConfig::new(client, Amount::from_sat(546))),
+            BackendConfig::Blindbit(BlindbitConfig::new(&fixture.url, Amount::from_sat(546))),
         )
         .await
         .expect("blindbit facade connect");
@@ -279,11 +277,9 @@ mod blindbit_poll_interval {
 
     use bitcoin::Amount;
     use spdk_wallet::BlindbitConfig;
-    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
 
     fn config() -> BlindbitConfig {
-        let client = BlindbitClient::new("127.0.0.1:1").expect("client");
-        BlindbitConfig::new(client, Amount::from_sat(546))
+        BlindbitConfig::new("127.0.0.1:1", Amount::from_sat(546))
     }
 
     /// C3: the default poll interval is 10 s and a non-zero override is
@@ -349,7 +345,6 @@ mod blindbit_long_lived_stream {
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
     use spdk_core::monitor::{ChainError, MonitorEvent};
-    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
 
     /// Short test interval: quiet ticks must not wait the 10 s default.
@@ -383,7 +378,6 @@ mod blindbit_long_lived_stream {
     /// A facade bound at checkpoint `(50, 0xAA-50)` against a 60-block
     /// fixture, with the SHORT test poll interval.
     async fn connect_monitor(fixture: &scenario_matrix::BlindbitFixture) -> ChainMonitor {
-        let client = BlindbitClient::new(&fixture.url).expect("client");
         let (b_scan, receiver) = test_keys();
         ChainMonitor::connect(
             b_scan,
@@ -392,7 +386,7 @@ mod blindbit_long_lived_stream {
             (height(50), derived_hash(0xAA, 50)),
             HashSet::new(),
             BackendConfig::Blindbit(
-                BlindbitConfig::new(client, Amount::from_sat(546))
+                BlindbitConfig::new(&fixture.url, Amount::from_sat(546))
                     .with_poll_interval(POLL_INTERVAL)
                     .expect("short non-zero interval"),
             ),
@@ -628,7 +622,6 @@ mod stream_capabilities {
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
     use spdk_core::monitor::{CapabilitySet, MonitorEvent};
-    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
 
     fn height(h: u32) -> Height {
@@ -664,7 +657,6 @@ mod stream_capabilities {
         let fixture = scenario_matrix::BlindbitFixture::start(
             scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
         );
-        let client = BlindbitClient::new(&fixture.url).expect("client");
         let (b_scan, receiver) = test_keys();
         let mut monitor = ChainMonitor::connect(
             b_scan,
@@ -673,7 +665,7 @@ mod stream_capabilities {
             (height(50), derived_hash(0xAA, 50)),
             HashSet::new(),
             BackendConfig::Blindbit(
-                BlindbitConfig::new(client, Amount::from_sat(546))
+                BlindbitConfig::new(&fixture.url, Amount::from_sat(546))
                     .with_poll_interval(Duration::from_millis(25))
                     .expect("short non-zero interval"),
             ),
@@ -872,7 +864,6 @@ mod blindbit_events_only {
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
     use spdk_core::monitor::MonitorEvent;
-    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
     use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
 
     use crate::blindbit_payment;
@@ -928,7 +919,6 @@ mod blindbit_events_only {
         fixture: &scenario_matrix::BlindbitFixture,
         checkpoint: (Height, BlockHash),
     ) -> ChainMonitor {
-        let client = BlindbitClient::new(&fixture.url).expect("client");
         let (b_scan, receiver) = test_keys();
         ChainMonitor::connect(
             b_scan,
@@ -937,7 +927,7 @@ mod blindbit_events_only {
             checkpoint,
             HashSet::new(),
             BackendConfig::Blindbit(
-                BlindbitConfig::new(client, Amount::from_sat(546))
+                BlindbitConfig::new(&fixture.url, Amount::from_sat(546))
                     .with_poll_interval(POLL_INTERVAL)
                     .expect("short non-zero interval"),
             ),

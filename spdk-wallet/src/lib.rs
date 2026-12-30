@@ -19,7 +19,6 @@
 //! ```
 //! use futures::StreamExt as _;
 //! use spdk_wallet::{
-//!     backend_blindbit_v1::BlindbitClient,
 //!     bitcoin::{Amount, Network, absolute::Height, blockdata::constants::genesis_block,
 //!               secp256k1::SecretKey},
 //!     client::{SpClient, SpendKey},
@@ -58,7 +57,7 @@
 //!     checkpoint,
 //!     HashSet::new(),
 //!     BackendConfig::Blindbit(BlindbitConfig::new(
-//!         BlindbitClient::new("127.0.0.1:8080").unwrap(),
+//!         "127.0.0.1:8080",
 //!         Amount::from_sat(546),
 //!     )),
 //! )
