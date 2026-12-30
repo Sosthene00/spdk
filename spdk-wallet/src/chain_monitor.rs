@@ -247,7 +247,11 @@ impl ChainMonitor {
     ///
     /// Backend connect/identity failures surface as [`ChainError`] facts —
     /// the monitor never scans on a mis-attested chain. An unparsable
-    /// blindbit URL is a [`ChainError::Consistency`] fact.
+    /// blindbit URL is a [`ChainError::ContractViolation`] fact: a config
+    /// typo is a request-side violation, not a backend-data check (CM-R3).
+    /// Frigate asymmetry: the frigate URL is parsed inside the electrum
+    /// client, so an unparsable frigate URL does NOT fail here — it
+    /// surfaces later on the stream as `ConnectionLost`.
     pub async fn connect(
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
@@ -259,10 +263,17 @@ impl ChainMonitor {
         let engine = match config {
             #[cfg(feature = "backend-blindbit-v1")]
             BackendConfig::Blindbit(cfg) => {
-                let client =
-                    BlindbitClient::new(&cfg.url).map_err(|err| ChainError::Consistency {
+                // CM-R3: a config typo never touched backend data —
+                // `Consistency` is documented as backend-data checks, so the
+                // URL-parse failure is classified as the request-side
+                // violation it is. (Frigate asymmetry: the frigate URL is
+                // parsed inside the electrum client, surfacing there as
+                // `ConnectionLost` — see the `connect` doc.)
+                let client = BlindbitClient::new(&cfg.url).map_err(|err| {
+                    ChainError::ContractViolation {
                         detail: format!("invalid blindbit url '{}': {err}", cfg.url),
-                    })?;
+                    }
+                })?;
                 // CM-R1: a first-run (birth) bind suspends the wrapped
                 // session's D-J zero-match gate for the first sweep (the
                 // engine re-arms it on `CaughtUp`); a resume keeps the gate
@@ -320,7 +331,9 @@ impl ChainMonitor {
     /// leg (pull is truth, CONTRACT rule 3/5): catch-up facts, the fold's
     /// `MonitorEvent::Checkpoint` commits and `CaughtUp` all arrive on this
     /// one stream. Re-opening on the same instance finds the engine gate
-    /// already armed — that is not an error.
+    /// already armed — that is not an error: the swallow is pinned to the
+    /// engine's "already ran" one-shot gate refusal, and any OTHER
+    /// `Consistency` fact propagates (CM-R3, rule 4).
     ///
     /// The stream is SELF-DESCRIBING (CONTRACT rule 12): its FIRST fact is
     /// `MonitorEvent::Capabilities` carrying the wrapped backend's REAL
@@ -354,7 +367,13 @@ impl ChainMonitor {
                 // armed (the engine's one-shot `Consistency`) — not an
                 // error.
                 match (**session).startup_sweep() {
-                    Ok(()) | Err(ChainError::Consistency { .. }) => {}
+                    Ok(()) => {}
+                    // CM-R3: swallow ONLY the one-shot gate's "already ran"
+                    // refusal (a re-open is not an error) — any OTHER
+                    // `Consistency` fact is a real backend-data problem and
+                    // propagates (rule 4: failures are facts, never
+                    // swallowed).
+                    Err(err) if is_already_swept(&err) => {}
                     Err(fact) => return Err(fact),
                 }
                 // The stream is SELF-DESCRIBING (consumer redesign): the
@@ -373,7 +392,10 @@ impl ChainMonitor {
                 // blindbit arm): the wrapped engine's one-shot gate is
                 // armed internally, never by the consumer.
                 match (**monitor).startup_sweep() {
-                    Ok(()) | Err(ChainError::Consistency { .. }) => {}
+                    Ok(()) => {}
+                    // CM-R3: same tightened guard as the blindbit arm —
+                    // only the "already ran" refusal is swallowable.
+                    Err(err) if is_already_swept(&err) => {}
                     Err(fact) => return Err(fact),
                 }
                 let caps = *BackendSurface::capabilities(&**monitor);
@@ -553,3 +575,55 @@ fn blindbit_long_lived_stream<'a>(
     )
 }
 
+
+/// The ONLY swallowable `startup_sweep` refusal: the engine's one-shot gate
+/// reporting "already ran" (re-opening the facade stream finds the gate
+/// armed — not an error). Any OTHER `Consistency` fact is a real
+/// backend-data problem and must propagate — failures are facts, never
+/// swallowed (CONTRACT rule 4; CM-R3: the previous blanket
+/// `Err(ChainError::Consistency { .. })` arm swallowed every backend-data
+/// check failure as "already swept").
+fn is_already_swept(err: &ChainError) -> bool {
+    matches!(
+        err,
+        ChainError::Consistency { detail } if detail.contains("already ran")
+    )
+}
+
+#[cfg(test)]
+mod swallow_guard_tests {
+    //! CM-R3: the negative side of the swallow guard is only observable at
+    //! this helper — the wrapped engines' `startup_sweep` refuse ONLY with
+    //! the "already ran" detail, so a facade-level test cannot distinguish
+    //! the old blanket arm from the tightened one.
+
+    use super::is_already_swept;
+    use spdk_core::monitor::ChainError;
+
+    /// The facade swallows ONLY the one-shot gate refusal; a foreign
+    /// `Consistency` detail (a real backend-data check failure) must
+    /// propagate, and non-`Consistency` facts never match.
+    #[test]
+    fn only_the_already_ran_gate_refusal_is_swallowed() {
+        let gate = ChainError::Consistency {
+            detail: "startup sweep is one-shot and already ran".to_owned(),
+        };
+        assert!(
+            is_already_swept(&gate),
+            "the gate's own 'already ran' refusal is swallowed (a re-open is not an error)"
+        );
+        let foreign = ChainError::Consistency {
+            detail: "hash mismatch at height 42".to_owned(),
+        };
+        assert!(
+            !is_already_swept(&foreign),
+            "a foreign Consistency fact is a backend-data problem — it propagates"
+        );
+        assert!(
+            !is_already_swept(&ChainError::ConnectionLost {
+                detail: "startup sweep is one-shot and already ran".to_owned(),
+            }),
+            "non-Consistency facts are never swallowable"
+        );
+    }
+}

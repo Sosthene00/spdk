@@ -26,7 +26,9 @@ pub enum ChainError {
     SweepFailed { detail: String },
     /// The shared event contract (see `CONTRACT.md`) was violated by the
     /// request itself, e.g. consuming live events before the mandatory
-    /// one-shot startup sweep.
+    /// one-shot startup sweep, or an unparsable backend URL in the
+    /// consumer's config (CM-R3: a config typo is a request-side violation —
+    /// backend-data checks are [`ChainError::Consistency`]).
     ContractViolation { detail: String },
 }
 

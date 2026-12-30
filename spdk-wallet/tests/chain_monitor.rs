@@ -1228,3 +1228,114 @@ mod blindbit_events_only {
         );
     }
 }
+
+#[cfg(feature = "backend-blindbit-v1")]
+mod blindbit_url_classification {
+    //! CM-R3 error-surface bundle (2026-12-30 ponytail review should-fix):
+    //! items 1/2 — the URL-parse error path and the re-open swallow guard.
+    //! CM-R3 items 1/2: an unparsable blindbit URL is a REQUEST-side
+    //! violation — the consumer handed the monitor a config typo.
+    //! `ChainError::Consistency` is documented as backend-data checks (hash
+    //! mismatch, gap in range, checkpoint confusion); a config typo never
+    //! touched backend data. Classified `ContractViolation`.
+    //!
+    //! Contracts pinned here (red-first against a facade classifying the
+    //! URL-parse failure as `Consistency`):
+    //!
+    //! * U1 — `ChainMonitor::connect` with a garbage blindbit URL fails
+    //!   BEFORE any network I/O with `ChainError::ContractViolation`.
+    //! * U2 — re-opening `events()` on the same instance is not an error:
+    //!   the facade swallows the engine's one-shot gate refusal ("already
+    //!   ran") — and ONLY that (the unit test on `is_already_swept` in
+    //!   `src/chain_monitor.rs` pins the negative side).
+
+    use std::collections::HashSet;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Amount, BlockHash, Network};
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::ChainError;
+    use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    fn derived_hash(prefix: u8, h: u32) -> BlockHash {
+        let mut bytes = [prefix; 32];
+        bytes[..4].copy_from_slice(&h.to_be_bytes());
+        BlockHash::from_byte_array(bytes)
+    }
+
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// U1: a garbage URL refuses connect with `ContractViolation` (a config
+    /// typo is a request-side violation, not a backend-data consistency
+    /// check).
+    #[tokio::test]
+    async fn unparsable_blindbit_url_is_a_contract_violation() {
+        let (b_scan, receiver) = test_keys();
+        let result = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(0), derived_hash(0xAA, 0)),
+            HashSet::new(),
+            BackendConfig::Blindbit(BlindbitConfig::new("%zz", Amount::from_sat(546))),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("a garbage blindbit URL must refuse connect before any I/O");
+        };
+        assert!(
+            matches!(err, ChainError::ContractViolation { .. }),
+            "an unparsable blindbit URL is a request-side ContractViolation, \
+             not a backend-data Consistency: {err:?}"
+        );
+    }
+
+    /// U2: re-opening the stream on the same instance finds the engine gate
+    /// already armed — swallowed, not an error (the tightened guard pins the
+    /// swallow to the "already ran" refusal; a foreign `Consistency` fact
+    /// would propagate).
+    #[tokio::test]
+    async fn reopening_events_finds_the_gate_already_armed_not_an_error() {
+        let fixture = scenario_matrix::BlindbitFixture::start(
+            scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
+        );
+        let (b_scan, receiver) = test_keys();
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(50), derived_hash(0xAA, 50)),
+            HashSet::new(),
+            BackendConfig::Blindbit(BlindbitConfig::new(&fixture.url, Amount::from_sat(546))),
+        )
+        .await
+        .expect("blindbit facade connect");
+
+        let first = monitor.events().expect("the first open arms the gate");
+        drop(first);
+        let reopened = monitor
+            .events()
+            .expect("a re-open finds the gate already armed — not an error");
+        drop(reopened);
+    }
+}
