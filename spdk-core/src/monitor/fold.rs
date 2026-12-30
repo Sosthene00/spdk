@@ -219,9 +219,9 @@ impl MonitorFold {
                 state: OutputState::Confirmed,
             });
             if let Ok(confirmed_height) = Height::from_consensus(pending.height)
-                && confirmed_height > self.checkpoint.0
+                && let Some(event) = self.commit_pair(confirmed_height, pending.block_hash)
             {
-                self.checkpoint = (confirmed_height, pending.block_hash);
+                events.push(event);
             }
         }
         events
@@ -339,8 +339,11 @@ impl MonitorFold {
     /// committed hash was observed in the backend's own data path (D3) — a
     /// header notification or the connect tip — and heights without this
     /// wallet's outputs commit too (D-K, the quiet-wallet case). Never
-    /// regresses the checkpoint.
-    pub fn commit_deep_observed(&mut self) {
+    /// regresses the checkpoint. Returns the [`MonitorEvent::Checkpoint`]
+    /// fact when the committed pair moved (empty when nothing committed —
+    /// the deep window held no observed height, or the deepest observed
+    /// deep height was already committed).
+    pub fn commit_deep_observed(&mut self) -> Vec<MonitorEvent> {
         // confirms(h) ⟺ tip - h + 1 ≥ depth ⟺ h ≤ tip - (depth - 1): scan
         // the deep window downward for the deepest observed height that is
         // still ahead of the committed checkpoint.
@@ -348,18 +351,18 @@ impl MonitorFold {
             .depth_tip
             .checked_sub(self.depth.saturating_sub(1))
         else {
-            return;
+            return Vec::new();
         };
         let committed = self.checkpoint.0.to_consensus_u32();
         while candidate > committed {
             if let Some(&hash) = self.observed_blocks.get(&candidate)
                 && let Ok(height) = Height::from_consensus(candidate)
             {
-                self.checkpoint = (height, hash);
-                return;
+                return self.commit_pair(height, hash).into_iter().collect();
             }
             candidate -= 1;
         }
+        Vec::new()
     }
 
     /// CM-FIX grok F6, moved behind the gate (CM-FIX F13: the fold fields
@@ -373,11 +376,16 @@ impl MonitorFold {
     /// — so the commit logic scans only heights strictly below the queued
     /// one; the true tip is restored immediately after. Mempool legs (height
     /// 0) have no confirming block to be jumped past, so `None` commits
-    /// uncapped.
-    pub fn commit_deep_observed_capped(&mut self, min_queued_height: Option<u32>) {
+    /// uncapped. Returns the [`MonitorEvent::Checkpoint`] fact when the
+    /// (capped) commit moved the committed pair — the deferred commit fires
+    /// once the queued fetch drains and the cap lifts, never while the cap
+    /// holds.
+    pub fn commit_deep_observed_capped(
+        &mut self,
+        min_queued_height: Option<u32>,
+    ) -> Vec<MonitorEvent> {
         let Some(min_queued) = min_queued_height else {
-            self.commit_deep_observed();
-            return;
+            return self.commit_deep_observed();
         };
         let true_tip = self.depth_tip;
         self.depth_tip = true_tip.min(
@@ -385,8 +393,23 @@ impl MonitorFold {
                 .saturating_sub(1)
                 .saturating_add(self.depth.saturating_sub(1)),
         );
-        self.commit_deep_observed();
+        let events = self.commit_deep_observed();
         self.depth_tip = true_tip;
+        events
+    }
+
+    /// Commit the pair forward and return its [`MonitorEvent::Checkpoint`]
+    /// fact when the committed pair moved. Never regresses: a height at or
+    /// below the committed checkpoint commits nothing and fires nothing.
+    fn commit_pair(&mut self, height: Height, block_hash: BlockHash) -> Option<MonitorEvent> {
+        if height > self.checkpoint.0 {
+            self.checkpoint = (height, block_hash);
+            return Some(MonitorEvent::Checkpoint {
+                height,
+                block_hash,
+            });
+        }
+        None
     }
 
     /// Read-only view of the owned output rows (D5 reserved schema). The
@@ -623,9 +646,12 @@ impl MonitorFold {
 
         // The checkpoint only ever commits onto a DEEP height (D5): a
         // shallow tip block stays uncommitted so the re-sweep re-derives
-        // everything the depth buffer still holds.
-        if height > self.checkpoint.0 && self.confirms(discovery.height) {
-            self.checkpoint = (height, block_hash);
+        // everything the depth buffer still holds. The commit fires the
+        // `Checkpoint` fact when the committed pair moves.
+        if self.confirms(discovery.height)
+            && let Some(event) = self.commit_pair(height, block_hash)
+        {
+            events.push(event);
         }
         // D-G: spends held behind this fold's confirmations release now,
         // appended after them (Confirmed-before-Spent across the gate).
@@ -818,11 +844,12 @@ impl MonitorFold {
                 None => i += 1,
             }
         }
-        let events = ordered;
+        let mut events = ordered;
         // Deep fold only (the caller gates on the depth buffer): the
-        // checkpoint commits onto this height.
-        if block.height > self.checkpoint.0 {
-            self.checkpoint = (block.height, block.block_hash);
+        // checkpoint commits onto this height, firing the `Checkpoint`
+        // fact when the committed pair moves.
+        if let Some(event) = self.commit_pair(block.height, block.block_hash) {
+            events.push(event);
         }
         events
     }
@@ -1059,11 +1086,222 @@ mod tests {
     use bitcoin::{BlockHash, OutPoint, Txid};
 
     use super::{BlockLink, MonitorFold, SweepDiscovery};
-    use crate::monitor::{MonitorEvent, SpendEvent};
+    use crate::monitor::{MonitorEvent, OutputEvent, SpendEvent};
     use crate::scanner::DiscoveredOutput;
 
     fn hash(byte: u8) -> BlockHash {
         BlockHash::from_byte_array([byte; 32])
+    }
+
+    /// Distinct hashes for heights above 255 (the tip-906 checkpoint fixtures).
+    fn bh(n: u64) -> BlockHash {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        BlockHash::from_byte_array(bytes)
+    }
+
+    /// RED PROBE (temporary): the fold's committed pair must surface as a
+    /// `Checkpoint` event when it moves. Compiles against the base (where
+    /// `commit_deep_observed` returns nothing) and fails at runtime on the
+    /// event's absence.
+    #[test]
+    fn checkpoint_event_probe_red() {
+        let mut fold = MonitorFold::new((h(894), bh(894)));
+        for height in 895..=906u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: bh(u64::from(height)),
+                parent_hash: bh(u64::from(height - 1)),
+            })
+            .expect("fresh heights record cleanly");
+        }
+        let events = fold.commit_deep_observed();
+        let debug = format!("{events:?}");
+        assert!(
+            debug.contains("Checkpoint"),
+            "RED probe: the committed pair must surface as a Checkpoint event, got {debug}"
+        );
+    }
+
+    /// The header-leg commit fires `Checkpoint` at the deepest hash-observed
+    /// height the depth tip makes deep: at tip 906 and the default depth 6
+    /// that is 901 (`tip - 5`) — never 900 (`tip - CONFIRMATION_DEPTH`, one
+    /// block too far back) and never 906 (the shallow tip). A commit that
+    /// does not move the committed pair fires nothing.
+    #[test]
+    fn header_commit_emits_checkpoint_at_the_deepest_deep_observed_height() {
+        let mut fold = MonitorFold::new((h(894), bh(894)));
+        for height in 895..=906u32 {
+            fold.observe_block(BlockLink {
+                height,
+                hash: bh(u64::from(height)),
+                parent_hash: bh(u64::from(height - 1)),
+            })
+            .expect("fresh heights record cleanly");
+        }
+        let events = fold.commit_deep_observed();
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly one Checkpoint fact for one commit, got {events:?}"
+        );
+        assert_eq!(
+            events[0],
+            MonitorEvent::Checkpoint {
+                height: h(901),
+                block_hash: bh(901),
+            },
+            "tip 906 at depth 6 commits 901, not 900 and not 906, got {events:?}"
+        );
+        assert_eq!(fold.checkpoint(), (h(901), bh(901)));
+
+        // Quiet repeat: the committed pair did not move — no event.
+        assert!(
+            fold.commit_deep_observed().is_empty(),
+            "a commit that does not move the pair fires nothing"
+        );
+    }
+
+    /// A quiet advance over an UNOBSERVED deep window commits nothing: the
+    /// checkpoint commits only on heights the backend's own data path
+    /// attested (D3), so an unobserved window fires no `Checkpoint` event.
+    #[test]
+    fn deep_window_without_observed_heights_commits_nothing() {
+        let mut fold = MonitorFold::new((h(894), bh(894)));
+        fold.observe_block(BlockLink {
+            height: 906,
+            hash: bh(906),
+            parent_hash: bh(905),
+        })
+        .expect("fresh height records cleanly");
+
+        let events = fold.commit_deep_observed();
+        assert!(
+            events.is_empty(),
+            "the deep window 900..=901 was never observed — nothing commits, got {events:?}"
+        );
+        assert_eq!(
+            fold.checkpoint(),
+            (h(894), bh(894)),
+            "the committed pair never moves without an observed deep height"
+        );
+    }
+
+    /// The `Checkpoint` fact never regresses: a deep fold at or below the
+    /// committed height emits no event and leaves the committed pair alone.
+    #[test]
+    fn checkpoint_event_never_regresses() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(2);
+        // Held at 6 (1 conf < 2), confirmed by the fold at 7: the pair
+        // commits onto 6 and fires its event.
+        let held = fold.on_sweep_discovery(&discovery(
+            6,
+            Some(hash(6)),
+            vec![(txid(1), 0, discovered())],
+        ));
+        assert!(held.is_empty(), "the discovery is 1 deep — held");
+        let confirmed = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert_eq!(
+            confirmed,
+            vec![
+                MonitorEvent::Confirmed(OutputEvent {
+                    txid: txid(1),
+                    vout: 0,
+                    block_hash: Some(hash(6)),
+                    confirmation_depth: 2,
+                    spend: Some(discovered()),
+                }),
+                MonitorEvent::Checkpoint {
+                    height: h(6),
+                    block_hash: hash(6),
+                },
+            ],
+            "Confirmed then the Checkpoint fact for the moved pair, got {confirmed:?}"
+        );
+        assert_eq!(fold.checkpoint(), (h(6), hash(6)));
+
+        // Regression attempt 1: a re-served discovery at the committed
+        // height moves nothing.
+        let re_served = fold.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![]));
+        assert!(
+            re_served.iter().all(
+                |event| !matches!(event, MonitorEvent::Checkpoint { .. })
+            ),
+            "a re-serve at the committed height fires no Checkpoint, got {re_served:?}"
+        );
+        assert_eq!(fold.checkpoint(), (h(6), hash(6)));
+
+        // Regression attempt 2: a deep fold BELOW the committed height is
+        // skipped whole — below-checkpoint discoveries are already reflected
+        // in it and are never re-emitted (the checkpoint never regresses).
+        let below = fold.on_sweep_discovery(&discovery(
+            5,
+            Some(hash(5)),
+            vec![(txid(2), 0, discovered())],
+        ));
+        assert!(
+            below.is_empty(),
+            "a discovery below the checkpoint is never re-emitted, got {below:?}"
+        );
+        assert_eq!(fold.checkpoint(), (h(6), hash(6)), "the pair never regresses");
+    }
+
+    /// The frigate queued-fetch cap holds: a commit capped behind a queued
+    /// fetch never passes the queued height (the deferred commit fires once
+    /// the cap lifts), and a queued height ABOVE the deep candidate does not
+    /// defer anything.
+    #[test]
+    fn capped_commit_never_passes_a_queued_fetch_height() {
+        let observed = |fold: &mut MonitorFold| {
+            for height in 895..=906u32 {
+                fold.observe_block(BlockLink {
+                    height,
+                    hash: bh(u64::from(height)),
+                    parent_hash: bh(u64::from(height - 1)),
+                })
+                .expect("fresh heights record cleanly");
+            }
+        };
+
+        // A queued fetch at 899 caps the commit at 898 — never at or above
+        // the queued height.
+        let mut fold = MonitorFold::new((h(894), bh(894)));
+        observed(&mut fold);
+        let events = fold.commit_deep_observed_capped(Some(899));
+        assert_eq!(
+            events,
+            vec![MonitorEvent::Checkpoint {
+                height: h(898),
+                block_hash: bh(898),
+            }],
+            "the capped commit stays strictly below the queued height 899, got {events:?}"
+        );
+        assert_eq!(fold.checkpoint(), (h(898), bh(898)));
+
+        // The deferred commit fires once the queued fetch drains (cap lifts):
+        // the pair moves onto 901 and fires its event.
+        let events = fold.commit_deep_observed_capped(None);
+        assert_eq!(
+            events,
+            vec![MonitorEvent::Checkpoint {
+                height: h(901),
+                block_hash: bh(901),
+            }],
+            "the deferred commit fires when the cap lifts, got {events:?}"
+        );
+
+        // A queued height ABOVE the deep candidate defers nothing.
+        let mut fold = MonitorFold::new((h(894), bh(894)));
+        observed(&mut fold);
+        let events = fold.commit_deep_observed_capped(Some(902));
+        assert_eq!(
+            events,
+            vec![MonitorEvent::Checkpoint {
+                height: h(901),
+                block_hash: bh(901),
+            }],
+            "a queued fetch at 902 does not hold back the 901 commit, got {events:?}"
+        );
     }
 
     fn txid(byte: u8) -> Txid {
@@ -1118,7 +1356,20 @@ mod tests {
         ));
         assert!(held.is_empty(), "the discovery is 1 deep — held");
         let confirmed = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
-        assert_eq!(confirmed.len(), 1, "the discovery confirms at depth 2");
+        assert_eq!(
+            confirmed.len(),
+            2,
+            "the discovery confirms at depth 2 and its commit fires the Checkpoint fact, got {confirmed:?}"
+        );
+        assert!(matches!(&confirmed[0], MonitorEvent::Confirmed(_)));
+        assert_eq!(
+            confirmed[1],
+            MonitorEvent::Checkpoint {
+                height: h(6),
+                block_hash: hash(6),
+            },
+            "the commit onto the drained height fires its Checkpoint fact, got {confirmed:?}"
+        );
 
         // The spend's block hash was NEVER observed: fail closed — hold.
         let spend = SpendEvent {
@@ -1240,11 +1491,20 @@ mod tests {
         );
 
         // The tip advances past the depth gate: the fold emits the
-        // Confirmed first, then the released Spent.
+        // Confirmed, the Checkpoint fact for the moved pair, then the
+        // released Spent (Confirmed-before-Spent still holds).
         let events = fold.on_sweep_discovery(&discovery(105, Some(hash(105)), vec![]));
-        assert_eq!(events.len(), 2, "Confirmed then released Spent, got {events:?}");
+        assert_eq!(events.len(), 3, "Confirmed + Checkpoint + released Spent, got {events:?}");
         assert!(matches!(events[0], MonitorEvent::Confirmed(ref o) if o.txid == txid(1)));
-        assert!(matches!(events[1], MonitorEvent::Spent(_)));
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint {
+                height: h(100),
+                block_hash: hash(100),
+            },
+            "the drain's commit fires its Checkpoint fact, got {events:?}"
+        );
+        assert!(matches!(events[2], MonitorEvent::Spent(_)));
     }
 
     /// CM-FIX (grok review 2026-12-25 finding 3): after the sweep completes,
@@ -1375,8 +1635,9 @@ mod tests {
         let events = fold
             .on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
         assert!(
-            matches!(events.as_slice(), [MonitorEvent::Confirmed(_)]),
-            "block 100 is 6 deep at tip 105, got {events:?}"
+            matches!(events.as_slice(), [MonitorEvent::Confirmed(_), MonitorEvent::Checkpoint { height, block_hash }]
+                if *height == h(100) && *block_hash == hash(100)),
+            "block 100 is 6 deep at tip 105 — Confirmed plus the commit's Checkpoint fact, got {events:?}"
         );
 
         // Its confirmed spend sits in block 105 — the tip itself: 1 conf,
@@ -1475,8 +1736,9 @@ mod tests {
         }
         let events = fold.on_sweep_discovery(&discovery(10, Some(hash(210)), vec![]));
         assert!(
-            matches!(events.as_slice(), [MonitorEvent::Confirmed(_)]),
-            "the held output confirms, exactly once, with no dead-chain spend, got {events:?}"
+            matches!(events.as_slice(), [MonitorEvent::Confirmed(_), MonitorEvent::Checkpoint { height, block_hash }]
+                if *height == h(5) && *block_hash == hash(5)),
+            "the held output confirms, exactly once, with no dead-chain spend — and the pair commits onto it, got {events:?}"
         );
 
         // The spend re-derives on the NEW chain (block 6', hash 206) and
@@ -1569,8 +1831,9 @@ mod tests {
         let events = fold
             .on_sweep_discovery(&discovery(5, Some(hash(205)), vec![(txid(1), 0, discovered())]));
         assert!(
-            matches!(events.as_slice(), [MonitorEvent::Confirmed(_)]),
-            "the payment re-confirms on the new chain with no stale spend, got {events:?}"
+            matches!(events.as_slice(), [MonitorEvent::Confirmed(_), MonitorEvent::Checkpoint { height, block_hash }]
+                if *height == h(5) && *block_hash == hash(205)),
+            "the payment re-confirms on the new chain with no stale spend — and the pair commits onto it, got {events:?}"
         );
         assert!(
             fold.pending_spends.is_empty(),

@@ -309,6 +309,8 @@ mod blindbit_long_lived_stream {
                 MonitorEvent::Extension(_) => extension = true,
                 MonitorEvent::CaughtUp => caught_up = true,
                 MonitorEvent::Tip { height, .. } if tip.is_none() => tip = Some(height),
+                // The fold commit fact flows with the opening facts.
+                MonitorEvent::Checkpoint { .. } => {}
                 other => panic!("unexpected opening fact: {other:?}"),
             }
         }
@@ -372,6 +374,8 @@ mod blindbit_long_lived_stream {
                 // fact (CONTRACT rules 10/11).
                 MonitorEvent::Extension(_) => panic!("duplicate Extension fact on one stream"),
                 MonitorEvent::CaughtUp => panic!("duplicate CaughtUp fact on one stream"),
+                // The fold commit fact may move with the later tip.
+                MonitorEvent::Checkpoint { .. } => {}
                 other => panic!("unexpected fact while waiting for the later tip: {other:?}"),
             }
         }

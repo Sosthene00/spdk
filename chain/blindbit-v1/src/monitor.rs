@@ -1089,12 +1089,14 @@ mod tests {
         session.startup_sweep().expect("sweep");
         let events: Vec<_> =
             block_on(session.events().expect("events").collect::<Vec<_>>());
-        // The pull leg sweeps 100..=105 (empty, no live source) and closes
-        // with its D-E stream facts (CM-FIX grok F9 residual): the observed
-        // pull tip, then `CaughtUp` (readiness).
+        // The pull leg sweeps 100..=105 (empty, no live source): the settle
+        // commits the deepest deep observed height (100) and fires its
+        // Checkpoint fact, then the D-E stream facts (CM-FIX grok F9
+        // residual): the observed pull tip, then `CaughtUp` (readiness).
         assert_eq!(
             events,
             vec![
+                MonitorEvent::Checkpoint { height: height(100), block_hash: hash_a },
                 MonitorEvent::Tip { height: height(105), block_hash: hash_a },
                 MonitorEvent::CaughtUp,
             ],
@@ -1234,10 +1236,25 @@ mod tests {
             events.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
             "201 empty blocks are the expected birth-sweep case — no D-J hard-fail, got {events:?}"
         );
+        // Every newly-deep empty birth-sweep height moves the committed
+        // pair and fires its Checkpoint fact; beside them the leg closes
+        // with Tip then CaughtUp.
         assert_eq!(
-            events.len(),
+            events
+                .iter()
+                .filter(|e| matches!(e, MonitorEvent::Checkpoint { .. }))
+                .count(),
+            196,
+            "heights 100..=295 (tip 300, depth 6) each commit and fire their Checkpoint fact, got {events:?}"
+        );
+        let non_checkpoint: Vec<_> = events
+            .iter()
+            .filter(|e| !matches!(e, MonitorEvent::Checkpoint { .. }))
+            .collect();
+        assert_eq!(
+            non_checkpoint.len(),
             2,
-            "the empty birth sweep still closes with Tip then CaughtUp, got {events:?}"
+            "beside the Checkpoint facts the empty birth sweep closes with Tip then CaughtUp, got {non_checkpoint:?}"
         );
 
         let requested = server.requested();
@@ -1930,25 +1947,30 @@ mod tests {
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
         assert_eq!(
             events.len(),
-            5,
-            "Confirmed + pull Tip + CaughtUp + Extension + Tip, got {events:?}"
+            6,
+            "Confirmed + the commit Checkpoint (901, not 900/906) + pull Tip + CaughtUp + Extension + Tip, got {events:?}"
+        );
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint { height: height(901), block_hash: hash_a },
+            "the settle commits the deepest deep height 901 at tip 906/depth 6, got {events:?}"
         );
         assert!(
-            matches!(&events[1], MonitorEvent::Tip { height, .. } if *height == h906()),
+            matches!(&events[2], MonitorEvent::Tip { height, .. } if *height == h906()),
             "the pull leg reports the re-swept window's tip, got {events:?}"
         );
         assert!(
-            matches!(&events[2], MonitorEvent::CaughtUp),
+            matches!(&events[3], MonitorEvent::CaughtUp),
             "the re-sweep completes with CaughtUp, got {events:?}"
         );
         assert_delta_confirmed(&events, hash_a, &output_key);
         assert_eq!(
-            events[3],
+            events[4],
             MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
             "the live leg opens with the session's cut-through tag"
         );
         assert_eq!(
-            events[4],
+            events[5],
             MonitorEvent::Tip { height: height(906), block_hash: hash_b },
             "the advance reports the new tip after its drain"
         );

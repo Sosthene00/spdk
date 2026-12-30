@@ -72,6 +72,11 @@ async fn main() -> anyhow::Result<()> {
             match event {
                 MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
                 MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
+                MonitorEvent::Checkpoint { height, block_hash } => {
+                    // The persisted resume point: a real wallet stores this
+                    // pair and passes it back on reconnect.
+                    println!("checkpoint: {height} {block_hash}");
+                }
                 MonitorEvent::CaughtUp => println!("caught up: sweep done, live leg serving"),
                 MonitorEvent::Confirmed(output) => {
                     println!(

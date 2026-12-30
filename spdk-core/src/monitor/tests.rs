@@ -339,11 +339,12 @@ fn live_source_events_are_extension_tagged_then_forwarded() {
     let events = collect(&mut session);
     // CM-FIX (grok F9 residual): the pull leg's readiness facts precede the
     // live leg — `CaughtUp` (no pull bundles: the window was empty), then
-    // the Extension fact, the fold's Confirmed, the tick's Tip.
+    // the Extension fact, the fold's Confirmed, the commit's Checkpoint
+    // fact, the tick's Tip.
     assert_eq!(
         events.len(),
-        4,
-        "CaughtUp + Extension fact + the fold's Confirmed + the tick's Tip, got {events:?}"
+        5,
+        "CaughtUp + Extension fact + the fold's Confirmed + the commit's Checkpoint + the tick's Tip, got {events:?}"
     );
     assert_eq!(
         events[0], MonitorEvent::CaughtUp,
@@ -360,6 +361,14 @@ fn live_source_events_are_extension_tagged_then_forwarded() {
     );
     assert_eq!(
         events[3],
+        MonitorEvent::Checkpoint {
+            height: height(2),
+            block_hash: BlockHash::from_byte_array([1; 32]),
+        },
+        "the live fold's commit moves the pair and fires its Checkpoint fact, got {events:?}"
+    );
+    assert_eq!(
+        events[4],
         MonitorEvent::Tip {
             height: height(2),
             block_hash: dummy_hash()
@@ -384,10 +393,18 @@ fn live_source_error_is_a_terminal_disconnected_fact() {
     let events = collect(&mut session);
     assert_eq!(
         events.len(),
-        4,
-        "CaughtUp + Extension + Confirmed + Tip, got {events:?}"
+        5,
+        "CaughtUp + Extension + Confirmed + Checkpoint + Tip, got {events:?}"
     );
     assert!(matches!(&events[1], MonitorEvent::Extension(_)));
+    assert_eq!(
+        events[3],
+        MonitorEvent::Checkpoint {
+            height: height(2),
+            block_hash: BlockHash::from_byte_array([1; 32]),
+        },
+        "the live fold's commit fires its Checkpoint fact, got {events:?}"
+    );
 
     // The next tick reports the source failure verbatim as a fact and ends
     // the stream (D6).
@@ -478,6 +495,86 @@ fn session_sweeps_the_core_and_emits_confirmed_events() {
         session.checkpoint(),
         (Height::from_consensus(100).expect("valid"), blk100),
         "the checkpoint commits on the deep observed block only"
+    );
+}
+
+/// Consumer redesign: the fold's committed pair surfaces on the session
+/// stream as a `MonitorEvent::Checkpoint` fact exactly when it moves —
+/// here on the pull leg, when the deep block 100 commits (and never for the
+/// shallow tip 105, the last scanned block). `Tip` stays the observed
+/// best-block fact; the `Checkpoint` is the persisted resume point.
+#[test]
+fn session_pull_leg_emits_checkpoint_when_the_committed_pair_moves() {
+    let blk100 = BlockHash::from_byte_array([100; 32]);
+    let core = MockCore {
+        caps: CapabilitySet::none(),
+        tip: Some((
+            Height::from_consensus(105).expect("valid"),
+            BlockHash::from_byte_array([105; 32]),
+        )),
+        facts: Mutex::new(vec![
+            Ok(bundle(
+                100,
+                100,
+                vec![MatchedOutput {
+                    txid: dummy_txid(1),
+                    vout: 0,
+                    spend: None,
+                }],
+                vec![],
+            )),
+            Ok(bundle(101, 101, vec![], vec![])),
+            Ok(bundle(102, 102, vec![], vec![])),
+            Ok(bundle(103, 103, vec![], vec![])),
+            Ok(bundle(104, 104, vec![], vec![])),
+            Ok(bundle(105, 105, vec![], vec![])),
+        ]),
+    };
+    let mut session = MonitorSession::new(
+        core,
+        (Height::from_consensus(99).expect("valid"), dummy_hash()),
+    );
+    session.startup_sweep().expect("sweep gate");
+
+    let events = collect(&mut session);
+
+    // The deep block 100 folds (Confirmed) and its commit moves the pair:
+    // the Checkpoint fact rides right after it.
+    assert!(
+        matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
+        "the Confirmed fact of the deep block, got {events:?}"
+    );
+    assert_eq!(
+        events[1],
+        MonitorEvent::Checkpoint {
+            height: Height::from_consensus(100).expect("valid"),
+            block_hash: blk100,
+        },
+        "the committed pair's Checkpoint fact follows its Confirmed, got {events:?}"
+    );
+    // Blocks 101-105 are shallow against tip 105 (held in the depth
+    // buffer): the last scanned block NEVER commits, so no further
+    // Checkpoint fires on this leg.
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, MonitorEvent::Checkpoint { height, .. } if *height != Height::from_consensus(100).expect("valid"))),
+        "only the deep block 100 commits, got {events:?}"
+    );
+    // `Tip` stays the observed best-block fact; readiness closes the leg.
+    assert_eq!(
+        events[2],
+        MonitorEvent::Tip {
+            height: Height::from_consensus(105).expect("valid"),
+            block_hash: BlockHash::from_byte_array([105; 32]),
+        },
+        "the pull leg still closes with the observed tip, got {events:?}"
+    );
+    assert_eq!(events[3], MonitorEvent::CaughtUp);
+    assert_eq!(
+        session.checkpoint(),
+        (Height::from_consensus(100).expect("valid"), blk100),
+        "the session checkpoint mirrors the fold's committed pair"
     );
 }
 
@@ -708,17 +805,26 @@ fn session_pull_leg_zero_match_signal_resets_on_a_match() {
         "the reset keeps the leg clean: no graded fact, got {events:?}"
     );
     assert_eq!(
-        events.len(),
+        events.iter().filter(|e| matches!(e, MonitorEvent::Checkpoint { .. })).count(),
+        196,
+        "every newly-deep height 1..=196 moved the committed pair and fired its Checkpoint fact, got {events:?}"
+    );
+    let non_checkpoint: Vec<&MonitorEvent> = events
+        .iter()
+        .filter(|e| !matches!(e, MonitorEvent::Checkpoint { .. }))
+        .collect();
+    assert_eq!(
+        non_checkpoint.len(),
         3,
-        "exactly the Confirmed, then the pull leg's Tip and CaughtUp, got {events:?}"
+        "beside the Checkpoint facts: exactly the Confirmed, the pull leg's Tip and CaughtUp, got {non_checkpoint:?}"
     );
     assert!(
-        matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
-        "the matched output confirms, got {events:?}"
+        matches!(non_checkpoint[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
+        "the matched output confirms, got {non_checkpoint:?}"
     );
     assert!(
-        matches!(&events[2], MonitorEvent::CaughtUp),
-        "the pull sweep completes with CaughtUp, got {events:?}"
+        matches!(non_checkpoint[2], MonitorEvent::CaughtUp),
+        "the pull sweep completes with CaughtUp, got {non_checkpoint:?}"
     );
 }
 

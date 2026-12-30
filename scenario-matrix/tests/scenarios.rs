@@ -593,7 +593,10 @@ async fn next_monitor_event(
             .expect("liveness timeout (fixture misbehaved)")?;
         if !matches!(
             event,
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+            MonitorEvent::Extension(_)
+                | MonitorEvent::Tip { .. }
+                | MonitorEvent::CaughtUp
+                | MonitorEvent::Checkpoint { .. }
         ) {
             return Some(event);
         }
@@ -1438,7 +1441,9 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
             Ok(Some(MonitorEvent::Tip { height, .. })) => {
                 last_tip = Some(height.to_consensus_u32());
             }
-            Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+            Ok(Some(
+                MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. },
+            )) => {}
             Ok(Some(other)) => panic!("unexpected event after the drain: {other:?}"),
             Ok(None) | Err(_) => break, // stream quiet: every push processed
         }
@@ -1564,7 +1569,7 @@ async fn s16_shallow_output_spend_never_precedes_confirmed() {
     let spent = loop {
         let event = next_stream_event(&mut events).await;
         match event {
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Checkpoint { .. } => {}
             MonitorEvent::Spent(spent) => break spent,
             other => panic!("expected the released `Spent` after the `Confirmed`, got {other:?}"),
         }
@@ -1677,12 +1682,15 @@ async fn s15b_caught_up_wallet_confirms_from_the_connect_tip_on_a_quiet_chain() 
         Some(headers[4].block_hash()),
         "confirms under its own block hash, never a tip block"
     );
-    // The chain is quiet: after the drained Confirmed only the pull→push
-    // leg-switch fact may flow — nothing further.
+    // The chain is quiet: after the drained Confirmed only stream facts may
+    // flow — the pull→push leg switch and the fold's Checkpoint commit.
     let next = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
             let event = futures::StreamExt::next(&mut events).await;
-            if !matches!(event, Some(MonitorEvent::Extension(_))) {
+            if !matches!(
+                event,
+                Some(MonitorEvent::Extension(_) | MonitorEvent::Checkpoint { .. })
+            ) {
                 break event;
             }
         }
@@ -1850,7 +1858,7 @@ async fn s16b_deep_live_header_releases_the_held_spent_without_a_resweep() {
     let spent = loop {
         let event = next_stream_event(&mut events).await;
         match event {
-            MonitorEvent::Tip { .. } => {} // headers 10 and 11 report after the drain
+            MonitorEvent::Tip { .. } | MonitorEvent::Checkpoint { .. } => {} // headers 10/11 + the header-leg commit fact
             MonitorEvent::Spent(spent) => break spent,
             other => panic!(
                 "the held spend must release with the header-leg Confirmed, got {other:?}"
@@ -1869,7 +1877,9 @@ async fn s16b_deep_live_header_releases_the_held_spent_without_a_resweep() {
             Ok(Some(MonitorEvent::Tip { height, .. })) => {
                 last_tip = Some(height.to_consensus_u32());
             }
-            Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+            Ok(Some(
+                MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. },
+            )) => {}
             Ok(Some(other)) => panic!("unexpected event after the release: {other:?}"),
             Ok(None) | Err(_) => break, // stream quiet: every push processed
         }
@@ -1965,17 +1975,27 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
     // Live header leg: one Tip fact per pushed header. The checkpoint may
     // only commit onto an OBSERVED height the tip makes deep — height 12
     // (the connect tip) becomes 6-deep at header 17.
+    let mut committed = None;
     for expected in 13..=17 {
-        let MonitorEvent::Tip {
-            height: tip_height,
-            block_hash: tip_hash,
-        } = next_stream_event(&mut events).await
-        else {
-            panic!("expected a Tip fact for pushed header {expected}");
-        };
-        assert_eq!(tip_height.to_consensus_u32(), expected);
-        assert_eq!(tip_hash, headers[expected as usize - 1].block_hash());
+        match next_stream_event(&mut events).await {
+            MonitorEvent::Tip {
+                height: tip_height,
+                block_hash: tip_hash,
+            } => {
+                assert_eq!(tip_height.to_consensus_u32(), expected);
+                assert_eq!(tip_hash, headers[expected as usize - 1].block_hash());
+            }
+            MonitorEvent::Checkpoint { height, block_hash } => {
+                committed = Some((height, block_hash));
+            }
+            other => panic!("expected a Tip fact for pushed header {expected}, got {other:?}"),
+        }
     }
+    assert_eq!(
+        committed,
+        Some((height(12), headers[11].block_hash())),
+        "the header leg fires the Checkpoint event at the deep OBSERVED height 12"
+    );
     drop(events);
     assert_eq!(
         monitor.checkpoint(),
@@ -2352,7 +2372,7 @@ async fn s1b_blindbit_session_repoint_above_checkpoint_resumes_safely() {
     let tip_fact = loop {
         match next_stream_event(&mut events).await {
             MonitorEvent::Tip { height, block_hash } => break (height, block_hash),
-            MonitorEvent::Extension(_) | MonitorEvent::CaughtUp => {}
+            MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. } => {}
             other => panic!("no abort on a repoint above the checkpoint, got {other:?}"),
         }
     };
@@ -2629,7 +2649,7 @@ async fn s4c_blindbit_live_session_dj_hard_fail_ends_the_tick() {
     let err = loop {
         match next_stream_event(&mut events).await {
             MonitorEvent::Disconnected(err) => break err,
-            MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp => {}
+            MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. } => {}
             other => panic!("unexpected pre-disconnect event, got {other:?}"),
         }
     };
@@ -2764,7 +2784,9 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
                 Ok(Some(MonitorEvent::Tip { height, block_hash })) => {
                     tips.push((height, block_hash));
                 }
-                Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+                Ok(Some(
+                    MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. },
+                )) => {}
                 Ok(Some(other)) => panic!("unexpected event on the live tick, got {other:?}"),
                 Ok(None) => break,
                 Err(elapsed) => panic!("liveness timeout on the live tick ({elapsed})"),
@@ -2938,7 +2960,9 @@ async fn s7b_blindbit_session_tail_confirms_on_the_same_session() {
                 Ok(Some(MonitorEvent::Tip { height, block_hash })) => {
                     tips.push((height, block_hash));
                 }
-                Ok(Some(MonitorEvent::Extension(_) | MonitorEvent::CaughtUp)) => {}
+                Ok(Some(
+                    MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. },
+                )) => {}
                 Ok(Some(other)) => panic!("unexpected event on the advance tick, got {other:?}"),
                 Ok(None) => break,
                 Err(elapsed) => panic!(
@@ -3170,7 +3194,7 @@ async fn s7_startup_sweep_delivers_confirmed_events_then_stays_live() {
         match next_stream_event(&mut events).await {
             MonitorEvent::CaughtUp => caught_up = true,
             MonitorEvent::Extension(_) if caught_up => break,
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Checkpoint { .. } => {}
             other => panic!("unexpected event between sweep and live leg: {other:?}"),
         }
     }
@@ -3245,7 +3269,7 @@ async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
             }
             MonitorEvent::CaughtUp => caught_up = true,
             MonitorEvent::Extension(_) if caught_up => break,
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Checkpoint { .. } => {}
             other => panic!("unexpected event during the sweep: {other:?}"),
         }
     }
@@ -3480,7 +3504,7 @@ async fn s11_history_rewrite_mempool_spender_is_not_a_confirmed_spend() {
             MonitorEvent::Spent(_) => {
                 panic!("a height-0 history row is not a confirmed spend");
             }
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Checkpoint { .. } => {}
             other => panic!("unexpected event during the sweep: {other:?}"),
         }
     }
@@ -3599,7 +3623,12 @@ async fn s16c_deep_output_shallow_spend_held_until_the_spend_block_deepens() {
             let event = futures::StreamExt::next(&mut events)
                 .await
                 .expect("stream ended while gating the shallow spend");
-            if !matches!(event, MonitorEvent::Extension(_) | MonitorEvent::Tip { .. }) {
+            if !matches!(
+                event,
+                MonitorEvent::Extension(_)
+                    | MonitorEvent::Tip { .. }
+                    | MonitorEvent::Checkpoint { .. }
+            ) {
                 break event;
             }
         }
@@ -3724,7 +3753,12 @@ async fn s19_spend_inspection_fetch_failure_defers_and_retries() {
     // CONTRACT (F10): the staged spend-inspection fetch failure does NOT end
     // the stream — the deferred entry re-inspects in-run and the spend is
     // delivered, with `CaughtUp` (readiness) only after it drained.
-    let spent = next_stream_event(&mut events).await;
+    let spent = loop {
+        let event = next_stream_event(&mut events).await;
+        if !matches!(event, MonitorEvent::Checkpoint { .. }) {
+            break event;
+        }
+    };
     let MonitorEvent::Spent(spent) = spent else {
         panic!("expected the deferred spend to be re-inspected and delivered, got {spent:?}");
     };
@@ -3808,7 +3842,12 @@ async fn s19b_spend_path_fetch_budget_exhaustion_is_a_terminal_fact() {
         .expect("sweep emits the payment confirmation");
     assert!(matches!(confirmed, MonitorEvent::Confirmed(_)));
 
-    let fact = next_stream_event(&mut events).await;
+    let fact = loop {
+        let event = next_stream_event(&mut events).await;
+        if !matches!(event, MonitorEvent::Checkpoint { .. }) {
+            break event;
+        }
+    };
     assert!(
         matches!(
             &fact,

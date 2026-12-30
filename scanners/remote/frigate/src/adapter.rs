@@ -1187,7 +1187,9 @@ fn fold_headers(
         // checkpoint PAST a height that still has a queued fetch — see
         // [`MonitorFold::commit_deep_observed_capped`].
         let queued_ceiling = commit_ceiling(&state.retry_fetches, &state.deferred_spends);
-        state.adapter.commit_deep_observed_capped(queued_ceiling);
+        for event in state.adapter.commit_deep_observed_capped(queued_ceiling) {
+            state.pending.push_back(event);
+        }
         state.pending.push_back(MonitorEvent::Tip {
             height: Height::from_consensus(height).map_err(|e| {
                 FrigateAdapter::disconnected(ChainError::Consistency {
@@ -1566,7 +1568,9 @@ async fn subscribe_outputs(
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash as _;
-    use spdk_core::monitor::{Capability, DeliveryLeg, MatchedInput, MatchedOutput};
+    use spdk_core::monitor::{
+        Capability, DeliveryLeg, MatchedInput, MatchedOutput, MonitorEvent, OutputEvent,
+    };
 
     fn hash(byte: u8) -> BlockHash {
         BlockHash::from_byte_array([byte; 32])
@@ -1615,6 +1619,67 @@ mod tests {
         OutPoint::new(txid(byte), vout)
     }
 
+    /// Consumer redesign: the sweep-discovery commit fires the
+    /// `Checkpoint` fact when the committed pair moves — right after the
+    /// `Confirmed` it drained with.
+    #[test]
+    fn sweep_commit_emits_checkpoint_when_the_pair_moves() {
+        let mut adapter = FrigateAdapter::new((h(0), hash(0))).with_confirm_depth(2);
+        adapter.on_sweep_discovery(&discovery(
+            6,
+            Some(hash(6)),
+            vec![(txid(1), 0, discovered())],
+        ));
+        let events = adapter.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert_eq!(
+            events,
+            vec![
+                MonitorEvent::Confirmed(OutputEvent {
+                    txid: txid(1),
+                    vout: 0,
+                    block_hash: Some(hash(6)),
+                    confirmation_depth: 2,
+                    spend: Some(discovered()),
+                }),
+                MonitorEvent::Checkpoint {
+                    height: h(6),
+                    block_hash: hash(6),
+                },
+            ],
+            "Confirmed then the Checkpoint fact for the moved pair, got {events:?}"
+        );
+        assert_eq!(adapter.checkpoint(), (h(6), hash(6)));
+    }
+
+    /// Consumer redesign: the frigate header leg's capped commit fires the
+    /// `Checkpoint` fact when the committed pair moves (uncapped here —
+    /// `None`): at tip 106 and the default depth 6 the committed height is
+    /// 101 (`tip - 5`), never `tip - CONFIRMATION_DEPTH` (100) and never
+    /// the shallow tip 106.
+    #[test]
+    fn header_commit_through_the_adapter_emits_checkpoint() {
+        let mut adapter = FrigateAdapter::new((h(94), hash(94)));
+        for height in 95..=106u32 {
+            adapter
+                .observe_block(BlockLink {
+                    height,
+                    hash: hash(u8::try_from(height).expect("fits u8")),
+                    parent_hash: hash(u8::try_from(height - 1).expect("fits u8")),
+                })
+                .expect("fresh heights record cleanly");
+        }
+        let events = adapter.commit_deep_observed_capped(None);
+        assert_eq!(
+            events,
+            vec![MonitorEvent::Checkpoint {
+                height: h(101),
+                block_hash: hash(101),
+            }],
+            "the header-leg commit fires Checkpoint at the deepest deep observed height, got {events:?}"
+        );
+        assert_eq!(adapter.checkpoint(), (h(101), hash(101)));
+    }
+
     /// CM-FIX (grok fix-series review 2026-12-27, minors): the `Spent`
     /// owned row is recorded when the spend EVENT leaves the fold — never
     /// while the D-G/F5 gate still holds it (the consumer's owned set must
@@ -1629,7 +1694,19 @@ mod tests {
             .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
         assert!(held.is_empty(), "the discovery is 1 deep — held");
         let confirmed = adapter.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
-        assert_eq!(confirmed.len(), 1, "the discovery confirms at depth 2");
+        assert_eq!(
+            confirmed.len(),
+            2,
+            "the discovery confirms at depth 2 and its commit fires the Checkpoint fact, got {confirmed:?}"
+        );
+        assert!(matches!(&confirmed[0], MonitorEvent::Confirmed(_)));
+        assert_eq!(
+            confirmed[1],
+            MonitorEvent::Checkpoint {
+                height: h(6),
+                block_hash: hash(6),
+            },
+        );
 
         // The spend's own block (7) is 1 deep against tip 7 — held (F5).
         let events = adapter.on_spends(vec![spend(1, 0, 2, 7)]);
@@ -1744,8 +1821,20 @@ mod tests {
             Some(hash(5)),
             vec![(txid(1), 0, discovered()), (txid(1), 1, discovered())],
         ));
-        assert_eq!(events.len(), 2, "one Confirmed per discovered outpoint");
-        for (idx, event) in events.iter().enumerate() {
+        assert_eq!(
+            events.len(),
+            3,
+            "one Confirmed per discovered outpoint + the commit's Checkpoint fact, got {events:?}"
+        );
+        assert_eq!(
+            events[2],
+            MonitorEvent::Checkpoint {
+                height: h(5),
+                block_hash: hash(5),
+            },
+            "the sweep commit fires its Checkpoint fact, got {events:?}"
+        );
+        for (idx, event) in events.iter().take(2).enumerate() {
             match event {
                 MonitorEvent::Confirmed(output) => {
                     assert_eq!(output.vout, u32::try_from(idx).expect("fits"));
@@ -1907,7 +1996,7 @@ mod tests {
         let spends = vec![spend(1, 0, 2, 2)];
 
         let events = adapter.on_confirmed_block(&blk, &spends, DeliveryLeg::Pull);
-        assert_eq!(events.len(), 2, "one Confirmed + one Spent");
+        assert_eq!(events.len(), 3, "one Confirmed + one Spent + the commit's Checkpoint fact");
         assert!(
             matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(1) && o.block_hash == Some(hash(2))),
             "first event must be Confirmed, got {:?}",
@@ -1917,6 +2006,15 @@ mod tests {
             matches!(&events[1], MonitorEvent::Spent(s) if s.spent_outpoint == outpoint(1, 0)),
             "second event must be Spent, got {:?}",
             events[1]
+        );
+        assert_eq!(
+            events[2],
+            MonitorEvent::Checkpoint {
+                height: h(2),
+                block_hash: hash(2),
+            },
+            "the deep fold's commit fires its Checkpoint fact, got {:?}",
+            events[2]
         );
         assert_eq!(adapter.checkpoint(), (h(2), hash(2)));
         assert_eq!(adapter.unconfirmed(), []);
@@ -1958,7 +2056,19 @@ mod tests {
         let spends = vec![spend(1, 0, 2, 2), spend(1, 1, 2, 2)];
 
         let events = adapter.on_confirmed_block(&blk, &spends, DeliveryLeg::Pull);
-        assert_eq!(events.len(), 4, "two Spent + two Confirmed");
+        assert_eq!(
+            events.len(),
+            5,
+            "two Spent + two Confirmed + the commit's Checkpoint fact, got {events:?}"
+        );
+        assert_eq!(
+            events[4],
+            MonitorEvent::Checkpoint {
+                height: h(2),
+                block_hash: hash(2),
+            },
+            "the deep fold's commit fires its Checkpoint fact, got {events:?}"
+        );
         assert_eq!(
             events
                 .iter()
@@ -2007,7 +2117,7 @@ mod tests {
             Some(hash(6)),
             vec![(txid(1), 0, discovered())],
         ));
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2, "Confirmed + the commit's Checkpoint fact, got {events:?}");
         adapter.record_spend(&spend(1, 0, 2, 7), 7);
         assert_eq!(adapter.owned_rows().len(), 2);
 
@@ -2129,8 +2239,8 @@ mod tests {
         ));
         assert_eq!(
             events.len(),
-            1,
-            "only the now-deep discovery confirms, got {events:?}"
+            2,
+            "the now-deep discovery confirms and its commit fires the Checkpoint fact, got {events:?}"
         );
         match &events[0] {
             MonitorEvent::Confirmed(output) => {
@@ -2205,8 +2315,16 @@ mod tests {
         let events = adapter.on_confirmed_block(&blk105, &[], DeliveryLeg::Pull);
         assert_eq!(
             events.len(),
-            1,
-            "held bundle drains at the depth boundary, got {events:?}"
+            2,
+            "held bundle drains at the depth boundary + the commit's Checkpoint fact, got {events:?}"
+        );
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint {
+                height: h(100),
+                block_hash: hash(100),
+            },
+            "the drained bundle's commit fires its Checkpoint fact, got {events:?}"
         );
         assert!(
             matches!(
@@ -2266,8 +2384,16 @@ mod tests {
         ));
         assert_eq!(
             events.len(),
-            1,
-            "re-derived on the new chain, got {events:?}"
+            2,
+            "re-derived on the new chain + the commit's Checkpoint fact, got {events:?}"
+        );
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint {
+                height: h(6),
+                block_hash: hash(9),
+            },
+            "the commit fires onto the POST-reorg hash, got {events:?}"
         );
         assert!(
             matches!(
@@ -2304,8 +2430,20 @@ mod tests {
         );
         // Tip 17: the held discovery drains deep and commits its checkpoint.
         let events = adapter.on_sweep_discovery(&discovery(17, Some(hash(17)), vec![]));
-        assert_eq!(events.len(), 1, "held discovery drains at 6+ deep");
+        assert_eq!(
+            events.len(),
+            2,
+            "held discovery drains at 6+ deep + the commit's Checkpoint fact, got {events:?}"
+        );
         assert!(matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(1)));
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint {
+                height: h(11),
+                block_hash: hash(11),
+            },
+            "the drain's commit fires its Checkpoint fact, got {events:?}"
+        );
         assert_eq!(adapter.checkpoint().0, h(11));
         // Tip 18, still the old chain.
         assert!(
@@ -2330,10 +2468,18 @@ mod tests {
         let events = adapter.on_sweep_discovery(&discovery(17, Some(hash(57)), vec![]));
         assert_eq!(
             events.len(),
-            1,
-            "held post-fork discovery drains on the new chain, got {events:?}"
+            2,
+            "held post-fork discovery drains on the new chain + the commit's Checkpoint fact, got {events:?}"
         );
         assert!(matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == txid(2)));
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint {
+                height: h(12),
+                block_hash: hash(52),
+            },
+            "the commit fires onto the NEW chain's hash only, got {events:?}"
+        );
     }
 
     /// D-G depth-gated spends (N2): a spend of an output whose confirmation
@@ -2394,8 +2540,16 @@ mod tests {
         let events = adapter.on_sweep_discovery(&discovery(14, Some(hash(14)), vec![]));
         assert_eq!(
             events.len(),
-            1,
-            "only the Confirmed drains: the spend block 10 is 5 deep at tip 14"
+            2,
+            "the Confirmed drains plus its commit's Checkpoint fact: the spend block 10 is 5 deep at tip 14"
+        );
+        assert_eq!(
+            events[1],
+            MonitorEvent::Checkpoint {
+                height: h(9),
+                block_hash: hash(9),
+            },
+            "the drain's commit fires its Checkpoint fact, got {events:?}"
         );
         assert!(
             matches!(&events[0], MonitorEvent::Confirmed(o)

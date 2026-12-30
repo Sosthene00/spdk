@@ -57,6 +57,11 @@
 //!         }
 //!         MonitorEvent::Unconfirmed(_) | MonitorEvent::Spent(_) => {}
 //!         MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp => {}
+//!         MonitorEvent::Checkpoint { height, block_hash } => {
+//!             // Persist the committed resume point; pass the pair back
+//!             // on reconnect (connect_and_resume*).
+//!             let _ = (height, block_hash);
+//!         }
 //!         MonitorEvent::Extension(_) => {}
 //!         MonitorEvent::Disconnected(_) => break, // reconnect is consumer policy
 //!     }

@@ -99,6 +99,25 @@ pub enum MonitorEvent {
         /// Hash of the observed best block (D3 data-path observation).
         block_hash: BlockHash,
     },
+    /// The fold committed a NEW resume point (consumer redesign): the deepest
+    /// hash-observed height that is already `CONFIRMATION_DEPTH` deep — a
+    /// block confirms when `tip - height + 1 >= CONFIRMATION_DEPTH`, so at
+    /// the default depth of 6 and tip 906 the committed height is 901
+    /// (`tip - 5`), never `tip - CONFIRMATION_DEPTH` (900, one block too far
+    /// back) and never the shallow tip itself. The hash is the one attested
+    /// in the backend's own data path for that height (D3). Fired exactly
+    /// when the committed `(height, block_hash)` pair moves — during
+    /// catch-up and live alike, capped behind a frigate queued-fetch height,
+    /// and never on a regression. This — not [`MonitorEvent::Tip`] — is the
+    /// fact the consumer persists and passes back on reconnect; `Tip` stays
+    /// the observed best-block and reorg fact.
+    Checkpoint {
+        /// The committed height (deepest hash-observed height that is
+        /// `CONFIRMATION_DEPTH` deep).
+        height: Height,
+        /// Hash observed in the backend's own data path at `height` (D3).
+        block_hash: BlockHash,
+    },
     /// The pull sweep reached the backend's reported completion (D-E, WI-3):
     /// the history fold is done and the stream is live. Emitted once per
     /// stream, after the last sweep-derived fact, before the live leg's
