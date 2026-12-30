@@ -29,8 +29,8 @@ use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::chain::ChainBackend as _;
 use spdk_core::monitor::{
     BackendExtension, BlockDataBundle, CapabilitySet, ChainError, ChainMonitorCore, DepthBuffer,
-    LocalScanCore, MatchedInput, MatchedOutput, MonitorSession, RefreshTipFuture,
-    spender_unattested as core_spender_unattested,
+    LocalScanCore, MatchedInput, MatchedOutput, MonitorSession, ObservedBlock, RefreshTipFuture,
+    spender_unattested as core_spender_unattested, verify_resume,
 };
 
 use crate::{BlindbitBackend, BlindbitClient};
@@ -599,12 +599,16 @@ impl BlindbitMonitor {
     /// earlier session (`MonitorSession::checkpoint`). The tip is verified
     /// exactly as in [`Self::connect_and_bind`] (the pull leg runs
     /// `checkpoint+1..=verified_tip` through the shared fold); the supplied
-    /// checkpoint's hash itself was committed on observed hashes by the
-    /// earlier session, and re-verifying it against the data path is the
-    /// consumer's mandatory resume step (D4). Without a live leg. This is
-    /// also the sanctioned path for an already-caught-up wallet that wants
-    /// to resume from its persisted checkpoint — a first bind belongs to
-    /// [`Self::connect_and_bind`] with [`BindPoint::Birth`].
+    /// checkpoint's hash was committed on observed hashes by the earlier
+    /// session, and connect RE-VERIFIES it against the data path before
+    /// binding (D4, owner unpark 2026-12-30): the hash is attested at the
+    /// checkpoint height through BOTH filter endpoints
+    /// (`attested_hash_at`, never a bare height) and a mismatch is a loud
+    /// `Consistency` fact — no session (and therefore no sweep) is ever
+    /// armed from a refused checkpoint, and there is no fallback rescan
+    /// from 0. This is also the sanctioned path for an already-caught-up
+    /// wallet that wants to resume from its persisted checkpoint — a first
+    /// bind belongs to [`Self::connect_and_bind`] with [`BindPoint::Birth`].
     pub async fn connect_and_resume(
         client: BlindbitClient,
         dust_limit: Amount,
@@ -614,16 +618,17 @@ impl BlindbitMonitor {
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
     ) -> Result<MonitorSession<Self>, ChainError> {
-        let monitor = Self::connect(
+        Self::connect_and_resume_inner(
             client,
             dust_limit,
             expected_network,
             b_scan,
             sp_receiver,
             owned_outpoints,
+            checkpoint,
+            false,
         )
-        .await?;
-        Self::resume_session(monitor, checkpoint, false, false).await
+        .await
     }
 
     /// Like [`BlindbitMonitor::connect_and_resume`], with the WI-7 live leg
@@ -637,6 +642,37 @@ impl BlindbitMonitor {
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
     ) -> Result<MonitorSession<Self>, ChainError> {
+        Self::connect_and_resume_inner(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+            checkpoint,
+            true,
+        )
+        .await
+    }
+
+    /// Shared consumer-resume binding (D4, owner unpark 2026-12-30): the
+    /// consumer's persisted checkpoint hash is verified against the
+    /// backend's own data path at that height — the attestation goes
+    /// through BOTH filter endpoints (`attested_hash_at`), never a bare
+    /// height — BEFORE the session binds. A mismatch is a loud
+    /// `Consistency` fact and no session (and therefore no sweep) is ever
+    /// armed from a refused checkpoint; there is no fallback rescan from 0.
+    #[expect(clippy::too_many_arguments)]
+    async fn connect_and_resume_inner(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+        checkpoint: (Height, BlockHash),
+        with_live: bool,
+    ) -> Result<MonitorSession<Self>, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -646,7 +682,50 @@ impl BlindbitMonitor {
             owned_outpoints,
         )
         .await?;
-        Self::resume_session(monitor, checkpoint, false, true).await
+        if checkpoint.0.to_consensus_u32() == 0 {
+            // Genesis checkpoint (height 0): a blindbit server may not serve
+            // block 0 — the connect-time genesis probe is best-effort for
+            // the same reason. When the endpoints DO attest block 0, the
+            // supplied hash must match it; when they cannot, the genesis
+            // identity itself carries the check (a height-0 checkpoint can
+            // only be the network's genesis hash — anything else is a
+            // foreign checkpoint and refuses).
+            match monitor.inner.attested_hash_at(checkpoint.0).await {
+                Ok(observed_hash) => {
+                    verify_resume(
+                        checkpoint.0.to_consensus_u32(),
+                        checkpoint.1,
+                        &ObservedBlock {
+                            height: checkpoint.0.to_consensus_u32(),
+                            hash: observed_hash,
+                        },
+                    )?;
+                }
+                Err(err) => {
+                    let genesis = genesis_block(monitor.inner.network).block_hash();
+                    if checkpoint.1 != genesis {
+                        return Err(ChainError::Consistency {
+                            detail: format!(
+                                "checkpoint at height 0 is {checkpoint_hash}, not the {network} genesis {genesis}, and the server cannot attest block 0: {err}",
+                                checkpoint_hash = checkpoint.1,
+                                network = monitor.inner.network,
+                            ),
+                        });
+                    }
+                }
+            }
+        } else {
+            let observed_hash = monitor.inner.attested_hash_at(checkpoint.0).await?;
+            verify_resume(
+                checkpoint.0.to_consensus_u32(),
+                checkpoint.1,
+                &ObservedBlock {
+                    height: checkpoint.0.to_consensus_u32(),
+                    hash: observed_hash,
+                },
+            )?;
+        }
+        Self::resume_session(monitor, checkpoint, false, with_live).await
     }
 
     /// Shared binding: verify the tip, arm the session's pull leg (D4/D-D)
@@ -1056,6 +1135,10 @@ mod tests {
             ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
             ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
             ("/block-height".to_owned(), 200, r#"{"block_height":105}"#.to_owned()),
+            // D4 resume verification attests the CONSUMER checkpoint's hash
+            // through both filter endpoints before the session binds.
+            ("/filter/new-utxos/99".to_owned(), 200, filter_json(HASH_A, 99)),
+            ("/filter/spent/99".to_owned(), 200, filter_json(HASH_A, 99)),
         ];
         for h in 100..=105u32 {
             let h_str = h.to_string();
@@ -1112,6 +1195,157 @@ mod tests {
         assert!(
             !requested.iter().any(|p| p.starts_with("/tweaks/")),
             "the resume pull leg never touches cut-through, got {requested:?}"
+        );
+    }
+
+    /// D4 genesis resume: on a server that does NOT serve block 0, a
+    /// height-0 checkpoint resumes only on the network genesis hash (the
+    /// connect-time genesis probe carries the identity check — same
+    /// best-effort semantics), and a foreign height-0 hash refuses as a
+    /// `Consistency` fact.
+    #[test]
+    fn connect_and_resume_at_genesis_without_block0_attestation_resumes_on_genesis_only() {
+        let mut routes = vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            // The server does not serve block 0 (no /filter/new-utxos/0).
+            ("/block-height".to_owned(), 200, r#"{"block_height":5}"#.to_owned()),
+        ];
+        for h in 1..=5u32 {
+            let h_str = h.to_string();
+            routes.push((format!("/tweak-index/{h_str}"), 200, "[]".to_owned()));
+            routes.push((
+                format!("/filter/new-utxos/{h_str}"),
+                200,
+                filter_json(HASH_A, h),
+            ));
+            routes.push((format!("/filter/spent/{h_str}"), 200, filter_json(HASH_A, h)));
+            routes.push((format!("/utxos/{h_str}"), 200, "[]".to_owned()));
+        }
+        let server = spawn_mock(routes);
+        let mainnet_genesis: BlockHash = MAINNET_GENESIS.parse().expect("genesis hash");
+        let (scan_sk, receiver) = test_scan_secret();
+        let mut session = block_on(BlindbitMonitor::connect_and_resume(
+            BlindbitClient::new(&url(server.port)).expect("client"),
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            (height(0), mainnet_genesis),
+        ))
+        .expect("a genesis checkpoint resumes without a block-0 attestation");
+        session.startup_sweep().expect("sweep");
+
+        // A FOREIGN height-0 hash is a Consistency fact even without a
+        // block-0 attestation.
+        let server = spawn_mock(vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":5}"#.to_owned()),
+        ]);
+        let (scan_sk, receiver) = test_scan_secret();
+        let hash_b: BlockHash = HASH_B.parse().expect("hash");
+        let Err(err) = block_on(BlindbitMonitor::connect_and_resume(
+            BlindbitClient::new(&url(server.port)).expect("client"),
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            (height(0), hash_b),
+        )) else {
+            panic!("a foreign height-0 checkpoint hash must refuse the resume");
+        };
+        assert!(
+            matches!(err, ChainError::Consistency { .. }),
+            "foreign genesis checkpoint is a Consistency fact, got {err:?}"
+        );
+    }
+
+    /// D4 (owner unpark 2026-12-30): `connect_and_resume` verifies the
+    /// CONSUMER-supplied checkpoint hash against the backend's own data
+    /// path at that height — the attestation goes through BOTH filter
+    /// endpoints (`attested_hash_at`), never a bare height.
+    #[test]
+    fn connect_and_resume_attests_checkpoint_hash_through_filter_endpoints() {
+        let mut routes = vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":105}"#.to_owned()),
+            ("/filter/new-utxos/99".to_owned(), 200, filter_json(HASH_A, 99)),
+            ("/filter/spent/99".to_owned(), 200, filter_json(HASH_A, 99)),
+        ];
+        for h in 100..=105u32 {
+            let h_str = h.to_string();
+            routes.push((format!("/tweak-index/{h_str}"), 200, "[]".to_owned()));
+            routes.push((
+                format!("/filter/new-utxos/{h_str}"),
+                200,
+                filter_json(HASH_A, h),
+            ));
+            routes.push((format!("/filter/spent/{h_str}"), 200, filter_json(HASH_A, h)));
+            routes.push((format!("/utxos/{h_str}"), 200, "[]".to_owned()));
+        }
+        let server = spawn_mock(routes);
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let (scan_sk, receiver) = test_scan_secret();
+        let mut session = block_on(BlindbitMonitor::connect_and_resume(
+            BlindbitClient::new(&url(server.port)).expect("client"),
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            (height(99), hash_a),
+        ))
+        .expect("a matching checkpoint hash resumes");
+        session.startup_sweep().expect("sweep");
+
+        let requested = server.requested();
+        assert!(
+            requested.iter().any(|p| p == "/filter/new-utxos/99")
+                && requested.iter().any(|p| p == "/filter/spent/99"),
+            "the checkpoint hash is attested through BOTH filter endpoints, got {requested:?}"
+        );
+    }
+
+    /// D4 (owner unpark 2026-12-30): a consumer checkpoint whose hash
+    /// disagrees with the backend's data-path attestation at that height is
+    /// a loud `Consistency` fact — connect refuses, no session is bound and
+    /// NO sweep is ever armed from the refused checkpoint (never a silent
+    /// rescan from 0).
+    #[test]
+    fn connect_and_resume_with_mismatched_checkpoint_hash_is_consistency_and_does_not_sweep() {
+        let server = spawn_mock(vec![
+            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
+            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
+            ("/block-height".to_owned(), 200, r#"{"block_height":105}"#.to_owned()),
+            ("/filter/new-utxos/99".to_owned(), 200, filter_json(HASH_A, 99)),
+            ("/filter/spent/99".to_owned(), 200, filter_json(HASH_A, 99)),
+            ("/filter/new-utxos/105".to_owned(), 200, filter_json(HASH_A, 105)),
+            ("/filter/spent/105".to_owned(), 200, filter_json(HASH_A, 105)),
+        ]);
+        let hash_b: BlockHash = HASH_B.parse().expect("hash");
+        let (scan_sk, receiver) = test_scan_secret();
+        let Err(err) = block_on(BlindbitMonitor::connect_and_resume(
+            BlindbitClient::new(&url(server.port)).expect("client"),
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            (height(99), hash_b),
+        ))
+        else {
+            panic!("a mismatched checkpoint hash must refuse the resume");
+        };
+        assert!(
+            matches!(err, ChainError::Consistency { .. }),
+            "mismatch is a Consistency fact, got {err:?}"
+        );
+        let requested = server.requested();
+        assert!(
+            !requested.iter().any(|p| p.starts_with("/tweak-index/")),
+            "no sweep may be armed from a refused checkpoint, got {requested:?}"
         );
     }
 

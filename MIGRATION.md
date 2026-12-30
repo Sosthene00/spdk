@@ -78,13 +78,21 @@ passes an explicit checkpoint. The wallet supplies the hash itself
   forced rescan. If the backend later observes a continuity break at
   or below that height, the existing reorg facts handle it like any
   other fork.
-- **Parked: construction-time checkpoint-hash verification.** Verifying
-  the supplied checkpoint hash against the backend data path is the
-  design intent, but that construction-time verification is parked and
-  NOT implemented: no connect path verifies the supplied hash today,
-  and re-verifying it remains the consumer's resume step
-  (`verify_resume` stays unwired, D4). Nothing in these docs claims
-  otherwise.
+- **Checkpoint-hash verification on resume (D4, owner unpark
+  2026-12-30).** Verification is implemented ONLY on the connect paths
+  that actually call `verify_resume`:
+  - blindbit `connect_and_resume` / `connect_and_resume_with_live`: the
+    supplied checkpoint hash is attested at the checkpoint height through
+    BOTH filter endpoints (never a bare height) before the session binds.
+  - frigate `connect` with a `BitcoindRpc` cross-check: the hash is
+    attested through bitcoind at the checkpoint height (the wire cannot
+    self-attest an arbitrary height's hash).
+  A mismatch is a loud `Consistency` fact and the resume aborts — no
+  session, no sweep, and NO forced rescan from 0. Frigate connect WITHOUT
+  a cross-check does not verify the supplied hash: the
+  `VerifiedTipWithHash` capability stays undeclared and this remains the
+  documented D4 limitation (never a silent skip documented as
+  verification).
 
 ## Persistence and reconnect
 

@@ -76,6 +76,32 @@ pub fn commit_on_observed(
         .map_err(|e| integrity_fact(&e))
 }
 
+/// D4 (owner unpark 2026-12-30): verify a CONSUMER-supplied resume
+/// checkpoint `(height, block_hash)` against a block observed in the
+/// backend's own data path at that height. This is the free-function
+/// counterpart of [`VerifiedCheckpoint::verify_resume`] for checkpoints the
+/// caller persisted as a bare `(height, hash)` pair. Mismatch is a loud
+/// [`ChainError::Consistency`] — the resume must abort, never silently fall
+/// back to a rescan from 0.
+///
+/// # Errors
+/// [`ChainError::Consistency`] when the observed hash disagrees with the
+/// supplied checkpoint hash.
+pub fn verify_resume(
+    offered_height: u32,
+    offered_hash: BlockHash,
+    observed: &ObservedBlock,
+) -> Result<(), ChainError> {
+    chain_correctness::checkpoint::verify_resume(
+        &ChainCheckpoint {
+            height: offered_height,
+            block_hash: offered_hash,
+        },
+        observed,
+    )
+    .map_err(|e| integrity_fact(&e))
+}
+
 impl VerifiedCheckpoint {
     /// D4: mandatory first step of every resume — verify this checkpoint's
     /// hash against a block observed in the backend's own data path right

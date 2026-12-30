@@ -55,6 +55,7 @@ use spdk_core::monitor::{
 };
 use spdk_core::scanner::DiscoveredOutput;
 
+use chain_correctness::checkpoint::ObservedBlock;
 use chain_correctness::continuity::BlockLink;
 #[cfg(test)]
 use chain_correctness::error::ChainIntegrityError;
@@ -209,9 +210,17 @@ impl FrigateMonitor {
     /// refuse to scan, never scan on a mis-attested chain. Only a passed
     /// probe declares
     /// [`spdk_core::monitor::Capability::VerifiedTipWithHash`]; without a
-    /// cross-check the capability stays undeclared. A resume from a committed
-    /// checkpoint is this same connect path (the consumer re-connects and
-    /// re-sweeps from [`ChainMonitor::checkpoint`], D6).
+    /// cross-check the capability stays undeclared. With the cross-check,
+    /// connect also verifies the SUPPLIED checkpoint hash: bitcoind attests
+    /// the hash at the checkpoint height and
+    /// [`spdk_core::monitor::verify_resume`] refuses a mismatch as a loud
+    /// `Consistency` fact (D4, owner unpark 2026-12-30). WITHOUT a
+    /// cross-check the supplied checkpoint hash is NOT verified — the wire
+    /// cannot self-attest an arbitrary height's hash — and that gap stays
+    /// the documented D4 limitation (never a silent skip documented as
+    /// verification). A resume from a committed checkpoint is this same
+    /// connect path (the consumer re-connects and re-sweeps from
+    /// [`ChainMonitor::checkpoint`], D6).
     ///
     /// `tracked_outputs` (WI-4) is the counterpart of the scanner's
     /// `previous_outputs`: the outputs (script → outpoints) of earlier runs
@@ -282,6 +291,21 @@ impl FrigateMonitor {
                     hash_at_height_1: Some(wire_hash_at_1),
                 };
                 probe_chain_identity(expected_network, &observed, Some(bitcoind_hash_at_1))?;
+                // D4 (owner unpark 2026-12-30): the SUPPLIED checkpoint hash
+                // is verified against the bitcoind attestation at the
+                // checkpoint height (the sanctioned cross-check — the wire
+                // cannot self-attest an arbitrary height). A mismatch is a
+                // loud `Consistency` fact and connect refuses: no monitor,
+                // no sweep armed from a wrong checkpoint, no forced rescan
+                // from 0.
+                spdk_core::monitor::verify_resume(
+                    checkpoint.0.to_consensus_u32(),
+                    checkpoint.1,
+                    &ObservedBlock {
+                        height: checkpoint.0.to_consensus_u32(),
+                        hash: rpc.block_hash(checkpoint.0.to_consensus_u32()).await?,
+                    },
+                )?;
                 frigate_capabilities().with_verified_tip_with_hash()
             }
             None => frigate_capabilities(),

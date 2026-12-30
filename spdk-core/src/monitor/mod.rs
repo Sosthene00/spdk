@@ -31,7 +31,8 @@ pub use error::ChainError;
 pub use local::{LocalScanCore, spender_unattested};
 pub use fold::{DeliveryLeg, MonitorFold, SweepDiscovery};
 pub use events::{BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block};
+pub use chain_correctness::checkpoint::ObservedBlock;
 pub use integrity::{
     DepthBuffer, VerifiedCheckpoint, ZeroMatchGate, commit_on_observed, integrity_fact,
-    probe_chain_identity,
+    probe_chain_identity, verify_resume,
 };
