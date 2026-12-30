@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
             labels: None,           // labels to scan for
             confirmed_outputs: Vec::new(), // persisted still-unspent `Confirmed` outputs
             bitcoind_rpc: None,
+            confirm_depth: None,
         }),
     )
     .await?;

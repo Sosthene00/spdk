@@ -85,6 +85,7 @@ use futures::{Stream, StreamExt as _};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
     BackendExtension, ChainError, ChainMonitor as BackendSurface, MonitorEvent, MonitorSession,
+    validate_confirmed_spend_material,
 };
 #[cfg(feature = "frigate")]
 use spdk_core::monitor::OutputEvent;
@@ -116,6 +117,7 @@ pub struct BlindbitConfig {
     /// caught up once, so its empty stretches are graded again.
     first_run: bool,
     poll_interval: Duration,
+    confirm_depth: Option<u32>,
 }
 
 #[cfg(feature = "backend-blindbit-v1")]
@@ -127,7 +129,23 @@ impl BlindbitConfig {
             dust_limit,
             first_run: false,
             poll_interval: Duration::from_secs(10),
+            confirm_depth: None,
         }
+    }
+
+    /// Override the D5 confirm depth of the wrapped session's fold (CM-R6
+    /// facade knob; regtest fixtures). Production paths keep the default
+    /// of 6.
+    #[must_use]
+    pub const fn with_confirm_depth(mut self, depth: u32) -> Self {
+        self.confirm_depth = Some(depth);
+        self
+    }
+
+    /// The configured confirm-depth override, if any.
+    #[must_use]
+    pub const fn confirm_depth(&self) -> Option<u32> {
+        self.confirm_depth
     }
 
     /// Mark the bind as the wallet's FIRST run (birth bind — see the
@@ -190,6 +208,44 @@ pub struct FrigateConfig {
     /// probe (D4 — without it the `VerifiedTipWithHash` capability stays
     /// undeclared).
     pub bitcoind_rpc: Option<BitcoindRpc>,
+    /// Optional D5 confirm-depth override for the wrapped engine's fold
+    /// (CM-R6 facade knob; regtest fixtures). `None` keeps the fold default
+    /// (6). Forwarded to the wrapped engine in BOTH `connect` arms.
+    pub confirm_depth: Option<u32>,
+}
+
+#[cfg(feature = "frigate")]
+impl FrigateConfig {
+    /// CM-R6 config symmetry: validate the config BEFORE connect — the
+    /// `BlindbitConfig` constructors fail fast, this config validated
+    /// nothing. Every persisted still-unspent `Confirmed` output must carry
+    /// spend material: a spend-less event cannot be re-subscribed on
+    /// reconnect, and [`ChainMonitor::connect`] refuses it with the same
+    /// [`ChainError::Consistency`] the adapter's subscription rebuild uses
+    /// (surfaced here at the config boundary instead of deep inside
+    /// `FrigateMonitor::connect`).
+    ///
+    /// # Errors
+    ///
+    /// [`ChainError::Consistency`] naming the first spend-less output.
+    pub fn validated(self) -> Result<Self, ChainError> {
+        validate_confirmed_spend_material(&self.confirmed_outputs)?;
+        Ok(self)
+    }
+
+    /// Override the D5 confirm depth of the wrapped engine's fold (regtest
+    /// fixtures). Production paths keep the default of 6.
+    #[must_use]
+    pub const fn with_confirm_depth(mut self, depth: u32) -> Self {
+        self.confirm_depth = Some(depth);
+        self
+    }
+
+    /// The configured confirm-depth override, if any.
+    #[must_use]
+    pub const fn confirm_depth(&self) -> Option<u32> {
+        self.confirm_depth
+    }
 }
 
 /// The backend configuration the facade is constructed from: the consumer
@@ -313,14 +369,26 @@ impl ChainMonitor {
                     )
                     .await?
                 };
+                // CM-R6 facade knob: forward the confirm-depth override to
+                // the wrapped session's fold (regtest fixtures on the facade).
+                let session = match cfg.confirm_depth {
+                    Some(depth) => session.with_confirm_depth(depth),
+                    None => session,
+                };
                 Engine::Blindbit {
                     session: Box::new(session),
                     poll_interval: cfg.poll_interval,
                 }
             }
             #[cfg(feature = "frigate")]
-            BackendConfig::Frigate(cfg) => Engine::Frigate(Box::new(
-                FrigateMonitor::connect(
+            BackendConfig::Frigate(cfg) => {
+                // CM-R6 config symmetry: the config fails fast BEFORE any
+                // backend I/O — a spend-less persisted Confirmed output is
+                // the same `Consistency` fact the adapter's subscription
+                // rebuild refuses with, now surfaced at connect's front door
+                // (and available standalone via `FrigateConfig::validated`).
+                let cfg = cfg.validated()?;
+                let monitor = FrigateMonitor::connect(
                     cfg.url,
                     b_scan,
                     sp_receiver,
@@ -330,8 +398,14 @@ impl ChainMonitor {
                     expected_network,
                     cfg.bitcoind_rpc.as_ref(),
                 )
-                .await?,
-            )),
+                .await?;
+                // CM-R6 facade knob: forward the confirm-depth override to
+                // the wrapped monitor's fold (regtest fixtures on the facade).
+                Engine::Frigate(Box::new(match cfg.confirm_depth {
+                    Some(depth) => monitor.with_confirm_depth(depth),
+                    None => monitor,
+                }))
+            }
         };
         Ok(Self { engine })
     }

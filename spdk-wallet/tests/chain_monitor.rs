@@ -404,6 +404,7 @@ mod frigate_variant {
                 labels: None,
                 confirmed_outputs: Vec::new(),
                 bitcoind_rpc: None,
+                confirm_depth: None,
             }),
         )
         .await
@@ -921,6 +922,7 @@ mod frigate_stream_capabilities {
                 labels: None,
                 confirmed_outputs: Vec::new(),
                 bitcoind_rpc: None,
+                confirm_depth: None,
             }),
         )
         .await
@@ -972,6 +974,7 @@ mod frigate_stream_capabilities {
                 labels: None,
                 confirmed_outputs: Vec::new(),
                 bitcoind_rpc: Some(rpc),
+                confirm_depth: None,
             }),
         )
         .await
@@ -1412,6 +1415,7 @@ mod frigate_tip_collapse {
                 labels: None,
                 confirmed_outputs: Vec::new(),
                 bitcoind_rpc: None,
+                confirm_depth: None,
             }),
         )
         .await
@@ -1446,6 +1450,412 @@ mod frigate_tip_collapse {
             tip11,
             vec![(11, headers[10].block_hash())],
             "an unchanged tip repeat is NOT re-reported: exactly one Tip{{11}}, got {tips:?}"
+        );
+    }
+}
+
+#[cfg(feature = "frigate")]
+mod frigate_config_validation {
+    //! CM-R6 config symmetry: `FrigateConfig` validates at construction
+    //! time, symmetric with the `BlindbitConfig` constructors' fail-fast
+    //! (`with_poll_interval` refuses zero eagerly). A persisted still-unspent
+    //! `Confirmed` output without spend material cannot be re-subscribed on
+    //! reconnect — the config refuses it with the SAME
+    //! [`spdk_core::monitor::ChainError::Consistency`] the connect path's
+    //! subscription rebuild refuses with, instead of leaving the refusal to
+    //! surface only deep inside `FrigateMonitor::connect`.
+    //!
+    //! Contracts pinned here (red-first against a config that validates
+    //! nothing):
+    //!
+    //! * V1 — `validated()` refuses a spend-less persisted `Confirmed`
+    //!   output with `ChainError::Consistency` naming the output.
+    //! * V2 — `validated()` accepts spend-carrying outputs unchanged.
+
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::Scalar;
+    use bitcoin::{Amount, BlockHash, ScriptBuf, TxOut, Txid};
+    use spdk_core::monitor::{ChainError, OutputEvent};
+    use spdk_core::scanner::DiscoveredOutput;
+    use spdk_wallet::FrigateConfig;
+
+    fn spend_less_output() -> OutputEvent {
+        OutputEvent {
+            txid: Txid::from_byte_array([0xaa; 32]),
+            vout: 0,
+            block_hash: Some(BlockHash::from_byte_array([0xbb; 32])),
+            confirmation_depth: 1,
+            spend: None,
+        }
+    }
+
+    fn config_with(confirmed_outputs: Vec<OutputEvent>) -> FrigateConfig {
+        FrigateConfig {
+            url: "127.0.0.1:1".to_owned(),
+            labels: None,
+            confirmed_outputs,
+            bitcoind_rpc: None,
+            confirm_depth: None,
+        }
+    }
+
+    /// V1: a spend-less persisted `Confirmed` output is refused at config
+    /// validation — the same `Consistency` fact the connect path refuses
+    /// with, naming the unresubscribable output.
+    #[test]
+    fn validated_refuses_a_spend_less_confirmed_output() {
+        let Err(err) = config_with(vec![spend_less_output()]).validated() else {
+            panic!("a spend-less persisted Confirmed output must be refused");
+        };
+        let ChainError::Consistency { detail } = err else {
+            panic!("expected ChainError::Consistency, got {err:?}");
+        };
+        assert!(
+            detail.contains(&Txid::from_byte_array([0xaa; 32]).to_string()),
+            "the refusal names the offending output, got: {detail}"
+        );
+        assert!(
+            detail.contains("spend material"),
+            "the refusal states the spend-material reason, got: {detail}"
+        );
+    }
+
+    /// V2: spend-carrying persisted `Confirmed` outputs pass validation
+    /// unchanged (a reconnect with real spend material is the normal path).
+    #[test]
+    fn validated_accepts_spend_carrying_outputs() {
+        let mut output = spend_less_output();
+        output.spend = Some(DiscoveredOutput {
+            txout: TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::new(),
+            },
+            tweak: Scalar::ONE,
+            label: None,
+        });
+        assert!(
+            config_with(vec![output]).validated().is_ok(),
+            "spend-carrying outputs validate"
+        );
+        assert!(
+            config_with(Vec::new()).validated().is_ok(),
+            "an empty persisted set validates"
+        );
+    }
+}
+
+#[cfg(feature = "backend-blindbit-v1")]
+mod facade_confirm_depth_blindbit {
+    //! CM-R6 facade confirm-depth knob (blindbit arm): the facade forwards a
+    //! confirm-depth override to the wrapped session's D5 fold, so regtest
+    //! fixtures are possible through `BackendConfig::Blindbit`. Depth 1
+    //! confirms a hash-attested payment ON the tip; the default depth (6)
+    //! holds it — the negative control proves the knob is forwarded, not
+    //! decoration.
+    //!
+    //! Contracts pinned here (red-first against a facade with no knob):
+    //!
+    //! * D1 — `BlindbitConfig::with_confirm_depth(1)` surfaces a payment
+    //!   planted at the sweep tip as `Confirmed` through the facade stream.
+    //! * D2 — without the knob the same fixture holds the payment.
+
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Amount, Network, Txid};
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::MonitorEvent;
+    use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
+
+    use crate::blindbit_payment;
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    fn derived_hash(prefix: u8, h: u32) -> bitcoin::BlockHash {
+        let mut bytes = [prefix; 32];
+        bytes[..4].copy_from_slice(&h.to_be_bytes());
+        bitcoin::BlockHash::from_byte_array(bytes)
+    }
+
+    /// Deterministic test scan secret + silentpayments receiver.
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// Fake regtest blindbit: chain 1..=60, a wallet payment planted AT the
+    /// tip (60) — the first shape a default-depth fold must HOLD.
+    fn tip_payment_fixture() -> scenario_matrix::BlindbitFixture {
+        const PAY_HEIGHT: u32 = 60;
+        let (b_scan, receiver) = test_keys();
+        let (tweak, out_key, mut utxo) = blindbit_payment(b_scan, &receiver);
+        let mut script = scenario_matrix::BlindbitScript::new_chain(60, 0xAA);
+        {
+            let block = script.blocks.get_mut(&PAY_HEIGHT).expect("pay block");
+            block.full_tweaks = vec![tweak];
+            block.cut_through_tweaks = vec![tweak];
+            block.filter_elements = vec![out_key];
+            utxo["block_height"] = serde_json::json!(PAY_HEIGHT);
+            utxo["block_hash"] = serde_json::json!(derived_hash(0xAA, PAY_HEIGHT).to_string());
+            block.utxos = vec![utxo];
+        }
+        scenario_matrix::BlindbitFixture::start(script)
+    }
+
+    /// Drain the stream to `CaughtUp`, reporting whether a `Confirmed` for
+    /// the tip payment arrived first.
+    async fn drain(monitor: &mut ChainMonitor, txid: Txid) -> bool {
+        let mut events = monitor.events().expect("the stream opens");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut confirmed = false;
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("catch-up facts arrive in time")
+                .expect("the stream stays open through catch-up");
+            match event {
+                MonitorEvent::Confirmed(output) => {
+                    if output.txid == txid {
+                        confirmed = true;
+                    }
+                }
+                MonitorEvent::CaughtUp => break,
+                _ => {}
+            }
+        }
+        confirmed
+    }
+
+    async fn connect(confirm_depth: Option<u32>) -> (ChainMonitor, Txid) {
+        let fixture = tip_payment_fixture();
+        let (b_scan, receiver) = test_keys();
+        let mut config = BlindbitConfig::new(&fixture.url, Amount::from_sat(546));
+        if let Some(depth) = confirm_depth {
+            config = config.with_confirm_depth(depth);
+        }
+        let monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(50), derived_hash(0xAA, 50)),
+            HashSet::new(),
+            BackendConfig::Blindbit(config),
+        )
+        .await
+        .expect("blindbit facade connect");
+        (monitor, Txid::from_byte_array([0xaa; 32]))
+    }
+
+    /// D1: the confirm-depth knob reaches the wrapped session's fold — a
+    /// payment planted at the sweep tip arrives as `Confirmed` under depth 1.
+    #[tokio::test]
+    async fn confirm_depth_one_confirms_a_tip_payment() {
+        let (mut monitor, txid) = connect(Some(1)).await;
+        assert!(
+            drain(&mut monitor, txid).await,
+            "depth 1 confirms the payment planted at the tip"
+        );
+    }
+
+    /// D2 (negative control): without the knob the same fixture HOLDS the
+    /// tip payment (default depth 6, static tip) — the knob is forwarded,
+    /// not decoration.
+    #[tokio::test]
+    async fn default_depth_holds_a_tip_payment() {
+        let (mut monitor, txid) = connect(None).await;
+        assert!(
+            !drain(&mut monitor, txid).await,
+            "default depth holds the payment planted at the tip"
+        );
+    }
+}
+
+#[cfg(feature = "frigate")]
+mod facade_confirm_depth_frigate {
+    //! CM-R6 facade confirm-depth knob (frigate arm): the facade forwards a
+    //! confirm-depth override to the wrapped `FrigateMonitor`'s D5 fold, so
+    //! regtest fixtures are possible through `BackendConfig::Frigate` — the
+    //! blindbit arm's D1/D2 shape, equivalent on this backend.
+    //!
+    //! Contracts pinned here (red-first against a facade with no knob):
+    //!
+    //! * F1 — `FrigateConfig::with_confirm_depth(1)` surfaces a payment
+    //!   planted at the sweep tip as `Confirmed` through the facade stream.
+    //! * F2 — without the knob the same fixture holds the payment.
+
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness};
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::utils::receiving::calculate_ecdh_shared_secret;
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::MonitorEvent;
+    use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    /// Deterministic test scan secret + silentpayments receiver.
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// A real silent payment to the wallet (receiving-side derivation, the
+    /// `blindbit_payment` pattern) as a wire transaction: the tweak public
+    /// key for the subscription history and the raw transaction itself.
+    fn payment_tx(
+        b_scan: SecretKey,
+        receiver: &Receiver,
+    ) -> (bitcoin::secp256k1::PublicKey, Transaction) {
+        let secp = Secp256k1::new();
+        let tweak_sk = SecretKey::from_slice(&[11u8; 32]).expect("valid tweak sk");
+        let tweak = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &tweak_sk);
+        let secret = calculate_ecdh_shared_secret(&tweak, &b_scan);
+        let output_key = receiver
+            .generate_output_keys_from_shared_secret(&secret)
+            .expect("output keys")
+            .into_values()
+            .next()
+            .expect("one output key");
+        let mut script_bytes = vec![0x51u8, 0x20];
+        script_bytes.extend_from_slice(&output_key.serialize());
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::non_standard(2),
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::default(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::from_bytes(script_bytes),
+            }],
+        };
+        (tweak, tx)
+    }
+
+    /// Drain the stream to `CaughtUp`, reporting whether a `Confirmed` for
+    /// `txid` arrived first.
+    async fn drain(monitor: &mut ChainMonitor, txid: Txid) -> bool {
+        let mut events = monitor.events().expect("the stream opens");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut confirmed = false;
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("facts arrive in time")
+                .expect("the stream stays open through catch-up");
+            match event {
+                MonitorEvent::Confirmed(output) => {
+                    if output.txid == txid {
+                        confirmed = true;
+                    }
+                }
+                MonitorEvent::CaughtUp => break,
+                _ => {}
+            }
+        }
+        confirmed
+    }
+
+    /// Electrum fixture: chain 1..=10, a wallet payment planted AT the tip
+    /// (10), sweep progress 1.0; a facade connected at checkpoint 5.
+    async fn connect(confirm_depth: bool) -> (ChainMonitor, Txid) {
+        let headers = scenario_matrix::chain_headers(10);
+        let (b_scan, receiver) = test_keys();
+        let (tweak, payment) = payment_tx(b_scan, &receiver);
+        let txid = payment.compute_txid();
+        let mut script = scenario_matrix::ElectrumScript {
+            progress: 1.0,
+            ..Default::default()
+        }
+        .with_chain(10);
+        script.sp_history = vec![scenario_matrix::SpHistoryEntry {
+            height: 10,
+            txid,
+            tweak_key: tweak,
+        }];
+        script.txs = HashMap::from([(txid, bitcoin::consensus::serialize(&payment))]);
+        let fixture = scenario_matrix::ElectrumFixture::start(script).await;
+
+        let mut config = FrigateConfig {
+            url: fixture.addr.clone(),
+            labels: None,
+            confirmed_outputs: Vec::new(),
+            bitcoind_rpc: None,
+            confirm_depth: None,
+        };
+        if confirm_depth {
+            config = config.with_confirm_depth(1);
+        }
+        let monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(5), headers[4].block_hash()),
+            HashSet::new(),
+            BackendConfig::Frigate(config),
+        )
+        .await
+        .expect("frigate facade connect");
+        (monitor, txid)
+    }
+
+    /// F1: the confirm-depth knob reaches the wrapped monitor's fold — a
+    /// payment planted at the sweep tip arrives as `Confirmed` under depth 1.
+    #[tokio::test]
+    async fn confirm_depth_one_confirms_a_tip_payment() {
+        let (mut monitor, txid) = connect(true).await;
+        assert!(
+            drain(&mut monitor, txid).await,
+            "depth 1 confirms the payment planted at the tip"
+        );
+    }
+
+    /// F2 (negative control): without the knob the same fixture HOLDS the
+    /// tip payment (default depth 6, static tip) — the knob is forwarded,
+    /// not decoration.
+    #[tokio::test]
+    async fn default_depth_holds_a_tip_payment() {
+        let (mut monitor, txid) = connect(false).await;
+        assert!(
+            !drain(&mut monitor, txid).await,
+            "default depth holds the payment planted at the tip"
         );
     }
 }

@@ -35,6 +35,30 @@ pub struct OutputEvent {
     pub spend: Option<DiscoveredOutput>,
 }
 
+/// CM-R6 config/connect symmetry: every persisted still-unspent `Confirmed`
+/// output must carry spend material — a spend-less event cannot be
+/// re-subscribed on reconnect. The frigate adapter's subscription rebuild and
+/// the facade's `FrigateConfig::validated` refuse with this SAME
+/// `ChainError::Consistency` fact (one message, one fact).
+///
+/// # Errors
+///
+/// [`ChainError::Consistency`] naming the first spend-less output.
+pub fn validate_confirmed_spend_material(events: &[OutputEvent]) -> Result<(), ChainError> {
+    for event in events {
+        if event.spend.is_none() {
+            return Err(ChainError::Consistency {
+                detail: format!(
+                    "persisted Confirmed output {}:{} carries no spend material; it cannot be \
+                     re-subscribed",
+                    event.txid, event.vout
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A spend of a tracked outpoint observed by the backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpendEvent {

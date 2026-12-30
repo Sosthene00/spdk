@@ -1289,6 +1289,7 @@ async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
             labels: None,
             confirmed_outputs: Vec::new(),
             bitcoind_rpc: None,
+            confirm_depth: None,
         }),
     )
     .await
@@ -1945,6 +1946,7 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
             labels: None,
             confirmed_outputs: Vec::new(),
             bitcoind_rpc: None,
+            confirm_depth: None,
         }),
     )
     .await
@@ -3283,6 +3285,7 @@ async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
             labels: None,
             confirmed_outputs: Vec::new(),
             bitcoind_rpc: None,
+            confirm_depth: None,
         }),
     )
     .await
@@ -3347,6 +3350,7 @@ async fn s9_subscribe_time_sweep_failure_is_a_disconnected_fact() {
             labels: None,
             confirmed_outputs: Vec::new(),
             bitcoind_rpc: None,
+            confirm_depth: None,
         }),
     )
     .await

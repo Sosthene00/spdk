@@ -51,7 +51,7 @@ use spdk_core::monitor::BlockDataBundle;
 pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
     BackendExtension, CapabilitySet, ChainError, ChainMonitor, MonitorEvent, MonitorFold,
-    OutputEvent, SpendEvent, probe_chain_identity,
+    OutputEvent, SpendEvent, probe_chain_identity, validate_confirmed_spend_material,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
@@ -254,15 +254,15 @@ impl FrigateMonitor {
         // the WI-4 `tracked_outputs` argument. The script comes from the
         // event's spend material; a Confirmed event without it cannot be
         // re-subscribed and is a loud refusal, never a silent skip.
+        // CM-R6: the refusal is shared with the facade's config-time
+        // validation (`FrigateConfig::validated`) — one message, one fact.
+        validate_confirmed_spend_material(&confirmed_outputs)?;
         let mut tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>> = HashMap::new();
         for event in &confirmed_outputs {
-            let spend = event.spend.as_ref().ok_or_else(|| ChainError::Consistency {
-                detail: format!(
-                    "persisted Confirmed output {}:{} carries no spend material; it cannot be \
-                     re-subscribed",
-                    event.txid, event.vout
-                ),
-            })?;
+            let spend = event
+                .spend
+                .as_ref()
+                .expect("validated above: every Confirmed output carries spend material");
             tracked_outputs
                 .entry(spend.txout.script_pubkey.clone())
                 .or_default()
