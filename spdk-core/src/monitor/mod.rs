@@ -19,6 +19,9 @@ pub mod local;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod spend_material_pin;
+
 pub use capability::{Capability, CapabilitySet};
 pub use core::{
     BlockDataBundle, ChainMonitor, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput,

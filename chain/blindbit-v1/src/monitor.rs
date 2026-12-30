@@ -1193,6 +1193,63 @@ mod tests {
         );
     }
 
+    /// PIN (card `t_99e5c560`, unparked by the owner 2026-12-30): the
+    /// blindbit matcher production path — bundle → fold → `Confirmed` —
+    /// must carry `spend: Some` on every confirmed event so a reconnect
+    /// rebuild from persisted `Confirmed` outputs can recover
+    /// `script_pubkey`. Passes on the current production path and fails if
+    /// the bundle mapping emits `spend: None`.
+    #[test]
+    fn pin_blindbit_confirmed_events_carry_spend_material() {
+        const PAY_HEIGHT: u32 = 101;
+        const TIP: u32 = 107; // the payment sits 6 deep — past the D5 gate.
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let server = spawn_mock(birth_sweep_routes(
+            TIP,
+            Some(PAY_HEIGHT),
+            &output_key,
+            &tweak.to_string(),
+        ));
+
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut session = block_on(BlindbitMonitor::connect_and_bind(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            BindPoint::Birth(None),
+        ))
+        .expect("birth session");
+        session.startup_sweep().expect("sweep");
+
+        let events: Vec<_> =
+            block_on(session.events().expect("events").collect::<Vec<_>>());
+        let confirmed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                MonitorEvent::Confirmed(out) => Some(out),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            confirmed.len(),
+            1,
+            "exactly the pre-bind payment confirms, got {events:?}"
+        );
+        let spend = confirmed[0].spend.as_ref().unwrap_or_else(|| {
+            panic!(
+                "PIN: blindbit production Confirmed {}/{} emitted spend: None",
+                confirmed[0].txid, confirmed[0].vout
+            )
+        });
+        assert!(
+            !spend.txout.script_pubkey.is_empty(),
+            "PIN: blindbit spend material carries script_pubkey"
+        );
+    }
+
     /// CM-FIX: a birth session bound at the wallet birthday checkpoints at
     /// `birthday - 1` with a data-path-attested hash (never the tip, never
     /// a bare height), and the D-J graded zero-match gate is suspended —
