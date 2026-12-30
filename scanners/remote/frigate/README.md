@@ -12,8 +12,9 @@ silent-payment scan/tweak math runs locally, only the subscription crosses
 the network.
 
 The deprecated raw-scanner API (`FrigateScanner`/`FrigateEvent`) still
-exists until Dana migrates (ruling D-B); new code should use
-`FrigateMonitor` — see [MIGRATION.md](../../MIGRATION.md).
+exists until Dana migrates (ruling D-B); new code should use the
+`spdk_wallet::ChainMonitor` facade — see
+[MIGRATION.md](../../MIGRATION.md).
 
 ## Usage
 
@@ -21,7 +22,7 @@ The runnable example `examples/frigate_monitor.rs` (verbatim):
 
 ```rust
 //! `ChainMonitor` (the consumer facade) over the frigate remote scanner
-//! (the deprecated `FrigateScanner` API is mapped in `MIGRATION.md` at the
+//! (the facade consumer path is documented in `MIGRATION.md` at the
 //! repository root).
 //!
 //! Constructs the concrete `ChainMonitor` facade from a

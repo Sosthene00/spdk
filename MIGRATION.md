@@ -1,97 +1,143 @@
 # Migrating to the unified chain monitor
 
-The per-backend event APIs are deprecated in favor of ONE unified monitor
-surface (`spdk_core::monitor`, re-exported as `spdk_wallet::monitor`;
-binding contract: `spdk-core/src/monitor/CONTRACT.md`):
+The per-backend consumer APIs are deprecated in favor of ONE unified
+consumer surface: the concrete `spdk_wallet::ChainMonitor` facade
+(binding contract: `spdk-core/src/monitor/CONTRACT.md`). This document
+describes only the facade consumer path — the deprecated items
+(`FrigateScanner`/`FrigateEvent`, the `Scanner` trait bound through
+`MonitorSession`, `BlindbitMonitor`'s bind-point constructors) are kept
+until Dana has migrated (ruling D-B) and removed afterwards. They no
+longer receive fixes — every fix goes into the unified surface.
 
-- **Frigate**: `FrigateScanner` + `FrigateEvent` → `FrigateMonitor` +
-  `MonitorEvent` (event mapping below).
-- **Local/blindbit scanning**: the `Scanner` trait (`scan_blocks` →
-  `ScanResult` streams) → `monitor::LocalScanCore` bound through
-  `MonitorSession`; blindbit users can go straight to
-  `BlindbitMonitor::connect_and_bind_with_live(.., BindPoint::Birth(..))`
-  for a birth wallet — the session sweeps the FULL history from genesis
-  (or from the wallet birthday: `BindPoint::Birth(Some(birthday))`,
-  checkpoint `birthday - 1`). A tip-bind never scans history: a birth
-  wallet bound at the tip skips every payment mined before the bind. An
-  already-caught-up wallet binds with `BindPoint::CaughtUp` or resumes
-  from its persisted checkpoint via `connect_and_resume*`.
+## The facade surface
 
-Deprecated items are kept until Dana has migrated (ruling D-B) and are
-removed afterwards. They no longer receive fixes — every fix goes into the
-unified surface.
+- **One type.** `spdk_wallet::ChainMonitor`. After construction the
+  consumer never touches `BlindbitMonitor`, `FrigateMonitor` or
+  `MonitorSession` again.
+- **One constructor.**
+  `ChainMonitor::connect(b_scan, sp_receiver, expected_network,
+  checkpoint, owned_outpoints, config)` — wallet keys, the network, ONE
+  hash-backed checkpoint `(Height, BlockHash)` and a `BackendConfig`:
+  - `BackendConfig::Blindbit(BlindbitConfig)` — the blindbit oracle
+    client, a `dust_limit`, and a `poll_interval` (see below).
+  - `BackendConfig::Frigate(FrigateConfig)` (feature `frigate`) — the
+    electrum/friglet endpoint, `labels`, `tracked_outputs` and an
+    optional `BitcoindRpc` cross-check.
+- **One output.** After construction the consumer opens
+  `ChainMonitor::events()` ONCE and polls that ONE long-lived stream to
+  the end. The consumer API has no pull methods: no capabilities getter,
+  no checkpoint getter, no sweep gate to call, and no stream re-open.
+  Opening the stream STARTS the catch-up — the sweep is the stream's
+  first leg (a pull re-sweep from the checkpoint; push is an
+  optimization, pull is truth).
 
-## Event mapping (`FrigateEvent` → `MonitorEvent`)
+## Stream facts
 
-| `FrigateEvent` (deprecated)    | `MonitorEvent` (unified)        | Notes                                                                                                                                                                    |
-| ------------------------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Tip { height, hash }`         | `Tip { height, block_hash }`    | Same shape. A same-height fact with a different hash is the reorg signal of the observed view.                                                                            |
-| `CaughtUp`                     | `CaughtUp`                      | Once per stream, after the last sweep-derived fact and before the live leg's `Extension` fact.                                                                            |
-| `Confirmed(ScanResult)`        | `Confirmed(OutputEvent)`        | Per OUTPUT now (was per block). `OutputEvent` carries `txid`, `vout`, `block_hash`, `confirmation_depth` and `spend` (the `DiscoveredOutput`: `TxOut` + tweak scalar + optional label) — everything needed to spend the output. |
-| `Unconfirmed { txid, .. }`     | `Unconfirmed(OutputEvent)`      | Mempool candidates only: never a checkpoint, never a confirmation; only emitted when the backend declares the mempool capability.                                          |
-| `Spent(HashSet<OutPoint>)`     | `Spent(SpendEvent)`             | One event PER outpoint now (was a batch set); carries `spent_outpoint`, `spent_by`, `block_hash`, `confirmation_depth`.                                                    |
-| `Disconnected(String)`         | `Disconnected(ChainError)`      | Closed, facts-only error enum; terminality is consumer policy (D6).                                                                                                       |
-| —                              | `Extension(BackendExtension)`   | New: provenance fact tagging which leg serves the following events (pull sweep vs push stream; `BackendExtension::Frigate { via_push_stream }`).                          |
-| —                              | `Tip` / `CaughtUp` everywhere   | New: the unified surface reports tip and caught-up facts on every backend, not just frigate.                                                                              |
+Everything the consumer needs arrives on the stream:
 
-## Behavior changes
+- `Capabilities(CapabilitySet)` — the FIRST fact of every stream, the
+  backend's REAL declared set (`mempool_leg`,
+  `verified_tip_with_hash`, `push_stream`). Branch on capabilities,
+  never on backend identity (D2).
+- `Checkpoint { height, block_hash }` — the fold's committed pair: the
+  deepest hash-observed height that is already
+  `CONFIRMATION_DEPTH` (6) deep. Neither the last scanned block nor
+  `tip - CONFIRMATION_DEPTH`.
+- `Tip { height, block_hash }` — the observed best block; a
+  same-height fact with a different hash is the reorg signal of the
+  observed view. NOT the persisted resume point.
+- `CaughtUp` — the sweep leg reached the backend's reported completion.
+- `Extension(BackendExtension)` — provenance tag for the facts that
+  follow (pull sweep vs push stream, cut-through vs full index).
+- `Unconfirmed(OutputEvent)` / `Confirmed(OutputEvent)` /
+  `Spent(SpendEvent)` — wallet facts. A same-block spend of a
+  previously-unconfirmed output emits `Confirmed` immediately before
+  its `Spent`. Mempool candidates (`Unconfirmed`) never confirm and
+  never move the checkpoint, and are only emitted when the backend
+  declares `mempool_leg`.
+- `Disconnected(ChainError)` — a failure fact that ENDS the stream.
+  Terminality and recovery are consumer policy (D6), but the monitor
+  itself never retries (see below).
 
-1. **Event order is now total.** The old contract said "event order is not
-   total — a `Spent` for an outpoint can precede its `Confirmed`". The
-   unified surface enforces **Confirmed-before-Spent**: a same-block spend
-   of a previously-unconfirmed output emits `Confirmed` immediately before
-   its `Spent`. Keying state on outpoints remains correct (and stays the
-   recommended dedupe).
-2. **6-block confirmation delay.** `Confirmed` is emitted when the output's
-   block is 6 deep (the shared default confirm depth), where the scanner
-   confirmed at depth 1. Balance updates therefore arrive ~5 blocks later
-   than before; regtest fixtures restore depth-1 semantics explicitly with
-   `with_confirm_depth(1)`.
-3. **The startup sweep is a one-shot gate.** `startup_sweep()` must be
-   called before `events()` — otherwise `ChainError::ContractViolation`;
-   calling it twice is `ChainError::Consistency`. The sweep I/O itself is
-   the FIRST leg of every `events()` stream: a pull re-sweep from the
-   checkpoint (push is an optimization, pull is truth).
-4. **Checkpoints are `(height, block_hash)` pairs**, committed only on
-   hashes observed in the backend's own data path — never a bare height.
-   Every reconnect re-sweeps from the checkpoint, so treat discoveries as
-   idempotent per outpoint.
-5. **Spend tracking across restarts** moves from the constructor's
-   `previous_outputs` to the monitor-owned `tracked_outputs` set: persist
-   `FrigateMonitor::tracked_outputs()` and pass it back to `connect`, so
-   outputs confirmed below the checkpoint keep reporting spends.
+## The start point: one hash-backed checkpoint
 
-## Construction (Frigate)
+The checkpoint `(height, block_hash)` pair is the ONLY start point.
+Genesis is not a start point — a regtest or early-chain wallet still
+passes an explicit checkpoint. The wallet supplies the hash itself
+(e.g. from bitcoind, or from the backend's own data-path attestation);
+`ChainMonitor` does not take a birthday.
 
-Before (deprecated):
+- **First run.** The wallet converts its birthday into the checkpoint
+  `(birthday - 1, hash)` so the sweep INCLUDES the birthday block. A
+  first-run checkpoint at the birthday height itself would skip that
+  block.
+- **Existing height-only wallets.** Wallets that persisted only a
+  height (`lastscan`, no hash) migrate by assumption: trust `lastscan`
+  was correct, take the hash the backend attests at that height,
+  construct `(lastscan, attested_hash)` and verify from there — no
+  forced rescan. If the backend later observes a continuity break at
+  or below that height, the existing reorg facts handle it like any
+  other fork.
+- **Parked: construction-time checkpoint-hash verification.** Verifying
+  the supplied checkpoint hash against the backend data path is the
+  design intent, but that construction-time verification is parked and
+  NOT implemented: no connect path verifies the supplied hash today,
+  and re-verifying it remains the consumer's resume step
+  (`verify_resume` stays unwired, D4). Nothing in these docs claims
+  otherwise.
 
-```rust,ignore
-let scanner = FrigateScanner::new(
-    url, scan_sk, sp_receiver, None, previous_outputs,
-).await?;
-let mut handle = scanner.start(Height::from_consensus(checkpoint)?);
-while let Some(event) = handle.next().await { /* match FrigateEvent */ }
-```
+## Persistence and reconnect
 
-After:
+- Persist the last `Checkpoint` event's `(height, block_hash)` pair.
+- On reconnect, construct a NEW `ChainMonitor` and pass that pair back
+  into `connect` as the checkpoint. The new stream re-sweeps
+  `checkpoint+1..=tip`, so treat discoveries as idempotent per
+  outpoint (the same `Confirmed` can arrive more than once across
+  streams).
+- A failed poll or sweep failure surfaces as a `Disconnected` fact
+  that ends the stream. The monitor never silently retries and never
+  re-opens internally: recovery is a new `ChainMonitor` constructed
+  from the last persisted checkpoint.
 
-```rust,ignore
-let mut monitor = FrigateMonitor::connect(
-    url,
-    scan_sk,
-    sp_receiver,
-    None,           // labels
-    tracked_outputs,
-    (checkpoint_height, checkpoint_hash),
-    expected_network,
-    cross_check,    // Option<&BitcoindRpc>: attested connect (VerifiedTipWithHash)
-)
-.await?;
-monitor.startup_sweep()?;
-let mut events = monitor.events()?;
-while let Some(event) = events.next().await { /* match MonitorEvent */ }
-```
+## Blindbit polling (D-H superseded at the consumer layer)
 
-A runnable end-to-end version of the "after" shape is
-`scanners/remote/frigate/examples/frigate_monitor.rs`; the blindbit-side
-equivalent is `spdk-wallet/examples/blindbit_monitor.rs`.
+Blindbit has no push stream, so the tip-poll cadence lives INSIDE the
+facade — this deliberately supersedes the earlier D-H ruling
+(consumer-driven tick) at the consumer layer:
+
+- `BlindbitConfig::poll_interval` defaults to 10 s. A zero interval is
+  refused at construction (it would busy-loop the server). Changing
+  the interval requires a new `ChainMonitor` — the config is consumed
+  by the constructor.
+- The consumer does NOT re-open the stream, wait, or drive ticks: the
+  monitor waits `poll_interval` between tip polls as part of the
+  driven stream. The consumer's pending poll drives the wait; dropping
+  the stream cancels the wait and any in-flight HTTP — no spawned task
+  outlives the stream.
+- Quiet ticks yield no facts: per-tick repeats of the opening facts
+  are collapsed (one `Extension`, one `CaughtUp`, and a `Tip` only
+  when the observed tip changes).
+- A failed poll is a `Disconnected` fact that ends the stream — no
+  silent retry (see Persistence and reconnect).
+
+## Frigate specifics
+
+`BackendConfig::Frigate` carries `tracked_outputs` (script → outpoints
+of earlier runs): they are re-subscribed at stream start and their
+history re-swept once, so a spend that landed while the wallet was
+offline surfaces as `Spent` after reconnect. `tracked_outputs` is KEPT
+for now — the Confirmed-only subscription rebuild that would drop it
+is parked; when it lands, this document changes with it. The optional
+`BitcoindRpc` cross-check attests the connect-time tip (without it the
+`verified_tip_with_hash` capability stays undeclared).
+
+## Runnable examples
+
+Both migrated examples show the full facade path end to end:
+
+- Blindbit: `spdk-wallet/examples/blindbit_monitor.rs` — constructs the
+  facade from `BackendConfig::Blindbit` and consumes the ONE
+  long-lived stream.
+- Frigate: `scanners/remote/frigate/examples/frigate_monitor.rs` — the
+  same shape via `BackendConfig::Frigate` (also embedded in the
+  frigate crate README).

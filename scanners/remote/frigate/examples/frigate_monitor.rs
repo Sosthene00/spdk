@@ -1,5 +1,5 @@
 //! `ChainMonitor` (the consumer facade) over the frigate remote scanner
-//! (the deprecated `FrigateScanner` API is mapped in `MIGRATION.md` at the
+//! (the facade consumer path is documented in `MIGRATION.md` at the
 //! repository root).
 //!
 //! Constructs the concrete `ChainMonitor` facade from a
