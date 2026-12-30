@@ -23,6 +23,7 @@ electrum_streaming_client = { workspace = true }
 secp256k1 = { workspace = true }
 backend-blindbit-v1 = { workspace = true }
 frigate = { path = "../scanners/remote/frigate" }
+spdk-wallet = { path = "../spdk-wallet", features = ["frigate"] }
 
 [lints]
 workspace = true

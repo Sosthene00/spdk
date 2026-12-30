@@ -8,6 +8,14 @@
 //! the ONLY scanner-driven scenarios are the `legacy_`-prefixed S7–S11
 //! counterparts (deprecated `FrigateScanner`, D-B).
 //!
+//! Events-only consumer migration: the consumer-facing scenario paths (S8,
+//! S9, S14c, S17) construct the concrete `spdk_wallet::ChainMonitor` facade
+//! from a `BackendConfig` and consume ONE stream — no `startup_sweep`,
+//! `capabilities()` or `checkpoint()` calls. The remaining scenarios are
+//! ENGINE-level pins (fold/live/adapter internals: resume verification,
+//! depth buffering, reorg reprocessing, zero-match grading, budget) and
+//! keep driving the wrapped engines directly.
+//!
 //! See README.md for the scenario → backend → clause → observable matrix.
 
 use std::collections::{HashMap, HashSet};
@@ -586,14 +594,17 @@ async fn next_monitor_event(
     // and re-tags on pull→push leg switches with — backend `Extension` facts.
     // D-E (WI-3): `Tip` and `CaughtUp` are stream FACTS, not output behavior.
     // Scenario assertions target the behavioral events, so stream facts are
-    // skipped here rather than assumed away.
+    // skipped here rather than assumed away. The facade streams (events-only
+    // consumer migration) open with the self-describing `Capabilities` fact
+    // — a stream fact too.
     loop {
         let event = tokio::time::timeout(LIVE, futures::StreamExt::next(rx))
             .await
             .expect("liveness timeout (fixture misbehaved)")?;
         if !matches!(
             event,
-            MonitorEvent::Extension(_)
+            MonitorEvent::Capabilities(_)
+                | MonitorEvent::Extension(_)
                 | MonitorEvent::Tip { .. }
                 | MonitorEvent::CaughtUp
                 | MonitorEvent::Checkpoint { .. }
@@ -1260,31 +1271,36 @@ async fn s14b_frigate_crosscheck_mismatch_refuses_to_scan() {
 /// S14c — without a supplied bitcoind cross-check the frigate leg keeps the
 /// CURRENT contract: connect succeeds, `verified_tip_with_hash` stays
 /// undeclared (the wire cannot self-attest), consumers branch on the
-/// capability (D4/D2).
+/// capability read from the stream's opening `Capabilities` fact (D4/D2) —
+/// the consumer-facing events-only path (concrete `ChainMonitor` facade).
 #[tokio::test]
 async fn s14c_frigate_without_crosscheck_keeps_capability_undeclared() {
     let wallet = wallet();
     let fixture = ElectrumFixture::start(ElectrumScript::default().with_chain(10)).await;
 
-    let monitor = frigate::FrigateMonitor::connect(
-        fixture.addr.clone(),
+    let mut monitor = spdk_wallet::ChainMonitor::connect(
         wallet.b_scan,
         wallet.sp_receiver,
-        None,
-        HashMap::new(),
-        (height(0), genesis_block(Network::Bitcoin).block_hash()),
         Network::Regtest,
-        None,
+        (height(0), genesis_block(Network::Bitcoin).block_hash()),
+        HashSet::new(),
+        spdk_wallet::BackendConfig::Frigate(spdk_wallet::FrigateConfig {
+            url: fixture.addr.clone(),
+            labels: None,
+            tracked_outputs: HashMap::new(),
+            bitcoind_rpc: None,
+        }),
     )
     .await
-    .expect("unattested connect keeps working")
-    .with_confirm_depth(1);
+    .expect("unattested connect keeps working");
 
-    assert!(!monitor.capabilities().verified_tip_with_hash);
+    let mut events = monitor.events().expect("stream opens");
+    let MonitorEvent::Capabilities(caps) = next_stream_event(&mut events).await else {
+        panic!("the facade stream opens with the Capabilities fact");
+    };
+    assert!(!caps.verified_tip_with_hash);
     assert!(matches!(
-        monitor
-            .capabilities()
-            .requires(Capability::VerifiedTipWithHash),
+        caps.requires(Capability::VerifiedTipWithHash),
         Err(ChainError::CapabilityRefused { capability }) if capability == "verified_tip_with_hash"
     ));
 }
@@ -1916,21 +1932,23 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
     };
     let fixture = ElectrumFixture::start(script).await;
 
-    let mut monitor = frigate::FrigateMonitor::connect(
-        fixture.addr.clone(),
+    // Consumer-facing path (events-only migration): the concrete
+    // `ChainMonitor` facade constructed from a `BackendConfig::Frigate`.
+    let mut monitor = spdk_wallet::ChainMonitor::connect(
         wallet.b_scan,
         wallet.sp_receiver,
-        None,
-        HashMap::new(),
-        (height(0), genesis_block(Network::Regtest).block_hash()),
         Network::Regtest,
-        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        HashSet::new(),
+        spdk_wallet::BackendConfig::Frigate(spdk_wallet::FrigateConfig {
+            url: fixture.addr.clone(),
+            labels: None,
+            tracked_outputs: HashMap::new(),
+            bitcoind_rpc: None,
+        }),
     )
     .await
-    .expect("connect");
-    monitor
-        .startup_sweep()
-        .expect("one-shot startup sweep gate");
+    .expect("facade connect");
 
     // Stage the header growth 13..=17 up front: the fixture delivers staged
     // pushes after the next response (the sweep's silent-payments subscribe).
@@ -1939,10 +1957,18 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
         (13..=17).map(|h| (h, headers[h as usize - 1])).collect();
     fixture.stage_header_pushes(&pushed);
 
-    let mut events = monitor.events().expect("events stream after startup sweep");
+    // Events-only API: NO `startup_sweep` call — opening the stream starts
+    // the catch-up.
+    let mut events = monitor.events().expect("events stream opens without any sweep call");
 
-    // Stream open: pull-leg Extension fact, then the D-E connect-tip `Tip`
-    // fact, then `CaughtUp` at progress 1.0 (the sweep found nothing).
+    // Stream open: the self-describing opening `Capabilities` fact, the
+    // pull-leg Extension fact, then the D-E connect-tip `Tip` fact, then
+    // `CaughtUp` at progress 1.0 (the sweep found nothing).
+    let opening = next_stream_event(&mut events).await;
+    assert!(
+        matches!(opening, MonitorEvent::Capabilities(_)),
+        "the facade stream opens with the Capabilities fact, got {opening:?}"
+    );
     let opening = next_stream_event(&mut events).await;
     assert!(
         matches!(opening, MonitorEvent::Extension(_)),
@@ -1997,16 +2023,17 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
         "the header leg fires the Checkpoint event at the deep OBSERVED height 12"
     );
     drop(events);
-    assert_eq!(
-        monitor.checkpoint(),
-        (height(12), headers[11].block_hash()),
-        "N7/D3: the header leg commits the deep OBSERVED height 12"
-    );
+    // Events-only API: there is no `checkpoint()` getter — the consumer
+    // persists the `Checkpoint` EVENT's payload, asserted above from the
+    // `committed` fact (N7/D3: the header leg commits the deep OBSERVED
+    // height 12).
 
-    // Reconnect (consumer policy, D6): the re-sweep subscribes from the
-    // header-committed checkpoint — near the tip, NOT from the birth height.
-    // `events()` is lazy: the subscribe is served on the first poll, so the
-    // pin is asserted after the re-sweep's facts have been consumed.
+    // Re-open (consumer policy, D6): on the facade the re-open finds the
+    // one-shot gate already armed (not an error) and re-serves the opening
+    // `Capabilities` fact. The re-sweep subscribes from the header-committed
+    // checkpoint — near the tip, NOT from the birth height. `events()` is
+    // lazy: the subscribe is served on the first poll, so the pin is
+    // asserted after the re-sweep's facts have been consumed.
     let mut events = monitor.events().expect("reconnect events stream");
     // The re-sweep finds nothing (quiet) and still reports CaughtUp; no
     // behavioral output event ever flows for a quiet wallet.
@@ -2016,7 +2043,7 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
         match event {
             MonitorEvent::Extension(_) if !caught_up => {}
             MonitorEvent::CaughtUp => caught_up = true,
-            MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Capabilities(_) | MonitorEvent::Tip { .. } => {}
             MonitorEvent::Extension(_) => break,
             other => panic!("a quiet wallet must emit no output events, got {other:?}"),
         }
@@ -3130,7 +3157,10 @@ async fn s6b_blindbit_session_identity_probe_refusal() {
 /// the sweep BEFORE the live leg opens (the pull→push leg-switch
 /// `Extension` fact, D1), and the stream STAYS OPEN after catch-up. The
 /// legacy name said "`then_closes`" — the stream never closes; the rename
-/// pins the real behavior. Contract: D1, D2, D3, D-E.
+/// pins the real behavior. Contract: D1, D2, D3, D-E. ENGINE-level pin:
+/// depth-1 sweep-mapping semantics (`with_confirm_depth(1)`) — the consumer
+/// facade serves the default depth, so the consumer-facing counterpart of
+/// this contract is the events-only migration scenarios (S8, S9, S14c, S17).
 #[tokio::test]
 async fn s7_startup_sweep_delivers_confirmed_events_then_stays_live() {
     let wallet = wallet();
@@ -3211,11 +3241,12 @@ async fn s7_startup_sweep_delivers_confirmed_events_then_stays_live() {
     );
 }
 
-/// S8 — the unified counterpart of legacy S8 (WI-9): height-0 (mempool)
-/// rows in the silent-payments history are confined to candidates on
-/// [`frigate::FrigateMonitor`] — `Unconfirmed` events (the backend declares
-/// `mempool_leg`), never `Confirmed`, and the sweep still completes.
-/// Contract: D2.
+/// S8 — the unified counterpart of legacy S8 (WI-9), on the consumer-facing
+/// events-only path (concrete `ChainMonitor` facade): height-0 (mempool)
+/// rows in the silent-payments history are confined to candidates —
+/// `Unconfirmed` events (the backend declares `mempool_leg` via the
+/// stream's opening `Capabilities` fact), never `Confirmed`, and the sweep
+/// still completes. Contract: D2.
 #[tokio::test]
 async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
     let wallet = wallet();
@@ -3239,26 +3270,30 @@ async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
     script.txs = txs;
 
     let fixture = ElectrumFixture::start(script).await;
-    let mut monitor = frigate::FrigateMonitor::connect(
-        fixture.addr.clone(),
+    // Consumer-facing path (events-only migration): the concrete
+    // `ChainMonitor` facade constructed from a `BackendConfig::Frigate`.
+    let mut monitor = spdk_wallet::ChainMonitor::connect(
         wallet.b_scan,
         wallet.sp_receiver,
-        None,
-        HashMap::new(),
-        (height(0), genesis_block(Network::Regtest).block_hash()),
         Network::Regtest,
-        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        HashSet::new(),
+        spdk_wallet::BackendConfig::Frigate(spdk_wallet::FrigateConfig {
+            url: fixture.addr.clone(),
+            labels: None,
+            tracked_outputs: HashMap::new(),
+            bitcoind_rpc: None,
+        }),
     )
     .await
-    .expect("connect")
-    .with_confirm_depth(1);
-    monitor
-        .startup_sweep()
-        .expect("one-shot startup sweep gate");
-    let mut events = monitor.events().expect("events stream after sweep");
+    .expect("facade connect");
+    // Events-only API: NO `startup_sweep` call — opening the stream starts
+    // the catch-up (the sweep is the stream's first leg).
+    let mut events = monitor.events().expect("events stream opens without any sweep call");
 
     // Consume the whole sweep (up to the pull→push leg switch): mempool
-    // rows are candidates, never confirmations.
+    // rows are candidates, never confirmations. The facade stream opens
+    // with the self-describing `Capabilities` fact.
     let mut saw_candidate = false;
     let mut caught_up = false;
     loop {
@@ -3269,7 +3304,10 @@ async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
             }
             MonitorEvent::CaughtUp => caught_up = true,
             MonitorEvent::Extension(_) if caught_up => break,
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Checkpoint { .. } => {}
+            MonitorEvent::Capabilities(_)
+            | MonitorEvent::Extension(_)
+            | MonitorEvent::Tip { .. }
+            | MonitorEvent::Checkpoint { .. } => {}
             other => panic!("unexpected event during the sweep: {other:?}"),
         }
     }
@@ -3280,10 +3318,12 @@ async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
     assert!(caught_up, "the sweep still finishes");
 }
 
-/// S9 — the unified counterpart of legacy S9 (WI-9): a subscribe-time sweep
-/// failure on [`frigate::FrigateMonitor`] delivers no scan data — the
-/// refusal is ONE terminal `Disconnected(ChainError)` fact and the stream
-/// ends (no retry, no partial data). Contract: D2 + rules 4/8.
+/// S9 — the unified counterpart of legacy S9 (WI-9), on the consumer-facing
+/// events-only path (concrete `ChainMonitor` facade): a subscribe-time sweep
+/// failure delivers no scan data — the refusal is ONE terminal
+/// `Disconnected(ChainError)` fact and the stream ends (no retry, no
+/// partial data; recovery is a NEW `ChainMonitor` from the checkpoint).
+/// Contract: D2 + rules 4/8 + D6.
 #[tokio::test]
 async fn s9_subscribe_time_sweep_failure_is_a_disconnected_fact() {
     let wallet = wallet();
@@ -3292,26 +3332,29 @@ async fn s9_subscribe_time_sweep_failure_is_a_disconnected_fact() {
     script.fail_subscribe = true;
 
     let fixture = ElectrumFixture::start(script).await;
-    let mut monitor = frigate::FrigateMonitor::connect(
-        fixture.addr.clone(),
+    // Consumer-facing path (events-only migration): the concrete
+    // `ChainMonitor` facade constructed from a `BackendConfig::Frigate` —
+    // no `startup_sweep` call, the stream opens straight into the (failing)
+    // catch-up.
+    let mut monitor = spdk_wallet::ChainMonitor::connect(
         wallet.b_scan,
         wallet.sp_receiver,
-        None,
-        HashMap::new(),
-        (height(0), genesis_block(Network::Regtest).block_hash()),
         Network::Regtest,
-        None,
+        (height(0), genesis_block(Network::Regtest).block_hash()),
+        HashSet::new(),
+        spdk_wallet::BackendConfig::Frigate(spdk_wallet::FrigateConfig {
+            url: fixture.addr.clone(),
+            labels: None,
+            tracked_outputs: HashMap::new(),
+            bitcoind_rpc: None,
+        }),
     )
     .await
-    .expect("connect")
-    .with_confirm_depth(1);
-    monitor
-        .startup_sweep()
-        .expect("one-shot startup sweep gate");
-    let mut events = monitor.events().expect("events stream after sweep");
+    .expect("facade connect");
+    let mut events = monitor.events().expect("events stream opens without any sweep call");
 
     // The FIRST behavioral event is the fact itself: no scan data precedes
-    // the refusal.
+    // the refusal (the opening `Capabilities` stream fact is skipped).
     let fact = next_monitor_event(&mut events)
         .await
         .expect("the refusal must surface");

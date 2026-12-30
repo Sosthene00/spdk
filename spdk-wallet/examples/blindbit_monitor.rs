@@ -1,22 +1,29 @@
-//! `BlindbitMonitor`: the unified chain-monitor surface over a BIP-352
-//! blindbit light-client server (bip352 light client spec).
+//! `ChainMonitor` (the consumer facade) over a BIP-352 blindbit light-client
+//! server (bip352 light client spec).
 //!
-//! Runs against a blindbit server (default 127.0.0.1:8080): probes its
-//! capability + chain identity, verifies the tip, binds a `MonitorSession`,
-//! then drains the unified `MonitorEvent` stream — the pull sweep first,
-//! then live cut-through ticks.
+//! Runs against a blindbit server (default 127.0.0.1:8080): constructs the
+//! concrete `ChainMonitor` facade from a `BackendConfig::Blindbit`, then
+//! consumes ONE long-lived event stream — opening the stream starts the
+//! catch-up sweep, and blindbit tip polling lives INSIDE the monitor: no
+//! consumer tick loop, no sleep, no `events()` re-open.
 //!
 //! This example imports ONLY `spdk-wallet` (plus futures/tokio to drive the
-//! stream): the monitor surface is re-exported as `spdk_wallet::monitor`.
+//! stream): the consumer surface is re-exported from the crate root.
 
 use std::collections::HashSet;
 
 use futures::StreamExt as _;
 use spdk_wallet::{
-    backend_blindbit_v1::{BindPoint, BlindbitClient, BlindbitMonitor},
-    bitcoin::{Amount, Network, secp256k1::SecretKey},
+    backend_blindbit_v1::BlindbitClient,
+    bitcoin::{
+        Amount, Network,
+        absolute::Height,
+        blockdata::constants::genesis_block,
+        secp256k1::SecretKey,
+    },
     client::{SpClient, SpendKey},
-    monitor::{ChainMonitor as _, MonitorEvent},
+    monitor::MonitorEvent,
+    {BackendConfig, BlindbitConfig, ChainMonitor},
 };
 
 const NETWORK: Network = Network::Signet;
@@ -37,68 +44,76 @@ async fn main() -> anyhow::Result<()> {
     println!("Receiving code for this key pair + network:");
     println!("{}", sp_client.receiving_code());
 
-    // Probe capability + chain identity, verify the tip, bind the session
-    // as a BIRTH wallet: the sweep covers the FULL history from genesis
-    // (pass `BindPoint::Birth(Some(birthday))` to start at the wallet
-    // birthday instead). A tip-bind here would skip every payment mined
-    // before the bind; an already-caught-up wallet binds with
-    // `BindPoint::CaughtUp` or resumes via `connect_and_resume*`. The pull
-    // core and the live-delta leg share ONE matching instance (WI-6/WI-7).
-    let mut session = BlindbitMonitor::connect_and_bind_with_live(
-        BlindbitClient::new(BLINDBIT_URL)?,
-        Amount::from_sat(DUST_LIMIT_SATS),
-        NETWORK,
+    // ONE start point: a hash-backed checkpoint `(height, block_hash)` — the
+    // constructor takes no genesis, no birthday, no bind point. A first-run
+    // wallet converts its birthday into `(birthday - 1, hash)` (the hash is
+    // a wallet-side lookup — blindbit attests it through its own filter
+    // endpoints) so the sweep includes the birthday block: a checkpoint AT
+    // the birthday height would skip that block. This signet demo keeps the
+    // GENESIS checkpoint `(0, genesis hash)` so the sweep covers the full
+    // history; a resume passes the last persisted `Checkpoint` pair instead.
+    let checkpoint = (
+        Height::from_consensus(0)?,
+        genesis_block(NETWORK).block_hash(),
+    );
+
+    // Construct the concrete consumer facade from the backend config. After
+    // this point the consumer never touches `BlindbitMonitor` or
+    // `MonitorSession`: everything arrives on the ONE long-lived stream.
+    let mut monitor = ChainMonitor::connect(
         scan_sk,
         sp_client.receiver(),
+        NETWORK,
+        checkpoint,
         HashSet::new(), // owned outpoints of earlier runs (persist these)
-        BindPoint::Birth(None),
+        BackendConfig::Blindbit(BlindbitConfig::new(
+            BlindbitClient::new(BLINDBIT_URL)?,
+            Amount::from_sat(DUST_LIMIT_SATS),
+        )),
     )
     .await?;
 
-    // One-shot startup sweep gate (contract rule 3): mandatory before
-    // events; the sweep itself is the first leg of the events stream.
-    session.startup_sweep()?;
-
-    // The unified stream. On this backend each `events()` call is ONE live
-    // tick (consumer-driven cadence, D-H): a quiet tick ends the stream and
-    // the consumer calls `events()` again — reconnects re-sweep from
-    // `session.checkpoint()` (pull is truth). The OUTER loop keeps ticking
-    // (CM-FIX grok F11): draining one stream and exiting would consume a
-    // single tick, and every payment mined after this tick would never
-    // appear. Later payments surface on a subsequent tick.
-    loop {
-        let mut events = session.events()?;
-        while let Some(event) = events.next().await {
-            match event {
-                // Facade streams open with Capabilities; Extension tags provenance.
-                MonitorEvent::Capabilities(_) | MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
-                MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
-                MonitorEvent::Checkpoint { height, block_hash } => {
-                    // The persisted resume point: a real wallet stores this
-                    // pair and passes it back on reconnect.
-                    println!("checkpoint: {height} {block_hash}");
-                }
-                MonitorEvent::CaughtUp => println!("caught up: sweep done, live leg serving"),
-                MonitorEvent::Confirmed(output) => {
-                    println!(
-                        "confirmed {}:{} (depth {})",
-                        output.txid, output.vout, output.confirmation_depth
-                    );
-                }
-                MonitorEvent::Spent(spend) => {
-                    println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
-                }
-                MonitorEvent::Disconnected(err) => {
-                    println!("disconnected: {err} — reconnect is consumer policy");
-                    // Consumer policy (D6): this example stops on a terminal
-                    // fact; a real wallet reconnects instead.
-                    return Ok(());
-                }
+    // The ONE long-lived stream: opening it STARTS the catch-up (the sweep
+    // is the stream's first leg) — there is no `startup_sweep` call, no
+    // tick loop, no 10 s sleep (the poll cadence lives INSIDE the monitor,
+    // driven by this loop's pending poll) and no `events()` re-open. A
+    // `Disconnected` fact ends the stream: recovery is a NEW `ChainMonitor`
+    // constructed from the last persisted `Checkpoint` pair.
+    let mut events = monitor.events()?;
+    while let Some(event) = events.next().await {
+        match event {
+            // The stream is self-describing: the FIRST fact carries the
+            // backend's real declared capability set.
+            MonitorEvent::Capabilities(caps) => println!("capabilities: {caps:?}"),
+            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
+            MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
+            MonitorEvent::Checkpoint { height, block_hash } => {
+                // The persisted resume point: a real wallet stores this
+                // pair and passes it back into `ChainMonitor::connect` on
+                // reconnect.
+                println!("checkpoint: {height} {block_hash}");
+            }
+            MonitorEvent::CaughtUp => println!("caught up: sweep done, live leg serving"),
+            MonitorEvent::Confirmed(output) => {
+                println!(
+                    "confirmed {}:{} (depth {})",
+                    output.txid, output.vout, output.confirmation_depth
+                );
+            }
+            MonitorEvent::Spent(spend) => {
+                println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
+            }
+            MonitorEvent::Disconnected(err) => {
+                println!(
+                    "disconnected: {err} — reconnect is consumer policy: a new \
+                     ChainMonitor from the last persisted Checkpoint pair"
+                );
+                // Consumer policy (D6): this example stops on a terminal
+                // fact; a real wallet reconnects instead.
+                return Ok(());
             }
         }
-        // D-H is consumer cadence: a quiet tick ends the stream instantly —
-        // wait between ticks instead of busy-looping the server (CM-FIX,
-        // grok fix-series review 2026-12-27 minors).
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
+
+    Ok(())
 }

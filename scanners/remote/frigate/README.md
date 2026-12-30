@@ -20,25 +20,27 @@ exists until Dana migrates (ruling D-B); new code should use
 The runnable example `examples/frigate_monitor.rs` (verbatim):
 
 ```rust
-//! `FrigateMonitor`: the unified chain-monitor front end of the frigate
-//! remote scanner (the deprecated `FrigateScanner` API is mapped in
-//! `MIGRATION.md` at the repository root).
+//! `ChainMonitor` (the consumer facade) over the frigate remote scanner
+//! (the deprecated `FrigateScanner` API is mapped in `MIGRATION.md` at the
+//! repository root).
 //!
-//! Connects to `127.0.0.1:50001` (plain TCP — or `ssl://host:port` for
-//! TLS), runs the one-shot startup sweep, then drains the unified
-//! `MonitorEvent` stream: the pull re-sweep from the checkpoint first, then
-//! the adapted push leg.
+//! Constructs the concrete `ChainMonitor` facade from a
+//! `BackendConfig::Frigate` pointed at `127.0.0.1:50001` (plain TCP — or
+//! `ssl://host:port` for TLS), then consumes ONE long-lived event stream:
+//! opening it starts the catch-up (the pull re-sweep from the checkpoint
+//! first, then the adapted push leg) — no `startup_sweep` call, no
+//! `checkpoint()` getter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::Network;
 use bitcoin::absolute::Height;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::secp256k1::SecretKey;
-use frigate::FrigateMonitor;
 use futures::StreamExt as _;
-use spdk_core::monitor::{ChainMonitor as _, MonitorEvent};
 use spdk_wallet::client::{SpClient, SpendKey};
+use spdk_wallet::monitor::MonitorEvent;
+use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
 
 const NETWORK: Network = Network::Signet;
 const FRIGATE_BACKEND_URL: &str = "127.0.0.1:50001";
@@ -59,39 +61,58 @@ async fn main() -> anyhow::Result<()> {
     println!("Receiving code for this key pair + network:");
     println!("{}", sp_client.receiving_code());
 
-    // A real consumer persists its checkpoint (height, BLOCK HASH) and its
-    // tracked outputs (script -> outpoints) and passes both back here; the
-    // genesis hash stands in for a first run.
-    let checkpoint =
-        (Height::from_consensus(1)?, genesis_block(NETWORK).block_hash());
+    // ONE start point: a hash-backed checkpoint `(height, block_hash)` — the
+    // constructor takes no genesis, no birthday, no bind point. A first-run
+    // wallet converts its birthday into `(birthday - 1, hash)` (the hash is
+    // a wallet-side lookup, e.g. via bitcoind) so the sweep includes the
+    // birthday block: a checkpoint AT the birthday height would skip that
+    // block. This signet demo keeps the GENESIS checkpoint `(0, genesis
+    // hash)` so the sweep covers the full history; a resume passes the last
+    // persisted `Checkpoint` pair instead. A real consumer also persists its
+    // tracked outputs (script -> outpoints) and passes them back here (D3/D4:
+    // the hash must be the hash AT the checkpoint height).
+    let checkpoint = (
+        Height::from_consensus(0)?,
+        genesis_block(NETWORK).block_hash(),
+    );
 
     // cross_check = None: no bitcoind attestation, so the monitor does not
-    // declare VerifiedTipWithHash. Pass Some(&bitcoind_rpc) to run the
+    // declare VerifiedTipWithHash. Pass Some(bitcoind_rpc) to run the
     // chain-identity probe (attested connect).
-    let mut monitor = FrigateMonitor::connect(
-        FRIGATE_BACKEND_URL.to_owned(),
+    let mut monitor = ChainMonitor::connect(
         scan_sk,
         sp_receiver,
-        None,           // labels
-        HashMap::new(), // tracked_outputs of earlier runs (persist these)
-        checkpoint,
         NETWORK,
-        None,
+        checkpoint,
+        HashSet::new(), // owned outpoints (the frigate engine ignores these)
+        BackendConfig::Frigate(FrigateConfig {
+            url: FRIGATE_BACKEND_URL.to_owned(),
+            labels: None,           // labels to scan for
+            tracked_outputs: HashMap::new(), // tracked outputs of earlier runs (persist these)
+            bitcoind_rpc: None,
+        }),
     )
     .await?;
 
-    // One-shot startup sweep gate (contract rule 3): mandatory before
-    // events; the sweep itself is the first leg of the events stream.
-    monitor.startup_sweep()?;
-
-    // The unified stream: pull re-sweep from the checkpoint, then the
-    // adapted push leg (Extension facts tag the leg switch). Disconnection
-    // ends the stream; reconnecting from the checkpoint is consumer policy.
+    // The ONE long-lived stream: opening it STARTS the catch-up — the pull
+    // re-sweep from the checkpoint, then the adapted push leg (`Extension`
+    // facts tag the leg switch). There is no `startup_sweep` call and no
+    // re-open: disconnection ends the stream, and reconnecting from the
+    // last persisted `Checkpoint` pair is consumer policy.
     let mut events = monitor.events()?;
     while let Some(event) = events.next().await {
         match event {
+            // The stream is self-describing: the FIRST fact carries the
+            // backend's real declared capability set.
+            MonitorEvent::Capabilities(caps) => println!("capabilities: {caps:?}"),
             MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
             MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
+            MonitorEvent::Checkpoint { height, block_hash } => {
+                // The persisted resume point: a real wallet stores this pair
+                // and passes it back into the next `ChainMonitor::connect`
+                // on reconnect.
+                println!("checkpoint: {height} {block_hash}");
+            }
             MonitorEvent::CaughtUp => println!("caught up: sweep done, push leg serving"),
             MonitorEvent::Confirmed(output) => {
                 println!(
@@ -103,7 +124,10 @@ async fn main() -> anyhow::Result<()> {
                 println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
             }
             MonitorEvent::Disconnected(err) => {
-                println!("disconnected: {err} — reconnect from the checkpoint");
+                println!(
+                    "disconnected: {err} — reconnect from the last persisted \
+                     Checkpoint pair"
+                );
                 break;
             }
         }
@@ -127,14 +151,19 @@ are the shared event contract's consumer-facing summary; the binding text
 is `spdk-core/src/monitor/CONTRACT.md`.
 
 - **Persist a checkpoint `(height, block_hash)` and the tracked outputs
-  (script → outpoints).** On (re)connect, pass both to
-  `FrigateMonitor::connect` and read the grown set back from
-  `FrigateMonitor::tracked_outputs()`. Checkpoints commit only on hashes
-  observed in the backend's own data path — never a bare height.
-- **The startup sweep is a one-shot gate.** Call `startup_sweep()` once
-  before `events()`; the sweep itself runs as the FIRST leg of every
-  `events()` stream: a pull re-sweep from the checkpoint (push is an
-  optimization, pull is truth — every reconnect re-sweeps).
+  (script → outpoints).** On (re)connect, pass both into
+  `ChainMonitor::connect` via `BackendConfig::Frigate` (the config's
+  `tracked_outputs` field). Checkpoints commit only on hashes observed in
+  the backend's own data path — never a bare height. First run converts
+  the wallet birthday into `(birthday - 1, hash)` so the sweep includes
+  the birthday block.
+- **Opening the stream starts the catch-up (events-only API).** The
+  consumer facade has no `startup_sweep` call: the sweep itself runs as
+  the FIRST leg of the ONE long-lived `events()` stream — a pull re-sweep
+  from the checkpoint (push is an optimization, pull is truth — every
+  reconnect re-sweeps). There is no `events()` re-open either; a
+  `Disconnected` fact ends the stream and recovery is a new
+  `ChainMonitor` from the last persisted checkpoint.
 - **Dedupe by outpoint.** The reconnect re-sweep re-delivers history from
   the checkpoint, so the same `Confirmed` can arrive more than once across
   streams; treat discoveries as idempotent per outpoint.

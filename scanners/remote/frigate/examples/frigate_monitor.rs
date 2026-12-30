@@ -1,22 +1,24 @@
-//! `FrigateMonitor`: the unified chain-monitor front end of the frigate
-//! remote scanner (the deprecated `FrigateScanner` API is mapped in
-//! `MIGRATION.md` at the repository root).
+//! `ChainMonitor` (the consumer facade) over the frigate remote scanner
+//! (the deprecated `FrigateScanner` API is mapped in `MIGRATION.md` at the
+//! repository root).
 //!
-//! Connects to `127.0.0.1:50001` (plain TCP — or `ssl://host:port` for
-//! TLS), runs the one-shot startup sweep, then drains the unified
-//! `MonitorEvent` stream: the pull re-sweep from the checkpoint first, then
-//! the adapted push leg.
+//! Constructs the concrete `ChainMonitor` facade from a
+//! `BackendConfig::Frigate` pointed at `127.0.0.1:50001` (plain TCP — or
+//! `ssl://host:port` for TLS), then consumes ONE long-lived event stream:
+//! opening it starts the catch-up (the pull re-sweep from the checkpoint
+//! first, then the adapted push leg) — no `startup_sweep` call, no
+//! `checkpoint()` getter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::Network;
 use bitcoin::absolute::Height;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::secp256k1::SecretKey;
-use frigate::FrigateMonitor;
 use futures::StreamExt as _;
-use spdk_core::monitor::{ChainMonitor as _, MonitorEvent};
 use spdk_wallet::client::{SpClient, SpendKey};
+use spdk_wallet::monitor::MonitorEvent;
+use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
 
 const NETWORK: Network = Network::Signet;
 const FRIGATE_BACKEND_URL: &str = "127.0.0.1:50001";
@@ -37,46 +39,56 @@ async fn main() -> anyhow::Result<()> {
     println!("Receiving code for this key pair + network:");
     println!("{}", sp_client.receiving_code());
 
-    // A real consumer persists its checkpoint (height, BLOCK HASH) and its
-    // tracked outputs (script -> outpoints) and passes both back here. D3/D4:
-    // the hash must be the hash AT the checkpoint height — the genesis
-    // checkpoint `(0, genesis hash)` is the consistent first run.
+    // ONE start point: a hash-backed checkpoint `(height, block_hash)` — the
+    // constructor takes no genesis, no birthday, no bind point. A first-run
+    // wallet converts its birthday into `(birthday - 1, hash)` (the hash is
+    // a wallet-side lookup, e.g. via bitcoind) so the sweep includes the
+    // birthday block: a checkpoint AT the birthday height would skip that
+    // block. This signet demo keeps the GENESIS checkpoint `(0, genesis
+    // hash)` so the sweep covers the full history; a resume passes the last
+    // persisted `Checkpoint` pair instead. A real consumer also persists its
+    // tracked outputs (script -> outpoints) and passes them back here (D3/D4:
+    // the hash must be the hash AT the checkpoint height).
     let checkpoint = (
         Height::from_consensus(0)?,
         genesis_block(NETWORK).block_hash(),
     );
 
     // cross_check = None: no bitcoind attestation, so the monitor does not
-    // declare VerifiedTipWithHash. Pass Some(&bitcoind_rpc) to run the
+    // declare VerifiedTipWithHash. Pass Some(bitcoind_rpc) to run the
     // chain-identity probe (attested connect).
-    let mut monitor = FrigateMonitor::connect(
-        FRIGATE_BACKEND_URL.to_owned(),
+    let mut monitor = ChainMonitor::connect(
         scan_sk,
         sp_receiver,
-        None,           // labels
-        HashMap::new(), // tracked_outputs of earlier runs (persist these)
-        checkpoint,
         NETWORK,
-        None,
+        checkpoint,
+        HashSet::new(), // owned outpoints (the frigate engine ignores these)
+        BackendConfig::Frigate(FrigateConfig {
+            url: FRIGATE_BACKEND_URL.to_owned(),
+            labels: None,           // labels to scan for
+            tracked_outputs: HashMap::new(), // tracked outputs of earlier runs (persist these)
+            bitcoind_rpc: None,
+        }),
     )
     .await?;
 
-    // One-shot startup sweep gate (contract rule 3): mandatory before
-    // events; the sweep itself is the first leg of the events stream.
-    monitor.startup_sweep()?;
-
-    // The unified stream: pull re-sweep from the checkpoint, then the
-    // adapted push leg (Extension facts tag the leg switch). Disconnection
-    // ends the stream; reconnecting from the checkpoint is consumer policy.
+    // The ONE long-lived stream: opening it STARTS the catch-up — the pull
+    // re-sweep from the checkpoint, then the adapted push leg (`Extension`
+    // facts tag the leg switch). There is no `startup_sweep` call and no
+    // re-open: disconnection ends the stream, and reconnecting from the
+    // last persisted `Checkpoint` pair is consumer policy.
     let mut events = monitor.events()?;
     while let Some(event) = events.next().await {
         match event {
-            // Facade streams open with Capabilities; Extension tags provenance.
-            MonitorEvent::Capabilities(_) | MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
+            // The stream is self-describing: the FIRST fact carries the
+            // backend's real declared capability set.
+            MonitorEvent::Capabilities(caps) => println!("capabilities: {caps:?}"),
+            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
             MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
             MonitorEvent::Checkpoint { height, block_hash } => {
                 // The persisted resume point: a real wallet stores this pair
-                // and passes it back to the next ChainMonitor on reconnect.
+                // and passes it back into the next `ChainMonitor::connect`
+                // on reconnect.
                 println!("checkpoint: {height} {block_hash}");
             }
             MonitorEvent::CaughtUp => println!("caught up: sweep done, push leg serving"),
@@ -90,7 +102,10 @@ async fn main() -> anyhow::Result<()> {
                 println!("spent {} by {}", spend.spent_outpoint, spend.spent_by);
             }
             MonitorEvent::Disconnected(err) => {
-                println!("disconnected: {err} — reconnect from the checkpoint");
+                println!(
+                    "disconnected: {err} — reconnect from the last persisted \
+                     Checkpoint pair"
+                );
                 break;
             }
         }

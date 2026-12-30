@@ -3,11 +3,15 @@
 //!
 //! # Monitoring the chain (WI-11)
 //!
-//! The unified chain-monitor surface is re-exported as
-//! [`spdk_wallet::monitor`] (see `MIGRATION.md` at the repository root for
-//! the path from the deprecated `FrigateScanner` API). Consumers build a
-//! monitor end to end through this crate only — the downstream-style
-//! compile test below imports no other spdk crate.
+//! The concrete consumer chain-monitor facade is re-exported at the crate
+//! root: ONE [`ChainMonitor`] constructed from a [`BackendConfig`] enum,
+//! wrapping the existing per-backend engines. After construction the
+//! consumer ONLY reads the ONE long-lived event stream — no
+//! `startup_sweep` gate, no `capabilities()`/`checkpoint()` getters, no
+//! `events()` re-open (the deprecated `FrigateScanner` API is mapped in
+//! `MIGRATION.md` at the repository root). Consumers build a monitor end
+//! to end through this crate only — the downstream-style compile test
+//! below imports no other spdk crate.
 //!
 //! Compile-checked, not run (`no_run`: it would need a live blindbit
 //! server).
@@ -15,10 +19,12 @@
 //! ```
 //! use futures::StreamExt as _;
 //! use spdk_wallet::{
-//!     backend_blindbit_v1::{BindPoint, BlindbitClient, BlindbitMonitor},
-//!     bitcoin::{Amount, Network, secp256k1::SecretKey},
+//!     backend_blindbit_v1::BlindbitClient,
+//!     bitcoin::{Amount, Network, absolute::Height, blockdata::constants::genesis_block,
+//!               secp256k1::SecretKey},
 //!     client::{SpClient, SpendKey},
-//!     monitor::{ChainMonitor, MonitorEvent},
+//!     monitor::MonitorEvent,
+//!     {BackendConfig, BlindbitConfig, ChainMonitor},
 //! };
 //! # use std::collections::HashSet;
 //!
@@ -28,43 +34,53 @@
 //! let sp_client =
 //!     SpClient::new(scan_sk, SpendKey::Secret(spend_sk), Network::Signet).unwrap();
 //!
-//! // Probe the server's capability + chain identity, verify the tip, bind
-//! // the session as a BIRTH wallet (live leg folded in — one matching
-//! // instance behind it): the sweep covers the FULL history from genesis,
-//! // or from the wallet birthday via `BindPoint::Birth(Some(birthday))`.
-//! // A tip-bind never scans history; an already-caught-up wallet binds
-//! // with `BindPoint::CaughtUp` or resumes via `connect_and_resume*`.
-//! let mut session = BlindbitMonitor::connect_and_bind_with_live(
-//!     BlindbitClient::new("127.0.0.1:8080").unwrap(),
-//!     Amount::from_sat(546),
-//!     Network::Signet,
+//! // ONE start point: the hash-backed checkpoint `(height, block_hash)` —
+//! // no genesis, no birthday, no bind point. A first-run wallet converts
+//! // its birthday into `(birthday - 1, hash)` (the hash is a wallet-side
+//! // lookup — blindbit attests it through its own filter endpoints) so the
+//! // sweep includes the birthday block; the genesis pair stands in here.
+//! // A resume passes the last persisted `Checkpoint` event's payload.
+//! let checkpoint = (
+//!     Height::from_consensus(0).unwrap(),
+//!     genesis_block(Network::Signet).block_hash(),
+//! );
+//!
+//! // Construct the concrete consumer facade from the backend config, then
+//! // open the ONE long-lived stream: opening it STARTS the catch-up (the
+//! // sweep is the stream's first leg) — there is no `startup_sweep` call,
+//! // no capabilities/checkpoint getters, and no `events()` re-open
+//! // (blindbit tip polling lives INSIDE the monitor, driven by this loop's
+//! // pending poll; the poll interval defaults to 10 s on the config).
+//! let mut monitor = ChainMonitor::connect(
 //!     scan_sk,
 //!     sp_client.receiver(),
+//!     Network::Signet,
+//!     checkpoint,
 //!     HashSet::new(),
-//!     BindPoint::Birth(None),
+//!     BackendConfig::Blindbit(BlindbitConfig::new(
+//!         BlindbitClient::new("127.0.0.1:8080").unwrap(),
+//!         Amount::from_sat(546),
+//!     )),
 //! )
 //! .await?;
-//!
-//! // One-shot startup sweep gate (contract rule 3), then the unified
-//! // event stream: the sweep is its first leg.
-//! session.startup_sweep()?;
-//! let mut events = session.events()?;
+//! let mut events = monitor.events()?;
 //! while let Some(event) = events.next().await {
 //!     match event {
+//!         // The stream is self-describing: the FIRST fact carries the
+//!         // backend's real declared capability set.
+//!         MonitorEvent::Capabilities(_) => {}
 //!         MonitorEvent::Confirmed(output) => {
 //!             // Persist the outpoint; `output.spend` carries the spendable
 //!             // material (TxOut + tweak scalar + optional label).
 //!         }
 //!         MonitorEvent::Unconfirmed(_) | MonitorEvent::Spent(_) => {}
-//!         MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp => {}
+//!         MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp | MonitorEvent::Extension(_) => {}
 //!         MonitorEvent::Checkpoint { height, block_hash } => {
-//!             // Persist the committed resume point; pass the pair back
-//!             // on reconnect (connect_and_resume*).
+//!             // Persist the committed resume pair; pass the pair back into
+//!             // `ChainMonitor::connect` on reconnect.
 //!             let _ = (height, block_hash);
 //!         }
-//!         MonitorEvent::Extension(_) => {}
-//!         MonitorEvent::Capabilities(_) => {} // facade streams open with it
-//!         MonitorEvent::Disconnected(_) => break, // reconnect is consumer policy
+//!         MonitorEvent::Disconnected(_) => break, // recovery: a NEW ChainMonitor from the last persisted pair
 //!     }
 //! }
 //! # Ok(())
