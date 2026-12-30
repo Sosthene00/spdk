@@ -65,10 +65,17 @@ async fn main() -> anyhow::Result<()> {
         NETWORK,
         checkpoint,
         HashSet::new(), // owned outpoints of earlier runs (persist these)
+        // CM-R1: this demo binds the GENESIS checkpoint — a FIRST run. The
+        // first-run flag suspends the wrapped engine's D-J zero-match gates
+        // for the initial full-history sweep (empty stretches are the
+        // expected case; without it the sweep aborts after 500 empty blocks
+        // with a `Disconnected` fact) and re-arms them on `CaughtUp`. A
+        // RESUME from a persisted Checkpoint pair must NOT set it.
         BackendConfig::Blindbit(BlindbitConfig::new(
             BLINDBIT_URL,
             Amount::from_sat(DUST_LIMIT_SATS),
-        )),
+        )
+        .with_first_run(true)),
     )
     .await?;
 

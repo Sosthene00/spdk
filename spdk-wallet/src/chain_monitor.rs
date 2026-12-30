@@ -97,18 +97,42 @@ pub struct BlindbitConfig {
     pub url: String,
     /// Dust threshold for the dust-filtered endpoints (D6).
     pub dust_limit: Amount,
+    /// CM-R1: `true` when the checkpoint this wallet is binding is its
+    /// FIRST (a birth bind — the genesis or `(birthday - 1, hash)` pair a
+    /// first-run wallet hands the facade). The wrapped engine then suspends
+    /// the D-J graded zero-match gate for the FIRST sweep (empty stretches
+    /// are the expected case in full history) and re-arms it when the sweep
+    /// reports `CaughtUp`. A resume from a persisted checkpoint MUST leave
+    /// this `false` (the default): a persisted checkpoint was already
+    /// caught up once, so its empty stretches are graded again.
+    first_run: bool,
     poll_interval: Duration,
 }
 
 #[cfg(feature = "backend-blindbit-v1")]
 impl BlindbitConfig {
-    /// A config with the 10 s default `poll_interval`.
+    /// A config with the 10 s default `poll_interval`, NOT a first run.
     pub fn new(url: impl Into<String>, dust_limit: Amount) -> Self {
         Self {
             url: url.into(),
             dust_limit,
+            first_run: false,
             poll_interval: Duration::from_secs(10),
         }
+    }
+
+    /// Mark the bind as the wallet's FIRST run (birth bind — see the
+    /// [`BlindbitConfig`] docs for the gate semantics).
+    #[must_use]
+    pub const fn with_first_run(mut self, first_run: bool) -> Self {
+        self.first_run = first_run;
+        self
+    }
+
+    /// Whether the bind is a first run (birth) bind (default `false`).
+    #[must_use]
+    pub const fn first_run(&self) -> bool {
+        self.first_run
     }
 
     /// Override the live poll interval. Zero is refused at construction: a
@@ -175,9 +199,11 @@ pub enum BackendConfig {
 /// facade owns exactly one of these after construction.
 enum Engine {
     /// The blindbit live-folded resume session
-    /// (`connect_and_resume_with_live`-equivalent binding) and the
-    /// in-monitor wait between its tip polls (the facade's long-lived
-    /// stream drives the ticks back to back).
+    /// (`connect_and_resume_with_live`-equivalent binding; first-run birth
+    /// binds per [`BlindbitConfig::first_run`] use
+    /// `connect_and_resume_first_run_with_live`) and the in-monitor wait
+    /// between its tip polls (the facade's long-lived stream drives the
+    /// ticks back to back).
     #[cfg(feature = "backend-blindbit-v1")]
     Blindbit {
         session: Box<MonitorSession<BlindbitMonitor>>,
@@ -237,19 +263,35 @@ impl ChainMonitor {
                     BlindbitClient::new(&cfg.url).map_err(|err| ChainError::Consistency {
                         detail: format!("invalid blindbit url '{}': {err}", cfg.url),
                     })?;
+                // CM-R1: a first-run (birth) bind suspends the wrapped
+                // session's D-J zero-match gate for the first sweep (the
+                // engine re-arms it on `CaughtUp`); a resume keeps the gate
+                // armed — unchanged behavior.
+                let session = if cfg.first_run {
+                    BlindbitMonitor::connect_and_resume_first_run_with_live(
+                        client,
+                        cfg.dust_limit,
+                        expected_network,
+                        b_scan,
+                        sp_receiver,
+                        owned_outpoints,
+                        checkpoint,
+                    )
+                    .await?
+                } else {
+                    BlindbitMonitor::connect_and_resume_with_live(
+                        client,
+                        cfg.dust_limit,
+                        expected_network,
+                        b_scan,
+                        sp_receiver,
+                        owned_outpoints,
+                        checkpoint,
+                    )
+                    .await?
+                };
                 Engine::Blindbit {
-                    session: Box::new(
-                        BlindbitMonitor::connect_and_resume_with_live(
-                            client,
-                            cfg.dust_limit,
-                            expected_network,
-                            b_scan,
-                            sp_receiver,
-                            owned_outpoints,
-                            checkpoint,
-                        )
-                        .await?,
-                    ),
+                    session: Box::new(session),
                     poll_interval: cfg.poll_interval,
                 }
             }

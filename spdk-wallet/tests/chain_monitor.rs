@@ -179,6 +179,169 @@ mod blindbit_variant {
     }
 }
 
+#[cfg(feature = "backend-blindbit-v1")]
+mod blindbit_first_run {
+    //! CM-R1: a first-run blindbit sweep through the facade false-trips the
+    //! D-J graded zero-match gate — no birth flag on the facade. The
+    //! first-run flag on `BlindbitConfig` suspends the gate for the FIRST
+    //! sweep (the engine re-arms it when the sweep reports `CaughtUp`); a
+    //! non-birth resume keeps the gate armed — pre-existing behavior.
+    //!
+    //! Contracts pinned here (red-first against a facade that ignores the
+    //! first-run flag):
+    //!
+    //! * F1 — a first-run facade wallet over a >500-block EMPTY stretch
+    //!   completes the sweep to `CaughtUp` (no `Disconnected` gate trip).
+    //! * F2 — a non-birth resume over the same stretch still trips the
+    //!   gate into `Disconnected` (graded empty behavior unchanged).
+
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Amount, Network};
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::MonitorEvent;
+    use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
+
+    /// Deterministic test scan secret + silentpayments receiver.
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    /// The long sweeps (hundreds of sequential HTTP requests against the
+    /// mock) serialize against each other — run concurrently their request
+    /// storms exhaust the process fd budget mid-sweep (`Too many open
+    /// files`).
+    static LONG_SWEEP: tokio::sync::OnceCell<tokio::sync::Mutex<()>> =
+        tokio::sync::OnceCell::const_new();
+
+    /// The exact failing shape of the CM-R1 concrete case, scaled to the
+    /// gate: a fresh wallet at the GENESIS checkpoint (the example's
+    /// first-run shape) over an empty chain longer than the gate's hard-fail
+    /// threshold (500 consecutive zero-match blocks). No payments anywhere.
+    fn long_empty_fixture() -> scenario_matrix::BlindbitFixture {
+        const TIP: u32 = 700;
+        let script = scenario_matrix::BlindbitScript::new_chain(TIP, 0xAA);
+        scenario_matrix::BlindbitFixture::start(script)
+    }
+
+    /// Drive the ONE long-lived stream to its first terminal outcome:
+    /// `(caught_up, disconnected)`.
+    async fn drain_to_outcome(
+        monitor: &mut ChainMonitor,
+    ) -> (bool, Option<spdk_core::monitor::ChainError>) {
+        let _sweep_lock = LONG_SWEEP
+            .get_or_init(|| async { tokio::sync::Mutex::new(()) })
+            .await
+            .lock()
+            .await;
+        let mut events = monitor.events().expect("the stream opens");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let (mut caught_up, mut disconnected) = (false, None);
+        while !caught_up && disconnected.is_none() {
+            let event = tokio::time::timeout_at(deadline, events.next())
+                .await
+                .expect("facts arrive in time")
+                .expect("the stream stays open until a terminal fact");
+            match event {
+                MonitorEvent::CaughtUp => caught_up = true,
+                MonitorEvent::Disconnected(err) => disconnected = Some(err),
+                _ => {}
+            }
+        }
+        (caught_up, disconnected)
+    }
+
+    /// F1: a first-run (birth) bind at the genesis checkpoint completes the
+    /// sweep over the >500-block empty stretch — the D-J gate is suspended
+    /// for the first sweep and the stream reaches `CaughtUp` with NO
+    /// `Disconnected` fact.
+    #[tokio::test]
+    async fn first_run_facade_sweep_survives_a_long_empty_stretch() {
+        let fixture = long_empty_fixture();
+        let (b_scan, receiver) = test_keys();
+
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(0), genesis_block(Network::Regtest).block_hash()),
+            HashSet::new(),
+            BackendConfig::Blindbit(
+                BlindbitConfig::new(&fixture.url, Amount::from_sat(546))
+                    .with_first_run(true),
+            ),
+        )
+        .await
+        .expect("first-run facade connect");
+
+        let (caught_up, disconnected) = drain_to_outcome(&mut monitor).await;
+        assert!(
+            disconnected.is_none(),
+            "a first-run sweep must NOT trip the zero-match gate: {disconnected:?}"
+        );
+        assert!(
+            caught_up,
+            "the first-run sweep reaches CaughtUp over the 700-block empty stretch"
+        );
+    }
+
+    /// F2: the SAME bind without the first-run flag keeps the gate armed —
+    /// the sweep trips into `Disconnected` (graded empty behavior on
+    /// non-birth resumes is unchanged).
+    #[tokio::test]
+    async fn resume_facade_sweep_still_trips_the_zero_match_gate() {
+        let fixture = long_empty_fixture();
+        let (b_scan, receiver) = test_keys();
+
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(0), genesis_block(Network::Regtest).block_hash()),
+            HashSet::new(),
+            BackendConfig::Blindbit(BlindbitConfig::new(
+                &fixture.url,
+                Amount::from_sat(546),
+            )),
+        )
+        .await
+        .expect("resume facade connect");
+
+        let (caught_up, disconnected) = drain_to_outcome(&mut monitor).await;
+        assert!(
+            !caught_up,
+            "a non-birth sweep over 700 empty blocks must not reach CaughtUp"
+        );
+        let err = disconnected
+            .expect("the graded zero-match gate trips into a Disconnected fact");
+        assert!(
+            matches!(err, spdk_core::monitor::ChainError::Consistency { .. }),
+            "the gate trip is a Consistency fact, got {err:?}"
+        );
+    }
+}
+
 #[cfg(feature = "frigate")]
 mod frigate_variant {
     use std::collections::HashSet;

@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bitcoin::absolute::Height;
@@ -93,6 +94,16 @@ struct BlindbitMonitorInner {
     empty_warn_after: u32,
     empty_fail_after: u32,
     empty_tip_delta: u32,
+    /// CM-R1: the D-J birth-sweep suspension of the per-block graded empty
+    /// signal. `true` while a FIRST-run (birth) sweep is in flight — empty
+    /// stretches are the expected case in full history, so the graded
+    /// signal would false-trip long before the sweep reaches the tip. The
+    /// flag is shared by every clone (same `Arc`), set by
+    /// `resume_session` for birth binds and re-armed when the birth
+    /// sweep's pull stream reaches its end block (`block_data_stream`) —
+    /// the engine-side counterpart of the session re-arming its own
+    /// zero-match gate on `CaughtUp`.
+    birth_sweep: Arc<AtomicBool>,
 }
 
 impl BlindbitMonitorInner {
@@ -185,6 +196,7 @@ impl BlindbitMonitorInner {
             empty_warn_after: DEFAULT_EMPTY_WARN_AFTER,
             empty_fail_after: DEFAULT_EMPTY_FAIL_AFTER,
             empty_tip_delta: DEFAULT_EMPTY_TIP_DELTA,
+            birth_sweep: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -368,6 +380,13 @@ impl BlindbitMonitorInner {
         matched_outputs: &[MatchedOutput],
         matched_inputs: &[MatchedInput],
     ) -> Result<(), ChainError> {
+        // CM-R1: suspended for a BIRTH sweep (D-J — empty stretches are the
+        // expected case in full history); the session's zero-match gate
+        // carries the same suspension and this flag is re-armed when the
+        // birth sweep's pull stream reaches its end block.
+        if self.birth_sweep.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if !matched_outputs.is_empty() || !matched_inputs.is_empty() {
             *self.consecutive_empty.lock().expect("empty-signal lock") = 0;
             return Ok(());
@@ -627,6 +646,7 @@ impl BlindbitMonitor {
             owned_outpoints,
             checkpoint,
             false,
+            false,
         )
         .await
     }
@@ -650,10 +670,48 @@ impl BlindbitMonitor {
             sp_receiver,
             owned_outpoints,
             checkpoint,
+            false,
             true,
         )
         .await
     }
+
+    /// CM-R1 (facade birth flag): like [`Self::connect_and_resume_with_live`],
+    /// but the binding is the wallet's FIRST run (a birth bind at a
+    /// consumer-supplied checkpoint — the genesis or `(birthday - 1, hash)`
+    /// pair a first-run wallet hands the facade). The checkpoint is verified
+    /// exactly as in [`Self::connect_and_resume_inner`], and the D-J graded
+    /// zero-match gate is suspended for the first sweep (empty stretches are
+    /// the EXPECTED case in full history — the cumulative gate would
+    /// false-trip into a `Disconnected` fact long before the sweep reaches
+    /// the tip); the session re-arms the gate when the sweep reports
+    /// `CaughtUp`, so post-catch-up empty growth is graded again. A RESUME
+    /// from a persisted checkpoint belongs to
+    /// [`Self::connect_and_resume_with_live`] (gate armed) — a persisted
+    /// checkpoint was already caught up once.
+    pub async fn connect_and_resume_first_run_with_live(
+        client: BlindbitClient,
+        dust_limit: Amount,
+        expected_network: Network,
+        b_scan: SecretKey,
+        sp_receiver: SpReceiver,
+        owned_outpoints: HashSet<OutPoint>,
+        checkpoint: (Height, BlockHash),
+    ) -> Result<MonitorSession<Self>, ChainError> {
+        Self::connect_and_resume_inner(
+            client,
+            dust_limit,
+            expected_network,
+            b_scan,
+            sp_receiver,
+            owned_outpoints,
+            checkpoint,
+            true,
+            true,
+        )
+        .await
+    }
+
 
     /// Shared consumer-resume binding (D4, owner unpark 2026-12-30): the
     /// consumer's persisted checkpoint hash is verified against the
@@ -671,6 +729,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
+        birth: bool,
         with_live: bool,
     ) -> Result<MonitorSession<Self>, ChainError> {
         let monitor = Self::connect(
@@ -725,7 +784,7 @@ impl BlindbitMonitor {
                 },
             )?;
         }
-        Self::resume_session(monitor, checkpoint, false, with_live).await
+        Self::resume_session(monitor, checkpoint, birth, with_live).await
     }
 
     /// Shared binding: verify the tip, arm the session's pull leg (D4/D-D)
@@ -750,6 +809,10 @@ impl BlindbitMonitor {
         }
         let mut session = MonitorSession::new(monitor.clone(), checkpoint);
         if birth {
+            // CM-R1: suspend the ENGINE-side graded empty signal too — the
+            // session's zero-match gate is only one of the two gates that
+            // would false-trip on a full-history sweep.
+            monitor.inner.birth_sweep.store(true, Ordering::Relaxed);
             // D-J: empty stretches are the EXPECTED case in a birth sweep
             // (most history holds no payment for this wallet) — the
             // cumulative gate would false-trip into a `Disconnected` fact
@@ -832,6 +895,7 @@ impl ChainMonitorCore for BlindbitMonitorInner {
         // index, shared matcher, rolling owned-outpoint set. This wrapper
         // only adds the blindbit-specific D5 depth attribution and the
         // graded empty signal.
+        let end = range.end().to_consensus_u32();
         let inner = self.core.block_data_stream(range);
         Box::pin(
             stream::once(async move { (self.depth_tip().await, inner) }).flat_map(
@@ -849,6 +913,15 @@ impl ChainMonitorCore for BlindbitMonitorInner {
                                     &bundle.matched_outputs,
                                     &bundle.matched_inputs,
                                 )?;
+                                // CM-R1: the birth sweep reached its end
+                                // block — re-arm the graded signal so
+                                // post-catch-up empty growth grades again
+                                // (the session re-arms its own zero-match
+                                // gate on `CaughtUp`).
+                                if bundle.height.to_consensus_u32() == end {
+                                    self.birth_sweep
+                                        .store(false, Ordering::Relaxed);
+                                }
                                 Ok(bundle)
                             }
                             Err(fact) => Err(fact),
@@ -862,6 +935,11 @@ impl ChainMonitorCore for BlindbitMonitorInner {
 
 #[cfg(test)]
 mod tests {
+    /// CM-R1: the long mock sweeps (hundreds of sequential HTTP requests)
+    /// serialize against each other — run concurrently their request storms
+    /// exhaust the process fd budget mid-sweep (`Too many open files`).
+    static LONG_SWEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     use std::collections::{HashMap, HashSet};
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
@@ -1358,6 +1436,7 @@ mod tests {
     fn birth_session_from_genesis_confirms_pre_bind_payment() {
         const PAY_HEIGHT: u32 = 101;
         const TIP: u32 = 107; // the payment sits 6 deep — past the D5 gate.
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
         let (scan_sk, receiver, output_key, tweak) = live_fixture();
         let hash_a: BlockHash = HASH_A.parse().expect("hash");
         let mainnet_genesis: BlockHash = MAINNET_GENESIS.parse().expect("genesis hash");
@@ -1437,6 +1516,7 @@ mod tests {
     fn pin_blindbit_confirmed_events_carry_spend_material() {
         const PAY_HEIGHT: u32 = 101;
         const TIP: u32 = 107; // the payment sits 6 deep — past the D5 gate.
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
         let (scan_sk, receiver, output_key, tweak) = live_fixture();
         let server = spawn_mock(birth_sweep_routes(
             TIP,
@@ -1484,6 +1564,44 @@ mod tests {
         );
     }
 
+    /// CM-R1: a BIRTH sweep over a >500-block EMPTY stretch must complete —
+    /// the per-block graded empty signal (`grade_empty_range`, fail threshold
+    /// 500) is suspended alongside the session's zero-match gate for a birth
+    /// bind, and re-arms when the birth sweep's pull reaches its end block (the
+    /// engine-side counterpart of the session re-arming on `CaughtUp`).
+    #[test]
+    fn birth_sweep_over_a_long_empty_stretch_suspends_the_graded_empty_signal() {
+        const TIP: u32 = 700; // > DEFAULT_EMPTY_FAIL_AFTER (500) empty blocks.
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+
+        let routes = birth_sweep_routes(TIP, None, &output_key, &tweak.to_string());
+        let server = spawn_mock(routes);
+
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut session = block_on(BlindbitMonitor::connect_and_bind(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+            BindPoint::Birth(None),
+        ))
+        .expect("birth session");
+        session.startup_sweep().expect("sweep");
+        let events: Vec<_> =
+            block_on(session.events().expect("events").collect::<Vec<_>>());
+        assert!(
+            events.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
+            "a birth sweep over {TIP} empty blocks must NOT trip the graded empty signal, got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, MonitorEvent::CaughtUp)),
+            "the birth sweep reaches CaughtUp over the long empty stretch, got {events:?}"
+        );
+    }
+
     /// CM-FIX: a birth session bound at the wallet birthday checkpoints at
     /// `birthday - 1` with a data-path-attested hash (never the tip, never
     /// a bare height), and the D-J graded zero-match gate is suspended —
@@ -1493,6 +1611,7 @@ mod tests {
     fn birth_session_at_birthday_binds_at_birthday_minus_one_and_suspends_zero_match() {
         const BIRTHDAY: u32 = 100;
         const TIP: u32 = 300; // 201 empty swept blocks — past the D-J limit.
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
         let (scan_sk, receiver, output_key, tweak) = live_fixture();
         let hash_a: BlockHash = HASH_A.parse().expect("hash");
 
