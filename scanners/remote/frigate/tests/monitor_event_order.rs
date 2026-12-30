@@ -25,10 +25,13 @@
 //! * N4M — an output confirmed BELOW the checkpoint and spent while the
 //!   wallet was offline produces `Spent` after reconnect: run 1 confirms F
 //!   and commits its checkpoint; run 2 reconnects FROM that checkpoint,
-//!   passing run 1's tracked outputs (the `previous_outputs` counterpart of
-//!   `FrigateMonitor::connect`), and the sweep of the tracked scripts'
-//!   history reports the offline spend even though F is never re-discovered
-//!   by the silent-payments sweep.
+//!   passing run 1's persisted still-unspent `Confirmed` material (the
+//!   Confirmed-only subscription rebuild — there is no `tracked_outputs`
+//!   argument), and the sweep of the rebuilt scripts' history reports the
+//!   offline spend even though F is never re-discovered by the
+//!   silent-payments sweep. A second contract: persisted Confirmed material
+//!   WITHOUT spend material is refused loudly at connect (it cannot be
+//!   re-subscribed; failures are never swallowed).
 //!
 //! The fake electrum streaming server fixture is included verbatim from
 //! `event_order.rs` (`#[path]`), so both suites pin the same wire shapes;
@@ -37,14 +40,14 @@
 #[path = "event_order.rs"]
 mod fixture;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use bitcoin::absolute::Height;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::consensus::serialize as consensus_serialize;
 use bitcoin::secp256k1::SecretKey;
-use bitcoin::{Network, OutPoint, ScriptBuf};
+use bitcoin::{Network, OutPoint};
 use electrum_streaming_client::ElectrumScriptHash;
 use fixture::{
     BLOCK_N, EXPECTED_TWEAK_HEX, Fixture, SCAN_PRIV_KEY_HEX, SPEND_PRIV_KEY_HEX,
@@ -54,14 +57,9 @@ use fixture::{
 use frigate::FrigateMonitor;
 use futures::{Stream, StreamExt as _};
 use serde_json::Value;
-use spdk_core::monitor::{ChainMonitor as _, MonitorEvent, SpendEvent};
+use spdk_core::monitor::{ChainMonitor as _, MonitorEvent, OutputEvent, SpendEvent};
 use spdk_wallet::client::{SpClient, SpendKey};
 use tokio::time::timeout;
-
-/// Outputs of earlier runs of this wallet (script → outpoints): the
-/// [`FrigateMonitor::connect`] counterpart of the scanner's
-/// `previous_outputs`.
-type TrackedOutputs = HashMap<ScriptBuf, HashSet<OutPoint>>;
 
 /// Collect monitor events until the pull→push leg-switch `Extension` fact
 /// (the monitor's end-of-sweep marker) or stream end — `Disconnected` ends
@@ -135,10 +133,13 @@ async fn spawn_fixture(
 
 /// Connect a depth-1 monitor over the fixture, take the sweep gate, and
 /// collect the pull sweep's events; returns them with the monitor so a test
-/// can assert on its checkpoint / tracked outputs (N4M).
+/// can assert on its checkpoint / Confirmed material (N4M). The second
+/// argument is the persisted still-unspent `Confirmed` material the
+/// reconnect rebuild subscribes from — there is no `tracked_outputs`
+/// argument (consumer redesign: `tracked_outputs` left the connect signature).
 async fn run_monitor(
     url: &str,
-    tracked_outputs: TrackedOutputs,
+    confirmed_outputs: Vec<OutputEvent>,
     checkpoint: (Height, bitcoin::BlockHash),
 ) -> (Vec<MonitorEvent>, FrigateMonitor) {
     let (scan_sk, sp_client) = wallet();
@@ -147,7 +148,7 @@ async fn run_monitor(
         scan_sk,
         sp_client.receiver(),
         None,
-        tracked_outputs,
+        confirmed_outputs,
         checkpoint,
         Network::Bitcoin,
         None,
@@ -187,7 +188,7 @@ async fn t1m_confirmed_reported_before_spent_for_same_block_spend() {
         false,
     )
     .await;
-    let (events, _monitor) = run_monitor(&url, TrackedOutputs::new(), genesis_checkpoint()).await;
+    let (events, _monitor) = run_monitor(&url, Vec::new(), genesis_checkpoint()).await;
 
     let confirmed_pos = events
         .iter()
@@ -241,7 +242,7 @@ async fn t2m_unconfirmed_then_confirmed_when_tx_confirms_during_subscribe() {
         false,
     )
     .await;
-    let (events, _monitor) = run_monitor(&url, TrackedOutputs::new(), genesis_checkpoint()).await;
+    let (events, _monitor) = run_monitor(&url, Vec::new(), genesis_checkpoint()).await;
 
     let unconfirmed_pos = events
         .iter()
@@ -302,7 +303,7 @@ async fn t3m_dual_outpoint_same_script_sweep_reports_only_the_spent_sibling() {
         false,
     )
     .await;
-    let (events, _monitor) = run_monitor(&url, TrackedOutputs::new(), genesis_checkpoint()).await;
+    let (events, _monitor) = run_monitor(&url, Vec::new(), genesis_checkpoint()).await;
 
     let confirmed_keys: Vec<(bitcoin::Txid, u32)> = events
         .iter()
@@ -363,7 +364,7 @@ async fn t4m_scripthash_subscribe_refusal_terminates_stream_with_disconnected() 
         false,
     )
     .await;
-    let (events, _monitor) = run_monitor(&url, TrackedOutputs::new(), genesis_checkpoint()).await;
+    let (events, _monitor) = run_monitor(&url, Vec::new(), genesis_checkpoint()).await;
 
     let message = events
         .iter()
@@ -402,7 +403,7 @@ async fn t5m_get_history_failure_terminates_stream_with_disconnected() {
         true,
     )
     .await;
-    let (events, _monitor) = run_monitor(&url, TrackedOutputs::new(), genesis_checkpoint()).await;
+    let (events, _monitor) = run_monitor(&url, Vec::new(), genesis_checkpoint()).await;
 
     let message = events
         .iter()
@@ -419,10 +420,12 @@ async fn t5m_get_history_failure_terminates_stream_with_disconnected() {
     );
 }
 
-/// N4M (the WI-4 acceptance scenario): an output confirmed below the
+/// N4M (the Confirmed-rebuild acceptance scenario): an output confirmed below the
 /// checkpoint and spent while the wallet was offline produces `Spent` after
 /// reconnect. Run 1 confirms F at `BLOCK_N` and commits its checkpoint; run 2
-/// reconnects FROM that checkpoint, passing run 1's tracked outputs, against
+/// reconnects FROM that checkpoint, passing run 1's persisted still-unspent
+/// `Confirmed` material (spend material present, so the rebuild recovers the
+/// script — there is no `tracked_outputs` argument), against
 /// a chain where F was spent at `BLOCK_N` + 3 while offline. Contract: run 2's
 /// sweep reports `Spent(F:0)` even though F sits below the checkpoint and is
 /// never re-discovered by the silent-payments sweep.
@@ -445,7 +448,7 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
         false,
     )
     .await;
-    let (events, monitor) = run_monitor(&url, TrackedOutputs::new(), genesis_checkpoint()).await;
+    let (events, monitor) = run_monitor(&url, Vec::new(), genesis_checkpoint()).await;
     assert!(
         events.iter().any(|event| {
             matches!(event, MonitorEvent::Confirmed(output)
@@ -464,11 +467,30 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
         BLOCK_N,
         "run 1 must commit its checkpoint at the confirmation height (depth 1)"
     );
-    let tracked = monitor.tracked_outputs().clone();
+    // The persisted Confirmed material the consumer keeps across the
+    // restart (the still-unspent Confirmed events; a later `Spent` would be
+    // applied against this set before the reconnect). The rebuild recovers
+    // each script from the event's spend material.
+    let confirmed: Vec<OutputEvent> = events
+        .iter()
+        .filter_map(|event| match event {
+            MonitorEvent::Confirmed(output) => Some(output.clone()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        tracked.get(&script),
-        Some(&HashSet::from([outpoint])),
-        "the monitor must track the discovered output for persistence across restarts"
+        confirmed.len(),
+        1,
+        "run 1 must report exactly one Confirmed (the funding output); events: {events:#?}"
+    );
+    assert_eq!(
+        confirmed[0]
+            .spend
+            .as_ref()
+            .map(|spend| spend.txout.script_pubkey.clone()),
+        Some(script),
+        "the persisted Confirmed event must carry spend material — the reconnect rebuild \
+         recovers the script from it"
     );
     let checkpoint = monitor.checkpoint();
     drop(monitor);
@@ -490,7 +512,7 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
         false,
     )
     .await;
-    let (events, _monitor) = run_monitor(&url, tracked, checkpoint).await;
+    let (events, _monitor) = run_monitor(&url, confirmed, checkpoint).await;
 
     let spent_events: Vec<&SpendEvent> = events
         .iter()
@@ -507,5 +529,42 @@ async fn n4m_output_confirmed_below_checkpoint_spent_while_offline_reports_spent
     assert_eq!(
         spent_events[0].spent_outpoint, outpoint,
         "the spend must name the tracked outpoint; events: {events:#?}"
+    );
+}
+
+/// N4M companion (the rebuild precondition, pinned loud — contract rule 4,
+/// failures are never swallowed): persisted Confirmed material whose event
+/// carries NO spend material cannot be re-subscribed (the script is not
+/// recoverable), so connect refuses it with a loud consistency fact instead
+/// of silently dropping the script.
+#[tokio::test]
+async fn n4m_reconnect_refuses_confirmed_material_without_spend() {
+    let funding = funding_transaction_with_outputs(1).0;
+    let ghost = OutputEvent {
+        txid: funding.compute_txid(),
+        vout: 0,
+        block_hash: None,
+        confirmation_depth: 1,
+        spend: None,
+    };
+    let url = spawn_fixture(vec![], vec![], 1, false, false).await;
+    let (scan_sk, sp_client) = wallet();
+    let Err(err) = FrigateMonitor::connect(
+        url,
+        scan_sk,
+        sp_client.receiver(),
+        None,
+        vec![ghost],
+        genesis_checkpoint(),
+        Network::Bitcoin,
+        None,
+    )
+    .await
+    else {
+        panic!("connect must refuse Confirmed material without spend material")
+    };
+    assert!(
+        matches!(err, spdk_core::monitor::ChainError::Consistency { .. }),
+        "the refusal must be a loud consistency fact, got: {err:?}"
     );
 }

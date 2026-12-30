@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
         BackendConfig::Frigate(FrigateConfig {
             url: FRIGATE_BACKEND_URL.to_owned(),
             labels: None,           // labels to scan for
-            tracked_outputs: HashMap::new(), // tracked outputs of earlier runs (persist these)
+            confirmed_outputs: Vec::new(), // persisted still-unspent `Confirmed` outputs
             bitcoind_rpc: None,
         }),
     )
@@ -151,10 +151,12 @@ foreground service — owns reconnection and persistence. The rules below
 are the shared event contract's consumer-facing summary; the binding text
 is `spdk-core/src/monitor/CONTRACT.md`.
 
-- **Persist a checkpoint `(height, block_hash)` and the tracked outputs
-  (script → outpoints).** On (re)connect, pass both into
+- **Persist a checkpoint `(height, block_hash)` and the still-unspent
+  `Confirmed` outputs.** On (re)connect, pass both into
   `ChainMonitor::connect` via `BackendConfig::Frigate` (the config's
-  `tracked_outputs` field). Checkpoints commit only on hashes observed in
+  `confirmed_outputs` field; apply later `Spent` events against the
+  persisted set before reconnecting). Checkpoints commit only on hashes
+  observed in
   the backend's own data path — never a bare height. First run converts
   the wallet birthday into `(birthday - 1, hash)` so the sweep includes
   the birthday block.
@@ -181,10 +183,15 @@ is `spdk-core/src/monitor/CONTRACT.md`.
 - **Confirmation depth is 6 by default.** `Confirmed` is emitted when the
   output's block is 6 deep (the scanner confirmed at depth 1); regtest
   fixtures restore depth-1 semantics with `with_confirm_depth(1)`.
-- **Spends of tracked outputs surface across restarts.** `tracked_outputs`
-  is re-subscribed at stream start and their history re-swept once, so a
+- **Spends of tracked outputs surface across restarts.** The monitor
+  rebuilds its subscriptions from the persisted still-unspent `Confirmed`
+  outputs at connect (PROVISIONAL — Confirmed-only rebuild): their scripts
+  are re-subscribed at stream start and their history re-swept once, so a
   spend that happened while the wallet was offline is reported after the
-  reconnect.
+  reconnect. Known gap: outputs that were only `Unconfirmed` at shutdown
+  are absent from a Confirmed-only rebuild — a spend landing on such a
+  script while offline can be missed until a later history sweep of a
+  subscribed script covers it.
 - **Reorgs are signalled, not retracted.** The monitor does not retract a
   confirmed output whose block is later reorged; a same-height `Tip` with
   a different hash (or a height drop) is the reorg signal on the unified

@@ -9,7 +9,7 @@
 //! first, then the adapted push leg) — no `startup_sweep` call, no
 //! `checkpoint()` getter.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use bitcoin::Network;
 use bitcoin::absolute::Height;
@@ -66,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
         BackendConfig::Frigate(FrigateConfig {
             url: FRIGATE_BACKEND_URL.to_owned(),
             labels: None,           // labels to scan for
-            tracked_outputs: HashMap::new(), // tracked outputs of earlier runs (persist these)
+            confirmed_outputs: Vec::new(), // persisted still-unspent `Confirmed` outputs
             bitcoind_rpc: None,
         }),
     )

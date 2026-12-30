@@ -51,7 +51,7 @@ use spdk_core::monitor::BlockDataBundle;
 pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
     BackendExtension, CapabilitySet, ChainError, ChainMonitor, MonitorEvent, MonitorFold,
-    SpendEvent, probe_chain_identity,
+    OutputEvent, SpendEvent, probe_chain_identity,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
@@ -185,12 +185,13 @@ pub struct FrigateMonitor {
     labels: Option<Vec<u32>>,
     caps: CapabilitySet,
     /// Outputs of earlier runs of this wallet (script → outpoints): the
-    /// counterpart of the scanner's `previous_outputs` (WI-4). Kept on the
-    /// monitor across streams and grown by every stream's discoveries; a
-    /// consumer reconnecting from a checkpoint passes the persisted set back
-    /// to [`FrigateMonitor::connect`] so outputs confirmed below the
-    /// checkpoint are re-subscribed and their history re-swept — their
-    /// offline spends surface as `Spent` after the reconnect (N4).
+    /// counterpart of the scanner's `previous_outputs`. Rebuilt at
+    /// [`FrigateMonitor::connect`] from the consumer's persisted
+    /// still-unspent `Confirmed` material (each script recovered from the
+    /// event's spend material — production `Confirmed` paths are pinned to
+    /// carry `spend: Some`); grown by every stream's discoveries. Its
+    /// scripts are re-subscribed at stream start and their history re-swept,
+    /// so their offline spends surface as `Spent` after the reconnect (N4).
     tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
     adapter: FrigateAdapter,
     swept: bool,
@@ -222,27 +223,54 @@ impl FrigateMonitor {
     /// connect path (the consumer re-connects and re-sweeps from
     /// [`ChainMonitor::checkpoint`], D6).
     ///
-    /// `tracked_outputs` (WI-4) is the counterpart of the scanner's
-    /// `previous_outputs`: the outputs (script → outpoints) of earlier runs
-    /// of this wallet. They are re-subscribed at stream start and their
-    /// history swept once — frigate reports a script's pre-existing history
-    /// only in the subscribe response and does not re-notify it, so this is
-    /// the only chance to detect spends that happened while the wallet was
-    /// offline (N4). Consumers persist [`FrigateMonitor::tracked_outputs`]
-    /// across restarts and pass it back here.
-    // Mirrors the scanner's `new()` signature: the tracked-output set rides
-    // `connect` like the checkpoint does (WI-4).
+    /// `confirmed_outputs` is the consumer's persisted still-unspent
+    /// `Confirmed` material — the [`OutputEvent`]s of earlier runs whose
+    /// outpoints no later persisted `Spent` has consumed (the consumer
+    /// applies `Spent` against the persisted set before reconnecting). The
+    /// subscription rebuild derives each script from the event's spend
+    /// material; production `Confirmed` paths are pinned to carry
+    /// `spend: Some`, and an event without it is refused loudly (it cannot
+    /// be re-subscribed; failures are never swallowed). The rebuilt scripts
+    /// are re-subscribed at stream start and their history swept once —
+    /// frigate reports a script's pre-existing history only in the subscribe
+    /// response and does not re-notify it, so this is the only chance to
+    /// detect spends that happened while the wallet was offline (N4).
+    /// PROVISIONAL (consumer redesign): the Confirmed-only rebuild replaced
+    /// the WI-4 `tracked_outputs` argument; the Unconfirmed reconnect gap is
+    /// recorded in MIGRATION.md.
     #[expect(clippy::too_many_arguments)]
     pub async fn connect(
         host_url: String,
         b_scan: SecretKey,
         sp_receiver: SpReceiver,
         labels: Option<Vec<u32>>,
-        tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
+        confirmed_outputs: Vec<OutputEvent>,
         checkpoint: (Height, BlockHash),
         expected_network: Network,
         cross_check: Option<&BitcoindRpc>,
     ) -> Result<Self, ChainError> {
+        // Confirmed-only subscription rebuild (PROVISIONAL, consumer
+        // redesign): the persisted still-unspent `Confirmed` events replace
+        // the WI-4 `tracked_outputs` argument. The script comes from the
+        // event's spend material; a Confirmed event without it cannot be
+        // re-subscribed and is a loud refusal, never a silent skip.
+        let mut tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>> = HashMap::new();
+        for event in &confirmed_outputs {
+            let spend = event.spend.as_ref().ok_or_else(|| ChainError::Consistency {
+                detail: format!(
+                    "persisted Confirmed output {}:{} carries no spend material; it cannot be \
+                     re-subscribed",
+                    event.txid, event.vout
+                ),
+            })?;
+            tracked_outputs
+                .entry(spend.txout.script_pubkey.clone())
+                .or_default()
+                .insert(OutPoint {
+                    txid: event.txid,
+                    vout: event.vout,
+                });
+        }
         let (client, mut driver) = connect_client(&host_url).await?;
         let caps = match cross_check {
             Some(rpc) => {
@@ -332,14 +360,6 @@ impl FrigateMonitor {
         self
     }
 
-    /// The tracked outputs (script → outpoints) accumulated by this monitor
-    /// across its streams (WI-4): persist them and pass them back to
-    /// [`FrigateMonitor::connect`] when reconnecting from a checkpoint, so
-    /// outputs confirmed below the checkpoint keep reporting spends (N4).
-    #[must_use]
-    pub const fn tracked_outputs(&self) -> &HashMap<ScriptBuf, HashSet<OutPoint>> {
-        &self.tracked_outputs
-    }
 }
 
 impl ChainMonitor for FrigateMonitor {
@@ -420,10 +440,10 @@ struct EventStream<'a> {
     sp_receiver: SpReceiver,
     labels: Option<Vec<u32>>,
     tracked_scripts: HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
-    /// WI-4: the monitor-owned persistent tracked set (script → outpoints),
-    /// shared `&mut` with the stream: every stream's discoveries accumulate
-    /// here, so the next stream (or a restart via
-    /// [`FrigateMonitor::tracked_outputs`]) re-subscribes and re-sweeps them.
+    /// The monitor-owned tracked set (script → outpoints), shared `&mut`
+    /// with the stream: rebuilt at connect from the persisted still-unspent
+    /// `Confirmed` material and grown by every stream's discoveries, so the
+    /// next stream re-subscribes and re-sweeps them.
     tracked_outputs: &'a mut HashMap<ScriptBuf, HashSet<OutPoint>>,
     /// Fresh per stream BY DESIGN (CONTRACT rule 5): every reconnect re-sweep
     /// re-derives spend facts from pull; cross-stream dedup is consumer
@@ -984,9 +1004,11 @@ async fn connect_and_subscribe(
         }));
     }
 
-    // WI-4: re-subscribe the outputs tracked from earlier runs/streams right
-    // after the silent-payments subscribe (the scanner's `previous_outputs`
-    // contract): they join `tracked_scripts`, so the end-of-sweep history
+    // Re-subscribe the outputs rebuilt from the persisted still-unspent
+    // `Confirmed` material (and grown by this monitor's earlier streams)
+    // right after the silent-payments subscribe (the scanner's
+    // `previous_outputs` contract): they join `tracked_scripts`, so the
+    // end-of-sweep history
     // inspection below sweeps their history — the subscribe response is the
     // only surface reporting a script's pre-existing history, so this is the
     // only chance to detect spends that happened while the wallet was offline
@@ -1543,8 +1565,9 @@ fn io_lost(err: &std::io::Error) -> MonitorEvent {
 /// stream, so it only needs the subscribe half of that function. The
 /// outpoints accumulate into BOTH maps: the per-stream working set
 /// (`tracked_scripts`, hash-keyed, what the spend/inspection paths consult)
-/// and the monitor-owned persistent set (`tracked_outputs`, WI-4) that
-/// survives the stream.
+/// and the monitor-owned persistent set (`tracked_outputs`, rebuilt from the
+/// persisted still-unspent `Confirmed` material at connect) that survives
+/// the stream.
 ///
 /// Mempool candidates subscribe too (WI-4/t2 parity): frigate does not
 /// re-notify a mempool tx at confirmation, so only the script's history

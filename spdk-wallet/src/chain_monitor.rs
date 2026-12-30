@@ -22,8 +22,9 @@
 //!
 //! - [`BackendConfig::Blindbit`]: client, `dust_limit` and a `poll_interval` (default 10 s; zero is
 //!   refused at construction — a zero interval busy-loops the server).
-//! - [`BackendConfig::Frigate`] (feature `"frigate"`): URL, `labels`, `tracked_outputs` (kept for
-//!   now — the Confirmed-only rebuild is parked) and an optional [`frigate::BitcoindRpc`]
+//! - [`BackendConfig::Frigate`] (feature `"frigate"`): URL, `labels`, the persisted
+//!   still-unspent `Confirmed` outputs (the monitor rebuilds its subscriptions from them at
+//!   connect — PROVISIONAL) and an optional [`frigate::BitcoindRpc`]
 //!   cross-check.
 //!
 //! The facade WRAPS the existing engines (blindbit via a live-folded
@@ -60,7 +61,7 @@
 //! - frigate: [`frigate::FrigateMonitor::events`] is already long-lived and is served through
 //!   unchanged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -68,7 +69,7 @@ use std::time::Duration;
 use backend_blindbit_v1::{BlindbitClient, BlindbitMonitor};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::SecretKey;
-use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf};
+use bitcoin::{Amount, BlockHash, Network, OutPoint};
 #[cfg(feature = "frigate")]
 use frigate::{BitcoindRpc, FrigateMonitor};
 use futures::{Stream, StreamExt as _};
@@ -76,6 +77,8 @@ use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
     BackendExtension, ChainError, ChainMonitor as BackendSurface, MonitorEvent, MonitorSession,
 };
+#[cfg(feature = "frigate")]
+use spdk_core::monitor::OutputEvent;
 
 /// Blindbit backend configuration (consumer redesign): the client, the
 /// dust limit and the live poll cadence.
@@ -132,19 +135,22 @@ impl BlindbitConfig {
 }
 
 /// Frigate backend configuration (consumer redesign): the electrum/friglet
-/// endpoint, the labels, the tracked outputs of earlier runs of this
-/// wallet and the optional bitcoind cross-check.
+/// endpoint, the labels, the persisted still-unspent `Confirmed` outputs of
+/// earlier runs of this wallet and the optional bitcoind cross-check.
 #[cfg(feature = "frigate")]
 pub struct FrigateConfig {
     /// The frigate electrum endpoint (`host:port`).
     pub url: String,
     /// Label derivations to scan for (`None` = unlabeled only).
     pub labels: Option<Vec<u32>>,
-    /// Outputs (script → outpoints) of earlier runs of this wallet:
-    /// re-subscribed at stream start and history-swept once, so offline
-    /// spends surface as `Spent` after a reconnect (WI-4/N4). KEPT for now —
-    /// the Confirmed-only rebuild that would drop it is parked.
-    pub tracked_outputs: HashMap<ScriptBuf, HashSet<OutPoint>>,
+    /// The wallet's persisted, still-unspent `Confirmed` outputs (the
+    /// `Confirmed` events whose outpoints no later persisted `Spent` has
+    /// consumed — apply `Spent` against the set before reconnecting). The
+    /// monitor rebuilds its subscriptions from them at connect, so offline
+    /// spends surface as `Spent` after a reconnect (N4). PROVISIONAL: the
+    /// Confirmed-only rebuild replaced the WI-4 `tracked_outputs` argument;
+    /// the Unconfirmed reconnect gap is recorded in MIGRATION.md.
+    pub confirmed_outputs: Vec<OutputEvent>,
     /// Optional bitcoind cross-check for the connect-time chain-identity
     /// probe (D4 — without it the `VerifiedTipWithHash` capability stays
     /// undeclared).
@@ -205,8 +211,9 @@ impl ChainMonitor {
     /// resume step, D4).
     ///
     /// `owned_outpoints` are the wallet's owned outputs, needed by the
-    /// blindbit engine on reconnect (the frigate engine carries its own
-    /// `tracked_outputs` on its config and ignores this argument).
+    /// blindbit engine on reconnect (the frigate engine rebuilds its
+    /// subscriptions from the persisted `Confirmed` outputs on its config
+    /// and ignores this argument).
     ///
     /// # Errors
     ///
@@ -244,7 +251,7 @@ impl ChainMonitor {
                     b_scan,
                     sp_receiver,
                     cfg.labels,
-                    cfg.tracked_outputs,
+                    cfg.confirmed_outputs,
                     checkpoint,
                     expected_network,
                     cfg.bitcoind_rpc.as_ref(),

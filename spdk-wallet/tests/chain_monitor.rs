@@ -183,12 +183,12 @@ mod blindbit_variant {
 
 #[cfg(feature = "frigate")]
 mod frigate_variant {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::time::Duration;
 
     use bitcoin::absolute::Height;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use bitcoin::{Network, ScriptBuf};
+    use bitcoin::Network;
     use futures::StreamExt as _;
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
@@ -241,7 +241,7 @@ mod frigate_variant {
             BackendConfig::Frigate(FrigateConfig {
                 url: fixture.addr.clone(),
                 labels: None,
-                tracked_outputs: HashMap::<ScriptBuf, _>::new(),
+                confirmed_outputs: Vec::new(),
                 bitcoind_rpc: None,
             }),
         )
@@ -712,13 +712,13 @@ mod frigate_stream_capabilities {
     //! * K3 — with an agreeing bitcoind cross-check the frigate stream's
     //!   `Capabilities` adds `verified_tip_with_hash`.
 
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::time::Duration;
 
     use bitcoin::absolute::Height;
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use bitcoin::{Network, ScriptBuf};
+    use bitcoin::Network;
     use futures::StreamExt as _;
     use silentpayments::receiving::{Label, Receiver};
     use silentpayments::{Network as SpNetwork, SpVersion};
@@ -764,7 +764,7 @@ mod frigate_stream_capabilities {
             BackendConfig::Frigate(FrigateConfig {
                 url: fixture.addr.clone(),
                 labels: None,
-                tracked_outputs: HashMap::new(),
+                confirmed_outputs: Vec::new(),
                 bitcoind_rpc: None,
             }),
         )
@@ -815,7 +815,7 @@ mod frigate_stream_capabilities {
             BackendConfig::Frigate(FrigateConfig {
                 url: fixture.addr.clone(),
                 labels: None,
-                tracked_outputs: HashMap::<ScriptBuf, _>::new(),
+                confirmed_outputs: Vec::new(),
                 bitcoind_rpc: Some(rpc),
             }),
         )

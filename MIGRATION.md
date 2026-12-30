@@ -21,7 +21,8 @@ longer receive fixes — every fix goes into the unified surface.
   - `BackendConfig::Blindbit(BlindbitConfig)` — the blindbit oracle
     client, a `dust_limit`, and a `poll_interval` (see below).
   - `BackendConfig::Frigate(FrigateConfig)` (feature `frigate`) — the
-    electrum/friglet endpoint, `labels`, `tracked_outputs` and an
+    electrum/friglet endpoint, `labels`, the persisted still-unspent
+    `confirmed_outputs` and an
     optional `BitcoindRpc` cross-check.
 - **One output.** After construction the consumer opens
   `ChainMonitor::events()` ONCE and polls that ONE long-lived stream to
@@ -130,12 +131,22 @@ facade — this deliberately supersedes the earlier D-H ruling
 
 ## Frigate specifics
 
-`BackendConfig::Frigate` carries `tracked_outputs` (script → outpoints
-of earlier runs): they are re-subscribed at stream start and their
-history re-swept once, so a spend that landed while the wallet was
-offline surfaces as `Spent` after reconnect. `tracked_outputs` is KEPT
-for now — the Confirmed-only subscription rebuild that would drop it
-is parked; when it lands, this document changes with it. The optional
+`BackendConfig::Frigate` carries `confirmed_outputs`: the wallet's
+persisted, still-unspent `Confirmed` outputs (the `Confirmed` events whose
+outpoints no later persisted `Spent` has consumed — apply `Spent` against
+the set before reconnecting). The monitor rebuilds its subscriptions from
+them at connect — each script is recovered from the event's spend material
+(every production `Confirmed` path is pinned to carry `spend: Some`) —
+re-subscribes the rebuilt scripts at stream start and re-sweeps their
+history once, so a spend that landed while the wallet was
+offline surfaces as `Spent` after reconnect.
+
+This Confirmed-only rebuild is PROVISIONAL (consumer redesign): it
+replaced the WI-4 `tracked_outputs` (script → outpoints) argument.
+Known gap: outputs that were only `Unconfirmed` at shutdown are absent
+from a Confirmed-only rebuild — if such a script is not re-subscribed, a
+spend that lands while the wallet is offline can be missed until a later
+history sweep of a subscribed script covers it. The optional
 `BitcoindRpc` cross-check attests the connect-time tip (without it the
 `verified_tip_with_hash` capability stays undeclared).
 
