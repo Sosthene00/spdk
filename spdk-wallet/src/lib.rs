@@ -90,3 +90,15 @@ pub use silentpayments;
 // data-source trait, not the consumer API — it stays re-exported only until
 // Dana stops using it; build monitors through `monitor` instead).
 pub use spdk_core::{chain, monitor, scanner};
+
+// Consumer redesign: the concrete consumer facade — one `ChainMonitor`
+// constructed from a `BackendConfig` enum, wrapping the existing engines
+// (blindbit resume session / frigate monitor). The concrete type is
+// re-exported at the crate ROOT: the `monitor::ChainMonitor` name stays
+// the spdk-core trait.
+mod chain_monitor;
+#[cfg(feature = "backend-blindbit-v1")]
+pub use chain_monitor::BlindbitConfig;
+#[cfg(feature = "frigate")]
+pub use chain_monitor::FrigateConfig;
+pub use chain_monitor::{BackendConfig, ChainMonitor};
