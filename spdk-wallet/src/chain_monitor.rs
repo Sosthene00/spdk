@@ -66,7 +66,9 @@
 //!   never silently retries; recovery is a new `ChainMonitor` from the last persisted
 //!   `Checkpoint` pair.
 //! - frigate: [`frigate::FrigateMonitor::events`] is already long-lived and is served through
-//!   unchanged.
+//!   with ONE facade-level collapse (CM-R5, tip-collapse parity): an unchanged `Tip` is not
+//!   re-reported — the same stream shape as the blindbit arm. The wrapped engine's own facts
+//!   (the per-leg-switch `Extension`, `CaughtUp`, `Checkpoint` commits) pass through unchanged.
 
 use std::collections::HashSet;
 use std::pin::Pin;
@@ -410,8 +412,9 @@ impl ChainMonitor {
                 }
                 let caps = *BackendSurface::capabilities(&**monitor);
                 Ok(Box::pin(
-                    futures::stream::iter([MonitorEvent::Capabilities(caps)])
-                        .chain((**monitor).events()?),
+                    futures::stream::iter([MonitorEvent::Capabilities(caps)]).chain(
+                        collapse_unchanged_tips((**monitor).events()?),
+                    ),
                 ))
             }
         }
@@ -585,6 +588,34 @@ fn blindbit_long_lived_stream<'a>(
     )
 }
 
+
+/// CM-R5 (tip-collapse parity): the frigate arm's per-stream `Tip` collapse
+/// — the same rule the blindbit arm's driven stream applies (an unchanged
+/// `Tip` is not re-reported), so a consumer sees the same stream shape on
+/// both backends. The wrapped push engine MAY repeat an unchanged tip on
+/// every header notification; the facade collapses the repeats at the
+/// stream edge. CONTRACT rule 11's letter is untouched: this is a
+/// facade-level stream collapse, never a contract amendment (amending
+/// rule 11 to let push backends repeat was rejected as bigger).
+#[cfg(feature = "frigate")]
+fn collapse_unchanged_tips<'a>(
+    stream: Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>>,
+) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
+    let mut last_tip: Option<(Height, BlockHash)> = None;
+    Box::pin(stream.filter_map(move |event| {
+        let emit = match &event {
+            MonitorEvent::Tip { height, block_hash } => {
+                let changed = last_tip != Some((*height, *block_hash));
+                if changed {
+                    last_tip = Some((*height, *block_hash));
+                }
+                changed
+            }
+            _ => true,
+        };
+        std::future::ready(if emit { Some(event) } else { None })
+    }))
+}
 
 /// The ONLY swallowable `startup_sweep` refusal: the engine's one-shot gate
 /// reporting "already ran" (re-opening the facade stream finds the gate

@@ -1339,3 +1339,113 @@ mod blindbit_url_classification {
         drop(reopened);
     }
 }
+
+#[cfg(feature = "frigate")]
+mod frigate_tip_collapse {
+    //! CM-R5 (tip-collapse parity): the frigate facade arm applies the same
+    //! per-stream `Tip` collapse the blindbit arm's driven stream already
+    //! applies — a consumer sees the same stream shape on both backends.
+    //! The wrapped push engine MAY repeat an unchanged tip on every header
+    //! notification (adapter.rs:1239); the facade collapses the repeats, so
+    //! the second `Tip` flows only when `(height, block_hash)` changed.
+    //! CONTRACT rule 11's letter is untouched: this is the facade's
+    //! stream-level collapse, never a contract amendment.
+
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::Network;
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::MonitorEvent;
+    use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    /// Deterministic test scan secret + silentpayments receiver.
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// CM-R5: unchanged-tip repeats collapse on the frigate facade stream.
+    /// The staged header leg pushes the SAME `(height, hash)` tip three
+    /// times; the facade stream reports that tip ONCE — only a changed
+    /// `(height, block_hash)` emits the next `Tip`.
+    #[tokio::test]
+    async fn unchanged_tip_repeats_collapse_on_the_frigate_stream() {
+        let headers = scenario_matrix::chain_headers(11);
+        // progress 1.0: the pull sweep must COMPLETE (CaughtUp, push-leg
+        // switch) so the staged pushes fold on the live header leg.
+        let fixture = scenario_matrix::ElectrumFixture::start(
+            scenario_matrix::ElectrumScript {
+                progress: 1.0,
+                ..Default::default()
+            }
+            .with_chain(10),
+        )
+        .await;
+        let (b_scan, receiver) = test_keys();
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(5), headers[4].block_hash()),
+            HashSet::new(),
+            BackendConfig::Frigate(FrigateConfig {
+                url: fixture.addr.clone(),
+                labels: None,
+                confirmed_outputs: Vec::new(),
+                bitcoind_rpc: None,
+            }),
+        )
+        .await
+        .expect("frigate facade connect");
+
+        // Stage the SAME tip three times (unchanged-tip repeats on the wire:
+        // every header notification folds and reports its Tip fact today).
+        fixture.stage_header_pushes(&[
+            (11, headers[10]),
+            (11, headers[10]),
+            (11, headers[10]),
+        ]);
+
+        let mut events = monitor.events().expect("the stream");
+        let mut tips = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(2000), events.next()).await {
+                Ok(Some(MonitorEvent::Tip { height, block_hash })) => {
+                    tips.push((height.to_consensus_u32(), block_hash));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break, // stream quiet: every push folded
+            }
+        }
+
+        let tip11 = tips
+            .iter()
+            .filter(|(h, _)| *h == 11)
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tip11,
+            vec![(11, headers[10].block_hash())],
+            "an unchanged tip repeat is NOT re-reported: exactly one Tip{{11}}, got {tips:?}"
+        );
+    }
+}
