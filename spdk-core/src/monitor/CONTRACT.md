@@ -103,3 +103,14 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    observed tip and may commit the checkpoint onto deep observed heights
    (rule 7, D3/D-K) — a quiet stretch still makes progress, and the
    reconnect re-sweep starts from that checkpoint (rule 5).
+
+12. **The consumer facade's stream is self-describing (consumer redesign).**
+   Every `spdk_wallet::ChainMonitor` long-lived stream opens with
+   `MonitorEvent::Capabilities(CapabilitySet)` as its FIRST fact — before
+   the sweep's opening `Extension`/`Tip`/`Checkpoint` facts — carrying the
+   wrapped backend's REAL declared set (D2: capabilities are never faked;
+   blindbit declares `verified_tip_with_hash`, frigate declares it only
+   after a passed `BitcoindRpc` cross-check). Backend and session streams
+   are unchanged: the facade adds the fact at its stream boundary, and the
+   queryable `capabilities()` surface stays until the events-only API
+   migration.

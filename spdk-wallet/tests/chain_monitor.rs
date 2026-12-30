@@ -309,8 +309,9 @@ mod blindbit_long_lived_stream {
                 MonitorEvent::Extension(_) => extension = true,
                 MonitorEvent::CaughtUp => caught_up = true,
                 MonitorEvent::Tip { height, .. } if tip.is_none() => tip = Some(height),
-                // The fold commit fact flows with the opening facts.
-                MonitorEvent::Checkpoint { .. } => {}
+                // The stream-opening declaration and the fold commit fact
+                // flow with the opening facts.
+                MonitorEvent::Capabilities(_) | MonitorEvent::Checkpoint { .. } => {}
                 other => panic!("unexpected opening fact: {other:?}"),
             }
         }
@@ -489,6 +490,240 @@ mod blindbit_long_lived_stream {
             monitor.checkpoint(),
             (height(55), derived_hash(0xAA, 55)),
             "a failed poll moves nothing silently"
+        );
+    }
+}
+
+#[cfg(feature = "backend-blindbit-v1")]
+mod stream_capabilities {
+    //! The blindbit facade stream is SELF-DESCRIBING (consumer redesign):
+    //! the stream opens with `MonitorEvent::Capabilities(CapabilitySet)` as
+    //! its FIRST fact, carrying the wrapped backend's REAL declared set
+    //! (D2: capabilities are never faked).
+    //!
+    //! * K1 — the blindbit facade stream's first fact is `Capabilities` with
+    //!   blindbit's real set: `verified_tip_with_hash` only (no mempool leg,
+    //!   no push stream).
+
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Amount, BlockHash, Network};
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::{CapabilitySet, ChainMonitor as _, MonitorEvent};
+    use spdk_wallet::backend_blindbit_v1::BlindbitClient;
+    use spdk_wallet::{BackendConfig, BlindbitConfig, ChainMonitor};
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    fn derived_hash(prefix: u8, h: u32) -> BlockHash {
+        let mut bytes = [prefix; 32];
+        bytes[..4].copy_from_slice(&h.to_be_bytes());
+        BlockHash::from_byte_array(bytes)
+    }
+
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// K1: the blindbit facade stream opens with `Capabilities` carrying the
+    /// backend's real declared set — verified tip with hash, no mempool leg,
+    /// no push stream.
+    #[tokio::test]
+    async fn blindbit_stream_opens_with_the_real_capability_set() {
+        let fixture = scenario_matrix::BlindbitFixture::start(
+            scenario_matrix::BlindbitScript::new_chain(60, 0xAA),
+        );
+        let client = BlindbitClient::new(&fixture.url).expect("client");
+        let (b_scan, receiver) = test_keys();
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(50), derived_hash(0xAA, 50)),
+            HashSet::new(),
+            BackendConfig::Blindbit(
+                BlindbitConfig::new(client, Amount::from_sat(546))
+                    .with_poll_interval(Duration::from_millis(25))
+                    .expect("short non-zero interval"),
+            ),
+        )
+        .await
+        .expect("blindbit facade connect");
+        monitor.startup_sweep().expect("sweep arms");
+
+        let mut events = monitor.events().expect("stream opens");
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("the first fact arrives in time")
+            .expect("the stream is open");
+        assert_eq!(
+            first,
+            MonitorEvent::Capabilities(
+                CapabilitySet::none().with_verified_tip_with_hash()
+            ),
+            "the blindbit facade stream opens with its REAL capability set — \
+             verified tip only, nothing faked"
+        );
+    }
+}
+
+#[cfg(feature = "frigate")]
+mod frigate_stream_capabilities {
+    //! The frigate facade stream is SELF-DESCRIBING (consumer redesign):
+    //! the stream opens with `MonitorEvent::Capabilities(CapabilitySet)` as
+    //! its FIRST fact, carrying the wrapped backend's REAL declared set
+    //! (D2: capabilities are never faked).
+    //!
+    //! * K2 — the frigate facade stream without a bitcoind cross-check opens
+    //!   with `Capabilities` = `mempool_leg` + `push_stream`, verified tip
+    //!   undeclared.
+    //! * K3 — with an agreeing bitcoind cross-check the frigate stream's
+    //!   `Capabilities` adds `verified_tip_with_hash`.
+
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
+
+    use bitcoin::absolute::Height;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{Network, ScriptBuf};
+    use futures::StreamExt as _;
+    use silentpayments::receiving::{Label, Receiver};
+    use silentpayments::{Network as SpNetwork, SpVersion};
+    use spdk_core::monitor::{CapabilitySet, ChainMonitor as _, MonitorEvent};
+    use spdk_wallet::{BackendConfig, ChainMonitor, FrigateConfig};
+
+    fn height(h: u32) -> Height {
+        Height::from_consensus(h).expect("valid height")
+    }
+
+    fn test_keys() -> (SecretKey, Receiver) {
+        let secp = Secp256k1::signing_only();
+        let scan_sk = SecretKey::from_slice(&[0x01; 32]).expect("valid sk");
+        let spend_sk = SecretKey::from_slice(&[0x02; 32]).expect("valid sk");
+        let receiver = Receiver::new(
+            SpVersion::ZERO,
+            scan_sk.public_key(&secp),
+            spend_sk.public_key(&secp),
+            Label::new(scan_sk, 0),
+            SpNetwork::Testnet,
+        )
+        .expect("valid receiver");
+        (scan_sk, receiver)
+    }
+
+    /// K2: the frigate facade stream (no bitcoind cross-check) opens with
+    /// `Capabilities` = mempool leg + push stream; the verified tip stays
+    /// undeclared (D4: never faked without the cross-check).
+    #[tokio::test]
+    async fn frigate_stream_opens_with_capabilities_without_crosscheck() {
+        let headers = scenario_matrix::chain_headers(10);
+        let fixture = scenario_matrix::ElectrumFixture::start(
+            scenario_matrix::ElectrumScript::default().with_chain(10),
+        )
+        .await;
+        let (b_scan, receiver) = test_keys();
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(5), headers[4].block_hash()),
+            HashSet::new(),
+            BackendConfig::Frigate(FrigateConfig {
+                url: fixture.addr.clone(),
+                labels: None,
+                tracked_outputs: HashMap::new(),
+                bitcoind_rpc: None,
+            }),
+        )
+        .await
+        .expect("frigate facade connect");
+        monitor.startup_sweep().expect("sweep arms");
+
+        let mut events = monitor.events().expect("stream opens");
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("the first fact arrives in time")
+            .expect("the stream is open");
+        assert_eq!(
+            first,
+            MonitorEvent::Capabilities(
+                CapabilitySet::none()
+                    .with_mempool_leg()
+                    .with_push_stream()
+            ),
+            "unattested frigate declares mempool + push only — no verified tip"
+        );
+    }
+
+    /// K3: with an agreeing bitcoind cross-check the frigate stream's
+    /// opening `Capabilities` adds `verified_tip_with_hash`.
+    #[tokio::test]
+    async fn frigate_stream_capabilities_add_verified_tip_with_agreeing_crosscheck() {
+        let headers = scenario_matrix::chain_headers(10);
+        let fixture = scenario_matrix::ElectrumFixture::start(
+            scenario_matrix::ElectrumScript::default().with_chain(10),
+        )
+        .await;
+        // The sanctioned cross-check attests the SAME chain the wire serves.
+        let bitcoind = scenario_matrix::BitcoindFixture::start(
+            scenario_matrix::BitcoindScript::new()
+                .with_hash(0, genesis_block(Network::Regtest).block_hash())
+                .with_hash(1, headers[0].block_hash()),
+        );
+        let rpc = frigate::BitcoindRpc::new(bitcoind.url(), "user", "pass");
+        let (b_scan, receiver) = test_keys();
+        let mut monitor = ChainMonitor::connect(
+            b_scan,
+            receiver,
+            Network::Regtest,
+            (height(0), genesis_block(Network::Regtest).block_hash()),
+            HashSet::new(),
+            BackendConfig::Frigate(FrigateConfig {
+                url: fixture.addr.clone(),
+                labels: None,
+                tracked_outputs: HashMap::<ScriptBuf, _>::new(),
+                bitcoind_rpc: Some(rpc),
+            }),
+        )
+        .await
+        .expect("attested frigate facade connect");
+        monitor.startup_sweep().expect("sweep arms");
+
+        let mut events = monitor.events().expect("stream opens");
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("the first fact arrives in time")
+            .expect("the stream is open");
+        assert_eq!(
+            first,
+            MonitorEvent::Capabilities(
+                CapabilitySet::none()
+                    .with_mempool_leg()
+                    .with_push_stream()
+                    .with_verified_tip_with_hash()
+            ),
+            "the agreeing cross-check adds verified_tip_with_hash to the \
+             stream's opening declaration"
         );
     }
 }

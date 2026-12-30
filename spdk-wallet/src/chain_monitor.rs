@@ -461,13 +461,24 @@ impl BackendSurface for ChainMonitor {
                         detail: "startup sweep is mandatory before live events".to_owned(),
                     });
                 }
-                Ok(Box::pin(blindbit_long_lived_stream(
-                    session,
-                    *poll_interval,
-                )))
+                // The stream is SELF-DESCRIBING (consumer redesign): the
+                // FIRST fact carries the wrapped backend's REAL declared
+                // set (D2: capabilities are never faked).
+                let caps = *BackendSurface::capabilities(&**session);
+                Ok(Box::pin(
+                    futures::stream::iter([MonitorEvent::Capabilities(caps)]).chain(
+                        blindbit_long_lived_stream(session, *poll_interval),
+                    ),
+                ))
             }
             #[cfg(feature = "frigate")]
-            Engine::Frigate(monitor) => (**monitor).events(),
+            Engine::Frigate(monitor) => {
+                let caps = *BackendSurface::capabilities(&**monitor);
+                Ok(Box::pin(
+                    futures::stream::iter([MonitorEvent::Capabilities(caps)])
+                        .chain((**monitor).events()?),
+                ))
+            }
         }
     }
 }

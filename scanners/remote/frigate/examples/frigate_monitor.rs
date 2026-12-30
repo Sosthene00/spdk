@@ -71,7 +71,8 @@ async fn main() -> anyhow::Result<()> {
     let mut events = monitor.events()?;
     while let Some(event) = events.next().await {
         match event {
-            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
+            // Facade streams open with Capabilities; Extension tags provenance.
+            MonitorEvent::Capabilities(_) | MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
             MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
             MonitorEvent::Checkpoint { height, block_hash } => {
                 // The persisted resume point: a real wallet stores this pair

@@ -63,6 +63,7 @@
 //!             let _ = (height, block_hash);
 //!         }
 //!         MonitorEvent::Extension(_) => {}
+//!         MonitorEvent::Capabilities(_) => {} // facade streams open with it
 //!         MonitorEvent::Disconnected(_) => break, // reconnect is consumer policy
 //!     }
 //! }

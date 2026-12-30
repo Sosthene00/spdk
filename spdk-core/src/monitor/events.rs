@@ -4,6 +4,7 @@
 use bitcoin::absolute::Height;
 use bitcoin::{BlockHash, OutPoint, Txid};
 
+use crate::monitor::capability::CapabilitySet;
 use crate::monitor::error::ChainError;
 use crate::scanner::DiscoveredOutput;
 
@@ -118,6 +119,14 @@ pub enum MonitorEvent {
         /// Hash observed in the backend's own data path at `height` (D3).
         block_hash: BlockHash,
     },
+    /// The stream-opening capability declaration (consumer redesign): the
+    /// consumer facade's ONE long-lived stream opens with this fact as its
+    /// FIRST event, carrying the wrapped backend's REAL declared
+    /// [`CapabilitySet`] (D2: capabilities are never faked). Backend and
+    /// session streams are unchanged — the facade adds this fact at its
+    /// stream boundary; the queryable `capabilities()` surface stays until
+    /// the events-only API migration.
+    Capabilities(CapabilitySet),
     /// The pull sweep reached the backend's reported completion (D-E, WI-3):
     /// the history fold is done and the stream is live. Emitted once per
     /// stream, after the last sweep-derived fact, before the live leg's
