@@ -156,7 +156,10 @@ pub trait ChainMonitor: Send + Sync {
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError>;
 }
 
-/// What one live tick observed (D-H): the raw [`BlockDataBundle`]s of the
+/// What one live tick observed (D-H, superseded at the consumer layer —
+/// the consumer facade drives these ticks back to back on its long-lived
+/// stream, waiting `poll_interval` between them; CONTRACT rule 8): the raw
+/// [`BlockDataBundle`]s of the
 /// blocks newly observed since the previous tick, plus the observed tip when
 /// it advanced (the first observation or an advance — a quiet tick reports
 /// neither). The SESSION folds the bundles through the shared
@@ -182,10 +185,13 @@ pub struct LiveTick {
 /// shared-contract leg semantics (a frigate-style source re-sweeps from the
 /// checkpoint before its push leg; push is an optimization, pull is truth).
 pub trait LiveEventSource: Send + Sync {
-    /// One consumer tick (D-H): poll the backend once, report what the poll
-    /// observed. A quiet tick returns an empty [`LiveTick`] — the session's
-    /// stream ends without facts and the consumer re-opens `events()` for
-    /// the next tick at its own cadence. `Err` is a terminal fact (D6).
+    /// One consumer tick (D-H, superseded at the consumer layer — the
+    /// consumer facade drives these ticks back to back on its long-lived
+    /// stream, waiting `poll_interval` between them; CONTRACT rule 8): poll
+    /// the backend once, report what the poll observed. A quiet tick
+    /// returns an empty [`LiveTick`] — the session's stream ends without
+    /// facts and the tick is re-issued for the next poll. `Err` is a
+    /// terminal fact (D6).
     fn live_tick(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<LiveTick, ChainError>> + Send + '_>>;

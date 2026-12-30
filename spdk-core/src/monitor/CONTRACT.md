@@ -31,7 +31,11 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    refuses a lying backend. Resume sessions keep the gate armed.
 4. **Failures are facts, never swallowed.** Any sweep/subscribe/pull failure
    surfaces as `MonitorEvent::Disconnected(ChainError)` or an `Err` item on
-   the stream. The monitor never silently retries. The transaction-fetch
+   the stream. The monitor never silently retries. On the consumer facade's
+   long-lived blindbit stream (`spdk_wallet::ChainMonitor`) a failed tip poll
+   surfaces as a `Disconnected` fact that ENDS the stream: the facade never
+   re-opens it internally and never silently retries — recovery is a new
+   `ChainMonitor` constructed from the last checkpoint (D6). The transaction-fetch
    failure budget (N5) is ONE policy for every `get_transaction` surface —
    the history fold and the script-history spend inspection alike (CM-FIX
    grok F10): a fetch that exhausts the client's request retries is skipped
@@ -53,6 +57,17 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
 8. **Facts only; terminality is consumer policy (D6).** `ChainError` and
    `Disconnected` report facts. Deciding that a failure is terminal, and any
    recovery/retry policy, belongs to the consumer (Dana).
+   **D-H superseded at the consumer layer (consumer redesign):** the
+   consumer facade's blindbit stream is LONG-LIVED — blindbit polling lives
+   INSIDE the facade, which waits `BackendConfig::Blindbit.poll_interval`
+   between tip polls. The wait is part of the driven stream: the consumer's
+   pending poll drives it, dropping the stream cancels the wait and any
+   in-flight HTTP, and no spawned task outlives the stream. The backend and
+   session layers keep the consumer-driven tick (rule 10's fold point); the
+   facade collapses per-tick repeats of the opening facts — one `Extension`
+   (rule 10), one `CaughtUp` (rule 11) and a `Tip` only when the observed
+   tip changes — so a quiet tick yields no facts on the long-lived stream.
+   `Disconnected` ends the facade stream; the monitor never retries.
 9. **Reorg: deferred handling, reserved schema (D5).** Every event and every
    `BlockDataBundle` carries `(block_hash, confirmation_depth)`; nothing is
    confirmed until N deep is a consumer-side rule. Purge/invalidation paths

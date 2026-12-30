@@ -557,7 +557,11 @@ impl BlindbitMonitor {
     /// folded in: a [`crate::live::BlindbitLiveSource`] sharing this
     /// monitor's matcher, tagged
     /// [`BackendExtension::Blindbit`]` { cut_through: true }` (D1). Polling
-    /// ownership per D-H: consumer-driven ticks, NO internal timer — each
+    /// ownership per D-H, superseded at the consumer layer (consumer
+    /// redesign): at this layer the ticks stay consumer-driven with NO
+    /// internal timer; the consumer facade drives them back to back on its
+    /// long-lived stream, waiting `poll_interval` between ticks (CONTRACT
+    /// rule 8) — each
     /// `events()` call is one live tick (the stream ends on a quiet tick).
     pub async fn connect_and_bind_with_live(
         client: BlindbitClient,
@@ -1853,7 +1857,9 @@ mod tests {
 
     /// WI-7 acceptance: a tip advance emits a delta `Confirmed` under the
     /// cut-through tag. Each `events()` call is ONE consumer-driven tick
-    /// (D-H — no internal timer): a quiet tick ends the stream with no
+    /// (D-H, superseded at the consumer layer — the facade's long-lived
+    /// stream drives the ticks back to back, CONTRACT rule 8): a quiet tick
+    /// ends the stream with no
     /// facts, an advance drains the D5 depth-gated delta then reports Tip.
     #[test]
     fn live_tip_advance_emits_cut_through_delta() {

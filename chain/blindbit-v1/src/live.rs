@@ -1,13 +1,17 @@
 //! WI-7 (plan PR7): the first real [`LiveEventSource`] — the blindbit live
 //! leg.
 //!
-//! D-H ruling: the live leg is a **consumer-driven tick with NO internal
-//! timer**. One tick = one [`BlindbitLiveSource::live_tick`] call through
-//! the session's `events()`: the source polls the backend-verified tip once
-//! per tick, reports what the poll observed, and the tick is over; the
-//! consumer re-opens `events()` for the next tick at its own cadence. The
-//! monitor never retries, never schedules, never sleeps (CONTRACT rules
-//! 4/8) — a quiet tick simply yields no facts.
+//! D-H ruling, as superseded at the consumer layer (consumer redesign):
+//! at THIS layer (session/source) the live leg is still a **consumer-driven
+//! tick with NO internal timer** — one tick = one
+//! [`BlindbitLiveSource::live_tick`] call through the session's `events()`,
+//! the source polls the backend-verified tip once per tick, and a quiet
+//! tick simply yields no facts. The consumer-facing facade
+//! (`spdk_wallet::ChainMonitor`) drives the ticks back to back itself: it
+//! waits `BackendConfig::Blindbit.poll_interval` INSIDE its long-lived
+//! stream between ticks (the wait is part of the driven stream — drop
+//! cancels it; see CONTRACT rule 8). The monitor never retries — a failed
+//! poll is a `Disconnected` fact that ends the facade stream.
 //!
 //! Per tick:
 //!

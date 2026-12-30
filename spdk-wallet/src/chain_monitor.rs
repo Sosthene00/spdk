@@ -20,45 +20,60 @@
 //!
 //! Construction still names the backend through [`BackendConfig`]:
 //!
-//! - [`BackendConfig::Blindbit`]: client, `dust_limit` and a
-//!   `poll_interval` (default 10 s; zero is refused at construction — a
-//!   zero interval busy-loops the server).
-//! - [`BackendConfig::Frigate`] (feature `"frigate"`): URL, `labels`,
-//!   `tracked_outputs` (kept for now — the Confirmed-only rebuild is
-//!   parked) and an optional [`frigate::BitcoindRpc`] cross-check.
+//! - [`BackendConfig::Blindbit`]: client, `dust_limit` and a `poll_interval` (default 10 s; zero is
+//!   refused at construction — a zero interval busy-loops the server).
+//! - [`BackendConfig::Frigate`] (feature `"frigate"`): URL, `labels`, `tracked_outputs` (kept for
+//!   now — the Confirmed-only rebuild is parked) and an optional [`frigate::BitcoindRpc`]
+//!   cross-check.
 //!
 //! The facade WRAPS the existing engines (blindbit via a live-folded
 //! resume session, frigate via [`frigate::FrigateMonitor`]); it does not
 //! merge catch-up, D5 depth, reorg facts or live delivery into one
 //! internal driver.
+//!
+//! # The ONE long-lived event stream
+//!
+//! After construction the consumer opens [`ChainMonitor::events`] ONCE and
+//! keeps polling it — for BOTH backends (this supersedes the D-H
+//! consumer-driven tick at the consumer layer):
+//!
+//! - blindbit: the polling lives INSIDE the facade. Each wrapped session tick is followed by an
+//!   in-monitor wait of [`BlindbitConfig::poll_interval`]; the wait is part of the driven stream
+//!   (the consumer's pending poll drives it; dropping the stream drops the wait and cancels any
+//!   in-flight HTTP — no spawned task outlives the stream). Per-tick repeats of the opening facts
+//!   are collapsed: one `Extension`, one `CaughtUp`, and a `Tip` only when the observed tip
+//!   actually changes. A failed poll is a `Disconnected` fact that ENDS the stream — the facade
+//!   never silently retries; recovery is a new `ChainMonitor` from the last checkpoint.
+//! - frigate: [`frigate::FrigateMonitor::events`] is already long-lived and is served through
+//!   unchanged.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration;
 
+#[cfg(feature = "backend-blindbit-v1")]
+use backend_blindbit_v1::{BlindbitClient, BlindbitMonitor};
 use bitcoin::absolute::Height;
 use bitcoin::secp256k1::SecretKey;
 use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf};
-use futures::Stream;
-
-use spdk_core::monitor::{CapabilitySet, ChainError, ChainMonitor as BackendSurface, MonitorEvent};
-
-use silentpayments::receiving::Receiver as SpReceiver;
-
-#[cfg(feature = "backend-blindbit-v1")]
-use backend_blindbit_v1::{BlindbitClient, BlindbitMonitor};
 #[cfg(feature = "frigate")]
 use frigate::{BitcoindRpc, FrigateMonitor};
-#[cfg(feature = "backend-blindbit-v1")]
-use spdk_core::monitor::MonitorSession;
+use futures::{Stream, StreamExt as _};
+use silentpayments::receiving::Receiver as SpReceiver;
+use spdk_core::monitor::{
+    BackendExtension, CapabilitySet, ChainError, ChainMonitor as BackendSurface, MonitorEvent,
+    MonitorSession,
+};
 
 /// Blindbit backend configuration (consumer redesign): the client, the
 /// dust limit and the live poll cadence.
 ///
 /// The `poll_interval` defaults to 10 s; it cannot be constructed as zero
 /// ([`BlindbitConfig::with_poll_interval`] refuses it) — a zero interval
-/// busy-loops the server. The facade stores the interval for the live
-/// wait; changing it requires a new [`ChainMonitor`].
+/// busy-loops the server. The facade waits this long INSIDE its long-lived
+/// stream between blindbit tip polls (the wait is part of the driven
+/// stream — dropping the stream cancels it); changing the interval
+/// requires a new [`ChainMonitor`].
 #[cfg(feature = "backend-blindbit-v1")]
 pub struct BlindbitConfig {
     /// The blindbit oracle client (probe + data path).
@@ -140,9 +155,14 @@ pub enum BackendConfig {
 /// facade owns exactly one of these after construction.
 enum Engine {
     /// The blindbit live-folded resume session
-    /// (`connect_and_resume_with_live`-equivalent binding).
+    /// (`connect_and_resume_with_live`-equivalent binding) and the
+    /// in-monitor wait between its tip polls (the facade's long-lived
+    /// stream drives the ticks back to back).
     #[cfg(feature = "backend-blindbit-v1")]
-    Blindbit(Box<MonitorSession<BlindbitMonitor>>),
+    Blindbit {
+        session: Box<MonitorSession<BlindbitMonitor>>,
+        poll_interval: Duration,
+    },
     /// The frigate monitor (`FrigateMonitor::connect`).
     #[cfg(feature = "frigate")]
     Frigate(Box<FrigateMonitor>),
@@ -154,6 +174,11 @@ enum Engine {
 /// [`spdk_core::monitor::ChainMonitor`] surface it implements.
 pub struct ChainMonitor {
     engine: Engine,
+    /// Mirror of the wrapped engine's one-shot startup-sweep gate: the
+    /// facade refuses `events` before the sweep with the same
+    /// [`ChainError::ContractViolation`] the engines enforce, WITHOUT
+    /// holding the engine borrow (the long-lived stream needs it).
+    swept: bool,
 }
 
 impl ChainMonitor {
@@ -185,18 +210,21 @@ impl ChainMonitor {
     ) -> Result<Self, ChainError> {
         let engine = match config {
             #[cfg(feature = "backend-blindbit-v1")]
-            BackendConfig::Blindbit(cfg) => Engine::Blindbit(Box::new(
-                BlindbitMonitor::connect_and_resume_with_live(
-                    cfg.client,
-                    cfg.dust_limit,
-                    expected_network,
-                    b_scan,
-                    sp_receiver,
-                    owned_outpoints,
-                    checkpoint,
-                )
-                .await?,
-            )),
+            BackendConfig::Blindbit(cfg) => Engine::Blindbit {
+                session: Box::new(
+                    BlindbitMonitor::connect_and_resume_with_live(
+                        cfg.client,
+                        cfg.dust_limit,
+                        expected_network,
+                        b_scan,
+                        sp_receiver,
+                        owned_outpoints,
+                        checkpoint,
+                    )
+                    .await?,
+                ),
+                poll_interval: cfg.poll_interval,
+            },
             #[cfg(feature = "frigate")]
             BackendConfig::Frigate(cfg) => Engine::Frigate(Box::new(
                 FrigateMonitor::connect(
@@ -212,15 +240,186 @@ impl ChainMonitor {
                 .await?,
             )),
         };
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            swept: false,
+        })
     }
 }
 
+/// The ONE long-lived blindbit facade stream (consumer redesign —
+/// supersedes the D-H consumer-driven tick at the consumer layer): the
+/// facade drives the wrapped session's per-tick streams back to back.
+/// Between ticks the facade waits `poll_interval` INSIDE the driven
+/// stream: the consumer's pending poll drives the wait, and dropping the
+/// stream drops the wait and cancels any in-flight HTTP — no spawned task
+/// outlives the stream.
+///
+/// A quiet tick yields no facts: per-tick repeats of the opening facts are
+/// collapsed (rule 10 forbids a duplicate opening `Extension`; rule 11
+/// emits `CaughtUp` once per stream; an unchanged `Tip` is not
+/// re-reported) — the stream simply stays open across quiet ticks.
+///
+/// A failed poll is a `Disconnected` fact that ENDS the stream (rule 4):
+/// the facade never silently retries and never re-opens after a
+/// `Disconnected` fact — recovery is a new [`ChainMonitor`] constructed
+/// from the last checkpoint (D6).
+///
+/// Mechanics: ONE unfold step drives one full session tick to completion
+/// and buffers its facts, so the session's `&mut` borrow lives and dies
+/// INSIDE the step and returns with the state for the next tick — no
+/// borrowed tick stream is ever stored across steps, and no spawned task
+/// exists. Facts of a tick are served when the tick completes; the
+/// in-monitor wait precedes the next tick and is cancelled by a drop.
+#[cfg(feature = "backend-blindbit-v1")]
+/// The driven stream's state. The session borrow returns with the
+/// state after every step; no borrow is held across steps.
+struct State<'a> {
+    session: &'a mut MonitorSession<BlindbitMonitor>,
+    poll_interval: Duration,
+    /// The first tick opens without a wait; every later tick follows
+    /// the in-monitor wait.
+    awaited: bool,
+    /// A `Disconnected` fact was served: the stream is over (D6 — the
+    /// monitor never retries).
+    ended: bool,
+    /// Per-stream fact collapse: the opening `Extension` (rule 10),
+    /// `CaughtUp` (rule 11) and the last reported `Tip` are emitted
+    /// once.
+    extension: Option<BackendExtension>,
+    caught_up: bool,
+    last_tip: Option<(Height, BlockHash)>,
+}
+
+/// One unfold step: the in-monitor wait (after the first tick), then
+/// one full session tick driven to completion and buffered. The tick
+/// stream's borrow of the session lives and dies INSIDE the step, so
+/// the borrow returns with the state for the next step.
+async fn step(mut state: State<'_>) -> (Vec<MonitorEvent>, State<'_>) {
+    if state.awaited {
+        // The in-monitor wait precedes every tick after the first:
+        // part of the driven stream — the consumer's pending poll
+        // drives it, and dropping the stream cancels it (no spawned
+        // task outlives the stream).
+        tokio::time::sleep(state.poll_interval).await;
+    }
+    state.awaited = true;
+
+    let mut batch = Vec::new();
+    match state.session.events() {
+        Ok(mut tick) => {
+            while let Some(event) = tick.next().await {
+                let emit = match &event {
+                    MonitorEvent::Extension(ext) => {
+                        if state.extension.as_ref() == Some(ext) {
+                            false
+                        } else {
+                            state.extension = Some(ext.clone());
+                            true
+                        }
+                    }
+                    MonitorEvent::CaughtUp => {
+                        if state.caught_up {
+                            false
+                        } else {
+                            state.caught_up = true;
+                            true
+                        }
+                    }
+                    MonitorEvent::Tip { height, block_hash } => {
+                        if state.last_tip == Some((*height, *block_hash)) {
+                            false
+                        } else {
+                            state.last_tip = Some((*height, *block_hash));
+                            true
+                        }
+                    }
+                    // A failed poll is a `Disconnected` fact that ends
+                    // the stream — never a silent retry.
+                    MonitorEvent::Disconnected(_) => {
+                        state.ended = true;
+                        true
+                    }
+                    _ => true,
+                };
+                if emit {
+                    batch.push(event);
+                }
+            }
+        }
+        Err(fact) => {
+            state.ended = true;
+            batch.push(MonitorEvent::Disconnected(fact));
+        }
+    }
+    (batch, state)
+}
+
+/// `futures::stream::unfold` panics when polled after completion; a
+/// consumer may legitimately poll an ended stream again — make the
+/// terminal `None` sticky.
+struct StickyCompletion<'a> {
+    inner: Pin<Box<dyn Stream<Item = Vec<MonitorEvent>> + Send + 'a>>,
+    done: bool,
+}
+
+impl Stream for StickyCompletion<'_> {
+    type Item = Vec<MonitorEvent>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Vec<MonitorEvent>>> {
+        let this = self.get_mut();
+        if this.done {
+            return std::task::Poll::Ready(None);
+        }
+        match this.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(None) => {
+                this.done = true;
+                std::task::Poll::Ready(None)
+            }
+            poll => poll,
+        }
+    }
+}
+
+fn blindbit_long_lived_stream<'a>(
+    session: &'a mut MonitorSession<BlindbitMonitor>,
+    poll_interval: Duration,
+) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
+    Box::pin(
+        StickyCompletion {
+            done: false,
+            inner: Box::pin(futures::stream::unfold(
+                State {
+                    session,
+                    poll_interval,
+                    awaited: false,
+                    ended: false,
+                    extension: None,
+                    caught_up: false,
+                    last_tip: None,
+                },
+                |state| async move {
+                    if state.ended {
+                        return None;
+                    }
+                    let (batch, returned) = step(state).await;
+                    Some((batch, returned))
+                },
+            )),
+        }
+        .flat_map(futures::stream::iter),
+    )
+}
+
+#[cfg(feature = "backend-blindbit-v1")]
 impl BackendSurface for ChainMonitor {
     fn capabilities(&self) -> &CapabilitySet {
         match &self.engine {
             #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit(session) => BackendSurface::capabilities(&**session),
+            Engine::Blindbit { session, .. } => BackendSurface::capabilities(&**session),
             #[cfg(feature = "frigate")]
             Engine::Frigate(monitor) => BackendSurface::capabilities(&**monitor),
         }
@@ -229,19 +428,23 @@ impl BackendSurface for ChainMonitor {
     fn checkpoint(&self) -> (Height, BlockHash) {
         match &self.engine {
             #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit(session) => BackendSurface::checkpoint(&**session),
+            Engine::Blindbit { session, .. } => BackendSurface::checkpoint(&**session),
             #[cfg(feature = "frigate")]
             Engine::Frigate(monitor) => BackendSurface::checkpoint(&**monitor),
         }
     }
 
     fn startup_sweep(&mut self) -> Result<(), ChainError> {
-        match &mut self.engine {
+        let swept = match &mut self.engine {
             #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit(session) => (**session).startup_sweep(),
+            Engine::Blindbit { session, .. } => (**session).startup_sweep(),
             #[cfg(feature = "frigate")]
             Engine::Frigate(monitor) => (**monitor).startup_sweep(),
+        };
+        if swept.is_ok() {
+            self.swept = true;
         }
+        swept
     }
 
     fn events(
@@ -249,7 +452,20 @@ impl BackendSurface for ChainMonitor {
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
         match &mut self.engine {
             #[cfg(feature = "backend-blindbit-v1")]
-            Engine::Blindbit(session) => (**session).events(),
+            Engine::Blindbit {
+                session,
+                poll_interval,
+            } => {
+                if !self.swept {
+                    return Err(ChainError::ContractViolation {
+                        detail: "startup sweep is mandatory before live events".to_owned(),
+                    });
+                }
+                Ok(Box::pin(blindbit_long_lived_stream(
+                    session,
+                    *poll_interval,
+                )))
+            }
             #[cfg(feature = "frigate")]
             Engine::Frigate(monitor) => (**monitor).events(),
         }
