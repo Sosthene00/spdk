@@ -47,8 +47,9 @@ async fn main() -> anyhow::Result<()> {
     // block. This signet demo keeps the GENESIS checkpoint `(0, genesis
     // hash)` so the sweep covers the full history; a resume passes the last
     // persisted `Checkpoint` pair instead. A real consumer also persists its
-    // tracked outputs (script -> outpoints) and passes them back here (D3/D4:
-    // the hash must be the hash AT the checkpoint height).
+    // confirmed_outputs (the still-unspent `Confirmed` events with spend
+    // material) and passes them back here (D3/D4: the hash must be the hash
+    // AT the checkpoint height).
     let checkpoint = (
         Height::from_consensus(0)?,
         genesis_block(NETWORK).block_hash(),

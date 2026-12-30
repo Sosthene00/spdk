@@ -40,9 +40,10 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    surfaces as a `Disconnected` fact that ENDS the stream: the facade never
    re-opens it internally and never silently retries — recovery is a new
    `ChainMonitor` constructed from the last checkpoint (D6). The transaction-fetch
-   failure budget (N5) is ONE policy for every `get_transaction` surface —
-   the history fold and the script-history spend inspection alike (CM-FIX
-   grok F10): a fetch that exhausts the client's request retries is skipped
+   failure budget (N5) is ONE policy for every `get_transaction` surface
+   WHERE a per-item fetch exists — the history fold and the script-history
+   spend inspection alike (CM-FIX grok F10); blindbit has no per-item
+   fetch and never defers: a fetch that exhausts the client's request retries is skipped
    and queued for in-run re-inspection (its memo is never recorded, so later
    history legs re-inspect it; readiness/`CaughtUp` stays withheld while the
    queue is non-empty), and past the cumulative budget the stream reports its

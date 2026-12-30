@@ -11,10 +11,17 @@
 //! arguments — a first-run wallet converts its birthday into the
 //! checkpoint `(birthday - 1, hash)` itself and passes that pair (the hash
 //! source is wallet-side, e.g. the backend's own attestation or bitcoind).
-//! A resume passes the last persisted checkpoint. Construction does NOT
-//! verify the supplied hash against the backend data path (the parked
-//! `VerifiedCheckpoint::verify_resume` wiring — not presented as
-//! implemented anywhere).
+//! A resume passes the last persisted checkpoint. Construction VERIFIES
+//! the supplied hash on the connect paths that call
+//! `VerifiedCheckpoint::verify_resume` (D4, owner unpark 2026-12-30):
+//! blindbit attests it at the checkpoint height through BOTH filter
+//! endpoints (never a bare height); frigate attests it through the
+//! optional [`frigate::BitcoindRpc`] cross-check. A mismatch is a loud
+//! `Consistency` fact and the resume aborts — no session, no sweep. A
+//! frigate connect WITHOUT a cross-check does not verify the supplied
+//! hash: the documented D4 limitation (the `VerifiedTipWithHash`
+//! capability stays undeclared, never a silent skip documented as
+//! verification).
 //!
 //! # Backend configs
 //!
@@ -234,9 +241,12 @@ impl ChainMonitor {
     /// The pair is the ONLY start point: no genesis, no birthday, no
     /// `BindPoint`. A first-run wallet passes `(birthday - 1, hash)`; a
     /// resume passes the last persisted checkpoint. The supplied hash is
-    /// NOT verified against the backend data path here (the parked
-    /// `verify_resume` wiring — re-verifying it remains the consumer's
-    /// resume step, D4).
+    /// verified on the connect paths that call `verify_resume` (D4):
+    /// blindbit attests it at the checkpoint height through BOTH filter
+    /// endpoints; frigate through the optional `BitcoindRpc` cross-check —
+    /// a mismatch aborts the resume with a loud `Consistency` fact. A
+    /// frigate connect WITHOUT a cross-check does not verify it (the
+    /// documented D4 limitation, never presented as verification).
     ///
     /// `owned_outpoints` are the wallet's owned outputs, needed by the
     /// blindbit engine on reconnect (the frigate engine rebuilds its

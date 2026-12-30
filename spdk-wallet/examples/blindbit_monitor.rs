@@ -64,7 +64,8 @@ async fn main() -> anyhow::Result<()> {
         sp_client.receiver(),
         NETWORK,
         checkpoint,
-        HashSet::new(), // owned outpoints of earlier runs (persist these)
+        HashSet::new(), // owned outpoints of earlier runs — persist the FULL set
+                       // and pass it back on resume (the persistence union)
         // CM-R1: this demo binds the GENESIS checkpoint — a FIRST run. The
         // first-run flag suspends the wrapped engine's D-J zero-match gates
         // for the initial full-history sweep (empty stretches are the

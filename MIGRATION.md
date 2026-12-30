@@ -58,7 +58,9 @@ Everything the consumer needs arrives on the stream:
   declares `mempool_leg`.
 - `Disconnected(ChainError)` — a failure fact that ENDS the stream.
   Terminality and recovery are consumer policy (D6), but the monitor
-  itself never retries (see below).
+  itself never retries (see below). The `ChainError` variant sets
+  differ per backend: treat any variant as a fact, not a
+  classification.
 
 ## The start point: one hash-backed checkpoint
 
@@ -107,6 +109,14 @@ passes an explicit checkpoint. The wallet supplies the hash itself
   that ends the stream. The monitor never silently retries and never
   re-opens internally: recovery is a new `ChainMonitor` constructed
   from the last persisted checkpoint.
+- The persistence union: a consumer persists THREE things — the last
+  `Checkpoint` event's `(height, block_hash)` pair, the FULL
+  owned-outpoint set, and the still-unspent `Confirmed` events with
+  their spend material — and passes all three back into `connect` on
+  resume. Which backend consumes which field is a capability detail
+  (blindbit resumes from the checkpoint pair plus the owned outpoints,
+  frigate from the checkpoint pair plus the `Confirmed` outputs), never
+  a reason to persist less than the union.
 
 ## Blindbit polling (D-H superseded at the consumer layer)
 
