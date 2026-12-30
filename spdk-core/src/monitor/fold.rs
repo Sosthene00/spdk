@@ -1100,28 +1100,6 @@ mod tests {
         BlockHash::from_byte_array(bytes)
     }
 
-    /// RED PROBE (temporary): the fold's committed pair must surface as a
-    /// `Checkpoint` event when it moves. Compiles against the base (where
-    /// `commit_deep_observed` returns nothing) and fails at runtime on the
-    /// event's absence.
-    #[test]
-    fn checkpoint_event_probe_red() {
-        let mut fold = MonitorFold::new((h(894), bh(894)));
-        for height in 895..=906u32 {
-            fold.observe_block(BlockLink {
-                height,
-                hash: bh(u64::from(height)),
-                parent_hash: bh(u64::from(height - 1)),
-            })
-            .expect("fresh heights record cleanly");
-        }
-        let events = fold.commit_deep_observed();
-        let debug = format!("{events:?}");
-        assert!(
-            debug.contains("Checkpoint"),
-            "RED probe: the committed pair must surface as a Checkpoint event, got {debug}"
-        );
-    }
 
     /// The header-leg commit fires `Checkpoint` at the deepest hash-observed
     /// height the depth tip makes deep: at tip 906 and the default depth 6

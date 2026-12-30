@@ -741,48 +741,40 @@ impl BlindbitMonitor {
             owned_outpoints,
         )
         .await?;
-        if checkpoint.0.to_consensus_u32() == 0 {
-            // Genesis checkpoint (height 0): a blindbit server may not serve
-            // block 0 — the connect-time genesis probe is best-effort for
-            // the same reason. When the endpoints DO attest block 0, the
-            // supplied hash must match it; when they cannot, the genesis
-            // identity itself carries the check (a height-0 checkpoint can
-            // only be the network's genesis hash — anything else is a
-            // foreign checkpoint and refuses).
-            match monitor.inner.attested_hash_at(checkpoint.0).await {
-                Ok(observed_hash) => {
-                    verify_resume(
-                        checkpoint.0.to_consensus_u32(),
-                        checkpoint.1,
-                        &ObservedBlock {
-                            height: checkpoint.0.to_consensus_u32(),
-                            hash: observed_hash,
-                        },
-                    )?;
-                }
-                Err(err) => {
-                    let genesis = genesis_block(monitor.inner.network).block_hash();
-                    if checkpoint.1 != genesis {
-                        return Err(ChainError::Consistency {
-                            detail: format!(
-                                "checkpoint at height 0 is {checkpoint_hash}, not the {network} genesis {genesis}, and the server cannot attest block 0: {err}",
-                                checkpoint_hash = checkpoint.1,
-                                network = monitor.inner.network,
-                            ),
-                        });
-                    }
+        // The checkpoint hash is verified against the backend's own data
+        // path at that height — the attestation goes through BOTH filter
+        // endpoints (`attested_hash_at`) — BEFORE the session binds. A
+        // height-0 checkpoint carries a genesis-fallback arm: a blindbit
+        // server may not serve block 0 (the connect-time genesis probe is
+        // best-effort for the same reason). When the endpoints DO attest
+        // block 0, the supplied hash must match it; when they cannot, the
+        // genesis identity itself carries the check (a height-0 checkpoint
+        // can only be the network's genesis hash — anything else is a
+        // foreign checkpoint and refuses).
+        match monitor.inner.attested_hash_at(checkpoint.0).await {
+            Ok(observed_hash) => {
+                verify_resume(
+                    checkpoint.0.to_consensus_u32(),
+                    checkpoint.1,
+                    &ObservedBlock {
+                        height: checkpoint.0.to_consensus_u32(),
+                        hash: observed_hash,
+                    },
+                )?;
+            }
+            Err(err) if checkpoint.0.to_consensus_u32() == 0 => {
+                let genesis = genesis_block(monitor.inner.network).block_hash();
+                if checkpoint.1 != genesis {
+                    return Err(ChainError::Consistency {
+                        detail: format!(
+                            "checkpoint at height 0 is {checkpoint_hash}, not the {network} genesis {genesis}, and the server cannot attest block 0: {err}",
+                            checkpoint_hash = checkpoint.1,
+                            network = monitor.inner.network,
+                        ),
+                    });
                 }
             }
-        } else {
-            let observed_hash = monitor.inner.attested_hash_at(checkpoint.0).await?;
-            verify_resume(
-                checkpoint.0.to_consensus_u32(),
-                checkpoint.1,
-                &ObservedBlock {
-                    height: checkpoint.0.to_consensus_u32(),
-                    hash: observed_hash,
-                },
-            )?;
+            Err(err) => return Err(err),
         }
         Self::resume_session(monitor, checkpoint, birth, with_live).await
     }
