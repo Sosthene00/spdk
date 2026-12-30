@@ -46,9 +46,12 @@ impl BitcoindRpc {
     /// `getblockhash` — the sanctioned tip/hash authority (D4).
     ///
     /// # Errors
-    /// [`ChainError::ConnectionLost`] on transport/HTTP/RPC-error responses;
-    /// [`ChainError::Consistency`] on a malformed result (the attestation
-    /// must never be silently degraded to "unknown").
+    /// [`ChainError::FetchFailed`] on bitcoind -8 ("Block height out of
+    /// range" — at an arbitrary height this means the node is behind or
+    /// pruned, a retryable fact, CM-R2); [`ChainError::ConnectionLost`] on
+    /// transport/HTTP/other RPC-error responses; [`ChainError::Consistency`]
+    /// on a malformed result (the attestation must never be silently
+    /// degraded to "unknown").
     pub async fn block_hash(&self, height: u32) -> Result<BlockHash, ChainError> {
         let body = serde_json::json!({
             "jsonrpc": "1.0",
@@ -71,13 +74,18 @@ impl BitcoindRpc {
                 ),
             })?;
         if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
-            // A bitcoind that is up and healthy yet denies the height
-            // (e.g. -8 "Block height out of range" on a short or pruned
-            // chain) is a consistency fact, not a connection loss (dsh
-            // N6); transport failures stay ConnectionLost.
+            // bitcoind -8 ("Block height out of range") at an arbitrary
+            // height usually means the node is behind or pruned (CM-R2): a
+            // retryable fetch failure, not a consistency fact. The dsh-N6
+            // consistency ruling was made for the height-1 identity probe,
+            // where the node is expected to have height 1; the checkpoint
+            // attestation consumes this surface at arbitrary heights, where
+            // -8 reads as a lagging node. A hash that IS returned but
+            // mismatches stays a Consistency fact (the caller's
+            // `verify_resume`); transport failures stay ConnectionLost.
             let detail = format!("bitcoind RPC getblockhash({height}) error: {err}");
             if err.get("code").and_then(serde_json::Value::as_i64) == Some(-8) {
-                return Err(ChainError::Consistency { detail });
+                return Err(ChainError::FetchFailed { detail });
             }
             return Err(ChainError::ConnectionLost { detail });
         }

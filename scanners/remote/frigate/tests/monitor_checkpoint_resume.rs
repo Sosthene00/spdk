@@ -275,3 +275,53 @@ async fn connect_without_cross_check_does_not_claim_checkpoint_verification() {
         "the un-attested connect must not declare VerifiedTipWithHash"
     );
 }
+
+/// CM-R2: a cross-check bitcoind that is BELOW the supplied checkpoint
+/// height answers `getblockhash(checkpoint)` with bitcoind -8 ("Block
+/// height out of range"). At an arbitrary checkpoint height that means the
+/// node is behind or pruned — a retryable fetch failure, NOT a consistency
+/// fact: the dsh-N6 ruling that -8 is consistency was made for the height-1
+/// identity probe (where the node is expected to have height 1), not for
+/// the checkpoint attestation at arbitrary heights. Classifying it as
+/// `Consistency` made a merely-lagging node permanently refuse connect,
+/// indistinguishable from a genuinely wrong checkpoint.
+#[tokio::test]
+async fn connect_with_cross_check_bitcoind_below_checkpoint_height_is_retryable() {
+    let wire = spawn_fake_server(empty_fixture()).await;
+    // Only the identity probe's heights are canned: bitcoind answers -8 at
+    // the checkpoint height, exactly as a lagging or pruned node does.
+    let bitcoind = FakeBitcoind::spawn(probe_canned());
+    let rpc = BitcoindRpc::new(&bitcoind.url, "user", "pass");
+    let (scan_sk, receiver) = wallet();
+
+    let Err(err) = FrigateMonitor::connect(
+        wire,
+        scan_sk,
+        receiver,
+        None,
+        Vec::new(),
+        (h(8), hash(8)),
+        Network::Bitcoin,
+        Some(&rpc),
+    )
+    .await
+    else {
+        panic!("a bitcoind below the checkpoint height must refuse the connect");
+    };
+
+    assert!(
+        matches!(err, ChainError::FetchFailed { .. }),
+        "bitcoind -8 at the checkpoint height is a retryable FetchFailed, got {err:?}"
+    );
+    if let ChainError::FetchFailed { detail } = &err {
+        assert!(
+            detail.contains("getblockhash(8)"),
+            "the out-of-range height is in the detail, got: {detail}"
+        );
+    }
+    assert!(
+        bitcoind.requested_heights().contains(&8),
+        "the attestation ran at the supplied checkpoint height, got {:?}",
+        bitcoind.requested_heights()
+    );
+}
