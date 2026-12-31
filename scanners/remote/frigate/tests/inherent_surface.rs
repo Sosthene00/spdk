@@ -1,11 +1,9 @@
-//! DEGEN-2: the frigate unified surface (`capabilities`, `checkpoint`,
-//! `startup_sweep`, `events`) is served by INHERENT methods on
-//! [`FrigateMonitor`] — callable WITHOUT the `ChainMonitor` trait in scope.
-//! The trait impl remains as one-line forwards, so
-//! `impl ChainMonitor for FrigateMonitor` still exists and trait-generic
-//! consumers keep working. This file deliberately does NOT import
-//! `ChainMonitor`: against a base where the methods are trait-only, the
-//! probe below fails to resolve (the red state of the DEGEN-2 refactor).
+//! DEGEN-2/DEGEN-3: the frigate unified surface (`capabilities`, `checkpoint`,
+//! `startup_sweep`, `events`) is served ONLY by INHERENT methods on
+//! [`FrigateMonitor`] — the `ChainMonitor` trait itself was deleted in
+//! DEGEN-3, so there is no trait import anywhere and none is needed. Against
+//! a base where the methods are trait-only, the probe below fails to resolve
+//! (the red state of the DEGEN-2 refactor).
 
 #[path = "event_order.rs"]
 mod fixture;

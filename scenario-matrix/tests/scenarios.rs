@@ -45,7 +45,7 @@ use scenario_matrix::{
     ElectrumScript, HistoryEntry, SpHistoryEntry, chain_headers,
 };
 use spdk_core::chain::ChainBackend as _;
-use spdk_core::monitor::{Capability, ChainError, ChainMonitor as _, MonitorEvent};
+use spdk_core::monitor::{Capability, ChainError, MonitorEvent};
 /// Minimal stderr logger so scanner behavior is observable under `--nocapture`.
 struct StderrLogger;
 impl log::Log for StderrLogger {

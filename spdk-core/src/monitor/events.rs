@@ -89,8 +89,9 @@ pub enum BackendExtension {
 }
 
 /// One event on the unified monitor stream. Ordering and semantics are pinned
-/// by `spdk-core/src/monitor/CONTRACT.md` and mirrored as doc comments on
-/// [`crate::monitor::core::ChainMonitor`].
+/// by `spdk-core/src/monitor/CONTRACT.md` and mirrored as doc comments on the
+/// inherent engine surfaces (DEGEN-3: [`crate::monitor::core::MonitorSession`]
+/// and `FrigateMonitor` — there is no `ChainMonitor` trait).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorEvent {
     /// A discovery that is known but not yet confirmed (CM-R8 owner ruling

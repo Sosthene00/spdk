@@ -43,8 +43,8 @@ pub fn integrity_fact(err: &ChainIntegrityError) -> ChainError {
 pub struct VerifiedCheckpoint(ChainCheckpoint);
 
 impl VerifiedCheckpoint {
-    /// Raw `(height, block_hash)` view for the [`crate::monitor::core::ChainMonitor::checkpoint`]
-    /// surface.
+    /// Raw `(height, block_hash)` view for the
+    /// [`crate::monitor::core::MonitorSession::checkpoint`] surface.
     #[must_use]
     pub const fn as_tuple(&self) -> (u32, BlockHash) {
         (self.0.height, self.0.block_hash)

@@ -1,7 +1,9 @@
 # Shared Event Contract — spdk-core/src/monitor
 
-Binding rules for every backend implementing `ChainMonitor` / `ChainMonitorCore`.
-Mirrored as doc comments on the traits. Sources: grill rulings D1, D2 (D5/D6
+Binding rules for every backend engine serving the unified surface — the
+inherent methods on `MonitorSession` / `FrigateMonitor` (DEGEN-3: there is no
+`ChainMonitor` trait) — and every `ChainMonitorCore`. Mirrored as doc comments
+on those inherent surfaces. Sources: grill rulings D1, D2 (D5/D6
 where noted). Backends conform in cards G2/G3; this layer pins the contract.
 
 1. **Confirmed-before-Spent.** A same-block spend of a previously-unconfirmed

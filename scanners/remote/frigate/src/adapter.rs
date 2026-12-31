@@ -8,7 +8,8 @@
 //!   [`spdk_core::monitor::fold::MonitorFold`], which folds sweep discoveries
 //!   and spend facts into [`MonitorEvent`]s while enforcing the shared
 //!   contract (`spdk-core/src/monitor/CONTRACT.md`).
-//! - [`FrigateMonitor`] implements [`ChainMonitor`] over a live
+//! - [`FrigateMonitor`] serves the unified surface on inherent methods
+//!   (DEGEN-3: there is no `ChainMonitor` trait) over a live
 //!   [`FrigateClient`]. Its event stream is *driven*: the pull sweep and the
 //!   push leg execute only while the consumer polls, no task is spawned, and
 //!   dropping the stream cancels all I/O (D1 execution-model ruling — the
@@ -50,8 +51,8 @@ use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::BlockDataBundle;
 pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
-    BackendExtension, CapabilitySet, ChainError, ChainMonitor, MonitorEvent, MonitorFold,
-    OutputEvent, SpendEvent, probe_chain_identity, validate_confirmed_spend_material,
+    BackendExtension, CapabilitySet, ChainError, MonitorEvent, MonitorFold, OutputEvent,
+    SpendEvent, probe_chain_identity, validate_confirmed_spend_material,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
@@ -434,26 +435,6 @@ impl FrigateMonitor {
             let item = next_event(&mut state, &mut driver).await;
             item.map(|event| (event, state))
         })))
-    }
-}
-
-impl ChainMonitor for FrigateMonitor {
-    fn capabilities(&self) -> &CapabilitySet {
-        Self::capabilities(self)
-    }
-
-    fn checkpoint(&self) -> (Height, BlockHash) {
-        Self::checkpoint(self)
-    }
-
-    fn startup_sweep(&mut self) -> Result<(), ChainError> {
-        Self::startup_sweep(self)
-    }
-
-    fn events(
-        &mut self,
-    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
-        Self::events(self)
     }
 }
 

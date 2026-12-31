@@ -111,51 +111,6 @@ pub trait ChainMonitorCore: Send + Sync {
     }
 }
 
-/// Unified consumer surface over FRB (D1: one surface, no second event
-/// vocabulary). Semantics are pinned by `CONTRACT.md`:
-///
-/// - **Confirmed-before-Spent**: a same-block spend of a previously-
-///   unconfirmed output emits [`MonitorEvent::Confirmed`] before
-///   [`MonitorEvent::Spent`].
-/// - **The startup sweep is a gate; the sweep is the first leg of
-///   [`ChainMonitor::events`]** (D-D): [`ChainMonitor::startup_sweep`]
-///   performs no I/O — it arms the one-shot gate; consuming events earlier
-///   is refused with [`ChainError::ContractViolation`], a second sweep with
-///   [`ChainError::Consistency`]. The sweep itself is the first leg of every
-///   `events` stream: a pull leg over `checkpoint+1..=verified_tip`
-///   ([`ChainMonitorCore::verified_tip`]) through the shared fold before any
-///   live source; checkpoints commit only through
-///   [`crate::monitor::integrity::commit_on_observed`].
-/// - **Failures are facts**: sweep/subscribe failures surface as
-///   [`MonitorEvent::Disconnected`] or errors — never swallowed, never
-///   silently retried inside the monitor.
-/// - **Push is an optimization, pull is truth**: every reconnect re-sweeps
-///   from [`ChainMonitor::checkpoint`].
-/// - **Mempool candidates only**: height-0 discoveries never move the
-///   checkpoint and never confirm.
-/// - **Terminality is consumer policy** (D6): the monitor reports facts and
-///   never decides recovery.
-pub trait ChainMonitor: Send + Sync {
-    /// The capability set this backend declares (D2).
-    fn capabilities(&self) -> &CapabilitySet;
-
-    /// Last committed checkpoint `(height, block_hash)`. Commits happen only
-    /// on a hash seen in the active backend's own data path (D3/D4); mempool
-    /// candidates never move it.
-    fn checkpoint(&self) -> (Height, BlockHash);
-
-    /// One-shot mandatory startup sweep (from the last checkpoint, synthesized
-    /// from the full tweak index on pull-shaped backends). A second call is
-    /// refused with [`ChainError::Consistency`] (the sweep already ran).
-    fn startup_sweep(&mut self) -> Result<(), ChainError>;
-
-    /// Live event stream. Refused with [`ChainError::ContractViolation`]
-    /// until [`ChainMonitor::startup_sweep`] has completed.
-    fn events(
-        &mut self,
-    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError>;
-}
-
 /// What one live tick observed (D-H, superseded at the consumer layer —
 /// the consumer facade drives these ticks back to back on its long-lived
 /// stream, waiting `poll_interval` between them; CONTRACT rule 8): the raw
@@ -197,13 +152,13 @@ pub trait LiveEventSource: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<LiveTick, ChainError>> + Send + '_>>;
 }
 
-/// Reference front-end wiring a [`ChainMonitorCore`] to the unified
-/// [`ChainMonitor`] surface, enforcing the shared contract. Backends conform
+/// Reference front-end wiring a [`ChainMonitorCore`] to the unified inherent
+/// surface (DEGEN-3: no `ChainMonitor` trait), enforcing the shared contract.
 /// via this type in later cards (G2/G3); it exists so the contract is
 /// testable at the trait layer itself.
 ///
 /// WI-5b (D-D): the startup sweep is a gate, and the sweep is the FIRST LEG
-/// of every [`ChainMonitor::events`] stream — a pull leg over
+/// of every [`MonitorSession::events`] stream — a pull leg over
 /// `checkpoint+1..=verified_tip` through the shared [`MonitorFold`] before
 /// any live source is folded (pull is truth, CONTRACT rule 5). The session's
 /// checkpoints commit only through [`commit_on_observed`] (rule 7), and the
@@ -276,14 +231,14 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
     }
 }
 
-/// The session's unified-surface methods on the INHERENT impl (DEGEN-1): the
-/// same signatures and bodies the [`ChainMonitor`] trait impl forwards to, so
-/// later cards can delete the trait without changing call-site syntax
-/// (`session.startup_sweep()` / `session.events()` / `session.checkpoint()` /
-/// `session.capabilities()` keep compiling — inherent methods win over trait
-/// methods of the same name). The contract semantics are unchanged and pinned
-/// by `CONTRACT.md`:
+/// The session's unified-surface methods on the INHERENT impl (DEGEN-1/DEGEN-3):
+/// the ONLY engine surface — there is no `ChainMonitor` trait anymore, the
+/// consumer facade `spdk_wallet::ChainMonitor` dispatches over these concrete
+/// methods. The contract semantics are unchanged and pinned by `CONTRACT.md`:
 ///
+/// - **Confirmed-before-Spent**: a same-block spend of a previously-
+///   unconfirmed output emits [`MonitorEvent::Confirmed`] before
+///   [`MonitorEvent::Spent`].
 /// - **The startup sweep is a gate; the sweep is the first leg of `events`**
 ///   (D-D): [`MonitorSession::startup_sweep`] performs no I/O — it arms the
 ///   one-shot gate; consuming events earlier is refused with
@@ -358,26 +313,6 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
         Ok(Box::pin(session_legs(
             core, fold, zero_match, checkpoint, live,
         )))
-    }
-}
-
-impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
-    fn capabilities(&self) -> &CapabilitySet {
-        Self::capabilities(self)
-    }
-
-    fn checkpoint(&self) -> (Height, BlockHash) {
-        Self::checkpoint(self)
-    }
-
-    fn startup_sweep(&mut self) -> Result<(), ChainError> {
-        Self::startup_sweep(self)
-    }
-
-    fn events(
-        &mut self,
-    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
-        Self::events(self)
     }
 }
 
