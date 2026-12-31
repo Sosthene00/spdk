@@ -944,8 +944,7 @@ mod tests {
     use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
     use futures::StreamExt as _;
     use spdk_core::monitor::{
-        BackendExtension, ChainError, ChainMonitor as _, ChainMonitorCore as _, MonitorEvent,
-        MonitorSession,
+        BackendExtension, ChainError, ChainMonitorCore as _, MonitorEvent, MonitorSession,
     };
 
     use super::{BindPoint, BlindbitMonitor, spender_unattested};
