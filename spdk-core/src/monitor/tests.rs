@@ -57,6 +57,13 @@ fn bundle(
     }
 }
 
+/// Empty pull-window bundles for `range` (each block carries no matches).
+fn empty_bundles(range: std::ops::RangeInclusive<u32>) -> Vec<Result<BlockDataBundle, ChainError>> {
+    range
+        .map(|h| Ok(bundle(h, u8::try_from(h).expect("fits u8"), Vec::new(), Vec::new())))
+        .collect()
+}
+
 /// Mock core whose pull stream reports the given facts in order.
 struct MockCore {
     caps: CapabilitySet,
@@ -347,7 +354,8 @@ fn live_source_events_are_extension_tagged_then_forwarded() {
         "CaughtUp + Extension fact + the fold's Confirmed + the commit's Checkpoint + the tick's Tip, got {events:?}"
     );
     assert_eq!(
-        events[0], MonitorEvent::CaughtUp,
+        events[0],
+        MonitorEvent::CaughtUp,
         "the completed (empty-window) pull sweep reports CaughtUp first"
     );
     assert_eq!(
@@ -470,11 +478,21 @@ fn session_sweeps_the_core_and_emits_confirmed_events() {
 
     let events = collect(&mut session);
 
-    // Block 100 is exactly 6 deep against the verified tip 105: it confirms,
-    // under its own hash, with the truthful D5 depth.
+    // Block 100 folded SHALLOW inside the sweep (the depth tip had not
+    // settled yet), so its mined fact surfaces first (CM-R8); the settle
+    // drains the Confirmed right behind it, under its own hash, with the
+    // truthful D5 depth against the verified tip.
     assert!(
         matches!(
             &events[0],
+            MonitorEvent::Unconfirmed { height, output }
+                if *height == 100 && output.block_hash == Some(blk100)
+        ),
+        "the shallow fold surfaces its mined fact (CM-R8), got {events:?}"
+    );
+    assert!(
+        matches!(
+            &events[1],
             MonitorEvent::Confirmed(output)
                 if output.txid == dummy_txid(1)
                     && output.block_hash == Some(blk100)
@@ -482,8 +500,8 @@ fn session_sweeps_the_core_and_emits_confirmed_events() {
         ),
         "the session sweep must emit the core's Confirmed, got {events:?}"
     );
-    // The block-105 discovery is shallow (1 conf): held in the depth buffer,
-    // never emitted by this leg.
+    // The block-105 discovery is shallow (1 conf): held in the depth buffer
+    // (its mined `Unconfirmed` fact surfaces; its `Confirmed` never does).
     assert!(
         events
             .iter()
@@ -538,14 +556,19 @@ fn session_pull_leg_emits_checkpoint_when_the_committed_pair_moves() {
 
     let events = collect(&mut session);
 
-    // The deep block 100 folds (Confirmed) and its commit moves the pair:
-    // the Checkpoint fact rides right after it.
+    // The shallow fold surfaces the mined fact first (CM-R8); the deep
+    // block 100 folds (Confirmed) and its commit moves the pair: the
+    // Checkpoint fact rides right after it.
     assert!(
-        matches!(&events[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
+        matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 100),
+        "the shallow fold surfaces its mined fact (CM-R8), got {events:?}"
+    );
+    assert!(
+        matches!(&events[1], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
         "the Confirmed fact of the deep block, got {events:?}"
     );
     assert_eq!(
-        events[1],
+        events[2],
         MonitorEvent::Checkpoint {
             height: Height::from_consensus(100).expect("valid"),
             block_hash: blk100,
@@ -563,14 +586,14 @@ fn session_pull_leg_emits_checkpoint_when_the_committed_pair_moves() {
     );
     // `Tip` stays the observed best-block fact; readiness closes the leg.
     assert_eq!(
-        events[2],
+        events[3],
         MonitorEvent::Tip {
             height: Height::from_consensus(105).expect("valid"),
             block_hash: BlockHash::from_byte_array([105; 32]),
         },
         "the pull leg still closes with the observed tip, got {events:?}"
     );
-    assert_eq!(events[3], MonitorEvent::CaughtUp);
+    assert_eq!(events[4], MonitorEvent::CaughtUp);
     assert_eq!(
         session.checkpoint(),
         (Height::from_consensus(100).expect("valid"), blk100),
@@ -738,7 +761,9 @@ fn session_birth_suspension_re_arms_after_the_sweep_reaches_the_tip() {
 
     let first = collect(&mut session);
     assert!(
-        first.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
+        first
+            .iter()
+            .all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
         "the birth sweep's empty history must not trip the suspended gate, got {first:?}"
     );
     let second = collect(&mut session);
@@ -805,7 +830,10 @@ fn session_pull_leg_zero_match_signal_resets_on_a_match() {
         "the reset keeps the leg clean: no graded fact, got {events:?}"
     );
     assert_eq!(
-        events.iter().filter(|e| matches!(e, MonitorEvent::Checkpoint { .. })).count(),
+        events
+            .iter()
+            .filter(|e| matches!(e, MonitorEvent::Checkpoint { .. }))
+            .count(),
         196,
         "every newly-deep height 1..=196 moved the committed pair and fired its Checkpoint fact, got {events:?}"
     );
@@ -815,15 +843,22 @@ fn session_pull_leg_zero_match_signal_resets_on_a_match() {
         .collect();
     assert_eq!(
         non_checkpoint.len(),
-        3,
-        "beside the Checkpoint facts: exactly the Confirmed, the pull leg's Tip and CaughtUp, got {non_checkpoint:?}"
+        4,
+        "beside the Checkpoint facts: exactly the mined Unconfirmed, the Confirmed, the pull leg's Tip and CaughtUp, got {non_checkpoint:?}"
     );
     assert!(
-        matches!(non_checkpoint[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
+        matches!(
+            non_checkpoint[0],
+            MonitorEvent::Unconfirmed { height: 101, .. }
+        ),
+        "the shallow fold surfaces its mined fact (CM-R8), got {non_checkpoint:?}"
+    );
+    assert!(
+        matches!(non_checkpoint[1], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
         "the matched output confirms, got {non_checkpoint:?}"
     );
     assert!(
-        matches!(non_checkpoint[2], MonitorEvent::CaughtUp),
+        matches!(non_checkpoint[3], MonitorEvent::CaughtUp),
         "the pull sweep completes with CaughtUp, got {non_checkpoint:?}"
     );
 }
@@ -897,7 +932,13 @@ impl ChainMonitorCore for TickingCore {
                 + '_,
         >,
     > {
-        let tip = self.tips.lock().expect("lock").drain(..1).next().unwrap_or(None);
+        let tip = self
+            .tips
+            .lock()
+            .expect("lock")
+            .drain(..1)
+            .next()
+            .unwrap_or(None);
         Box::pin(std::future::ready(Ok(tip)))
     }
 
@@ -958,12 +999,21 @@ fn session_tail_confirms_after_the_tip_re_attests() {
         TickingCore {
             caps: CapabilitySet::none(),
             tips: Mutex::new(vec![
-                Some((Height::from_consensus(10).expect("h10"), TickingCore::block_hash(10))),
-                Some((Height::from_consensus(14).expect("h14"), TickingCore::block_hash(14))),
+                Some((
+                    Height::from_consensus(10).expect("h10"),
+                    TickingCore::block_hash(10),
+                )),
+                Some((
+                    Height::from_consensus(14).expect("h14"),
+                    TickingCore::block_hash(14),
+                )),
             ]),
             batches: Mutex::new(vec![tick1, tick2]),
         },
-        (Height::from_consensus(0).expect("h0"), TickingCore::block_hash(0)),
+        (
+            Height::from_consensus(0).expect("h0"),
+            TickingCore::block_hash(0),
+        ),
     );
     session.startup_sweep().expect("sweep");
 
@@ -971,7 +1021,9 @@ fn session_tail_confirms_after_the_tip_re_attests() {
     // Confirmed; the checkpoint commits onto the deepest deep height (5).
     let events = collect(&mut session);
     assert!(
-        !events.iter().any(|e| matches!(e, MonitorEvent::Confirmed(_))),
+        !events
+            .iter()
+            .any(|e| matches!(e, MonitorEvent::Confirmed(_))),
         "a shallow tail stays held, got {events:?}"
     );
     assert_eq!(
@@ -1042,7 +1094,11 @@ fn session_re_pull_of_the_same_bundle_emits_each_fact_exactly_once() {
     // spend — 3 deep against the tip: the WHOLE bundle is held.
     let tick1: Vec<Result<BlockDataBundle, ChainError>> = (1..=10u32)
         .map(|h| {
-            let (outs, ins) = if h == 8 { matched() } else { (Vec::new(), Vec::new()) };
+            let (outs, ins) = if h == 8 {
+                matched()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             Ok(bundle(h, u8::try_from(h).expect("fits"), outs, ins))
         })
         .collect();
@@ -1050,7 +1106,11 @@ fn session_re_pull_of_the_same_bundle_emits_each_fact_exactly_once() {
     // identical block-8 bundle.
     let tick2: Vec<Result<BlockDataBundle, ChainError>> = (6..=14u32)
         .map(|h| {
-            let (outs, ins) = if h == 8 { matched() } else { (Vec::new(), Vec::new()) };
+            let (outs, ins) = if h == 8 {
+                matched()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             Ok(bundle(h, u8::try_from(h).expect("fits"), outs, ins))
         })
         .collect();
@@ -1058,12 +1118,21 @@ fn session_re_pull_of_the_same_bundle_emits_each_fact_exactly_once() {
         TickingCore {
             caps: CapabilitySet::none(),
             tips: Mutex::new(vec![
-                Some((Height::from_consensus(10).expect("h10"), TickingCore::block_hash(10))),
-                Some((Height::from_consensus(14).expect("h14"), TickingCore::block_hash(14))),
+                Some((
+                    Height::from_consensus(10).expect("h10"),
+                    TickingCore::block_hash(10),
+                )),
+                Some((
+                    Height::from_consensus(14).expect("h14"),
+                    TickingCore::block_hash(14),
+                )),
             ]),
             batches: Mutex::new(vec![tick1, tick2]),
         },
-        (Height::from_consensus(0).expect("h0"), TickingCore::block_hash(0)),
+        (
+            Height::from_consensus(0).expect("h0"),
+            TickingCore::block_hash(0),
+        ),
     );
     session.startup_sweep().expect("sweep");
 
@@ -1212,11 +1281,7 @@ fn pull_re_serve_of_a_live_held_height_completes_the_held_bundle() {
             }],
         )
     };
-    let empty = |range: std::ops::RangeInclusive<u32>| -> Vec<Result<BlockDataBundle, ChainError>> {
-        range
-            .map(|h| Ok(bundle(h, u8::try_from(h).expect("fits u8"), Vec::new(), Vec::new())))
-            .collect()
-    };
+    let empty = empty_bundles;
     // Tick 1: tip 15; the sweep serves 1..=15 (all empty). Tick 2: the
     // re-sweep re-serves the uncommitted window 11..=15.
     let tick1 = empty(1..=15);

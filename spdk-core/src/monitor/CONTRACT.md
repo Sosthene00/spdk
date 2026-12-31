@@ -82,8 +82,9 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    tip changes — so a quiet tick yields no facts on the long-lived stream.
    `Disconnected` ends the facade stream; the monitor never retries.
 9. **Reorg: deferred handling, reserved schema (D5).** Every event and every
-   `BlockDataBundle` carries `(block_hash, confirmation_depth)`; nothing is
-   confirmed until N deep is a consumer-side rule. Purge/invalidation paths
+   `BlockDataBundle` carries `(block_hash, confirmation_depth)`; a mined
+   discovery's `Confirmed` fact is gated at `CONFIRMATION_DEPTH` by the
+   shared fold (rule 13), never by the consumer. Purge/invalidation paths
    for owned-output rows are defined before data accumulates (G2/G3).
 10. **Extension facts ride the unified surface (D1).** `MonitorEvent::Extension`
    tags the provenance of the events that follow it — until the next
@@ -127,3 +128,24 @@ where noted). Backends conform in cards G2/G3; this layer pins the contract.
    are unchanged: the facade adds the fact at its stream boundary, and the
    events-only consumer API has NO `capabilities()` getter — capabilities
    arrive ONLY as this opening fact.
+
+13. **CONFIRMATION_DEPTH is a confirmation threshold, never a scan horizon
+    and never a reorg assumption (CM-R8 owner ruling 2026-12-31).** Scanning
+    ALWAYS reaches the verified tip — depth never truncates the pull leg
+    (`checkpoint+1..=verified_tip`, rule 3). Depth gates only WHEN a mined
+    discovery's `Confirmed` fact releases: a shallow MINED discovery
+    surfaces immediately as `MonitorEvent::Unconfirmed` carrying
+    `(height, block_hash)` — a hash-attested mined fact, distinct from the
+    height-0 mempool shape of rule 6 (`block_hash: None`, depth 0, height 0)
+    — and converts to `Confirmed` at depth through the fold's EXISTING
+    depth buffer (`pending_confirms`/`drain_deep`); no second state machine.
+    The wallet can therefore show a 1-confirmation mined payment instead of
+    it being invisible until it graduates. **Spendability is consumer policy
+    (D6):** the monitor reports facts, the wallet decides what to spend on;
+    `Unconfirmed` is informational. **Depth delays the `Confirmed` fact; it
+    does not certify finality beyond it.** A reorg deeper than
+    `CONFIRMATION_DEPTH` is handled by the EXISTING mechanism, not by the
+    threshold: `observed_blocks` hash-continuity validation + `owned_rows`
+    purge on discontinuity + re-sweep from the checkpoint (pull is truth,
+    rules 5/9). The `confirm_depth` knob (CM-R6) tunes the threshold only —
+    it changes nothing about the scan horizon or reorg handling.

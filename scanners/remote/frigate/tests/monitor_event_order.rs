@@ -247,7 +247,7 @@ async fn t2m_unconfirmed_then_confirmed_when_tx_confirms_during_subscribe() {
     let unconfirmed_pos = events
         .iter()
         .position(|event| {
-            matches!(event, MonitorEvent::Unconfirmed(output) if output.txid == funding_txid)
+            matches!(event, MonitorEvent::Unconfirmed { output, .. } if output.txid == funding_txid)
         })
         .unwrap_or_else(|| {
             panic!("Unconfirmed for funding tx {funding_txid} never reported; events: {events:#?}")

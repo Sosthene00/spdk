@@ -10,9 +10,11 @@ use crate::scanner::DiscoveredOutput;
 
 /// An owned silent-payment output discovery.
 ///
-/// `block_hash` is `None` exactly for mempool (height-0) candidates; such
-/// events are candidates only — they never move the checkpoint and never
-/// count as confirmations (shared contract).
+/// `block_hash` is `None` exactly for mempool (height-0) candidates on an
+/// [`MonitorEvent::Unconfirmed`] event; such events are candidates only —
+/// they never move the checkpoint and never count as confirmations (shared
+/// contract). On an `Unconfirmed` event a shallow MINED discovery carries
+/// `Some` (CM-R8: a hash-attested mined fact, not yet spendable).
 ///
 /// D-C (WI-1): the event carries the SPENDABLE output — see [`OutputEvent::spend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,10 +93,27 @@ pub enum BackendExtension {
 /// [`crate::monitor::core::ChainMonitor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorEvent {
-    /// A mempool (height-0) discovery. Candidate only: never a checkpoint,
-    /// never a confirmation. Only emitted when the backend declares
-    /// [`crate::monitor::capability::Capability::MempoolLeg`].
-    Unconfirmed(OutputEvent),
+    /// A discovery that is known but not yet confirmed (CM-R8 owner ruling
+    /// 2026-12-31). Two shapes:
+    ///
+    /// - **Mempool (height-0) candidate**: `output.block_hash` is `None`,
+    ///   `output.confirmation_depth == 0`, `height == 0`. Candidate only:
+    ///   never a checkpoint, never a confirmation. Only emitted when the
+    ///   backend declares
+    ///   [`crate::monitor::capability::Capability::MempoolLeg`].
+    /// - **Shallow mined discovery**: `output.block_hash` is `Some` and
+    ///   `height` is the confirming height — a hash-attested MINED fact,
+    ///   distinct from the mempool case, not yet spendable. It converts to
+    ///   [`MonitorEvent::Confirmed`] at the confirmation depth through the
+    ///   fold's existing depth buffer (`pending_confirms`/`drain_deep`).
+    ///   Spendability is consumer policy (D6): this event is informational.
+    Unconfirmed {
+        /// The discovered output, spend material included (WI-1/D-C).
+        output: OutputEvent,
+        /// Height of the mined confirming block; `0` marks the mempool
+        /// sentinel.
+        height: u32,
+    },
     /// An owned output reached confirmation depth in block `block_hash`.
     /// Emitted strictly before any [`MonitorEvent::Spent`] of the same
     /// output in the same block (Confirmed-before-Spent).

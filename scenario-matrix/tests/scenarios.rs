@@ -1375,7 +1375,12 @@ async fn s15_depth_buffer_holds_shallow_confirmations_until_deep() {
                 .expect("stream ended while holding");
             if !matches!(
                 event,
-                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+                MonitorEvent::Extension(_)
+                    | MonitorEvent::Tip { .. }
+                    | MonitorEvent::CaughtUp
+                    // CM-R8: a held shallow discovery surfaces its mined fact
+                    // while held; the CONFIRMED fact must still not flow.
+                    | MonitorEvent::Unconfirmed { .. }
             ) {
                 break event;
             }
@@ -1557,7 +1562,7 @@ async fn s16_shallow_output_spend_never_precedes_confirmed() {
     let confirmed = loop {
         let event = next_stream_event(&mut events).await;
         match event {
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Unconfirmed { .. } => {}
             MonitorEvent::CaughtUp => seen_caught_up = true,
             MonitorEvent::Confirmed(confirmed) => {
                 assert!(
@@ -1676,6 +1681,18 @@ async fn s15b_caught_up_wallet_confirms_from_the_connect_tip_on_a_quiet_chain() 
         panic!("expected the connect-tip fact, got {tip:?}");
     };
     assert_eq!(tip_height.to_consensus_u32(), 10, "the connect tip is 10");
+    // CM-R8: the payment folded SHALLOW inside the sweep (the depth tip had
+    // not settled yet), so its mined fact surfaces before the settle drains
+    // it Confirmed.
+    let unconfirmed = next_stream_event(&mut events).await;
+    assert!(
+        matches!(
+            &unconfirmed,
+            MonitorEvent::Unconfirmed { height, output }
+                if *height == 5 && output.block_hash == Some(headers[4].block_hash())
+        ),
+        "the shallow-folded payment surfaces its mined fact, got {unconfirmed:?}"
+    );
     let caught = next_stream_event(&mut events).await;
     assert!(
         matches!(caught, MonitorEvent::CaughtUp),
@@ -1809,7 +1826,12 @@ async fn s16b_deep_live_header_releases_the_held_spent_without_a_resweep() {
                 .expect("stream ended while holding");
             if !matches!(
                 event,
-                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+                MonitorEvent::Extension(_)
+                    | MonitorEvent::Tip { .. }
+                    | MonitorEvent::CaughtUp
+                    // CM-R8: a held shallow discovery surfaces its mined fact
+                    // while held; the CONFIRMED fact must still not flow.
+                    | MonitorEvent::Unconfirmed { .. }
             ) {
                 break event;
             }
@@ -2064,7 +2086,12 @@ async fn s17_quiet_wallet_checkpoint_advances_on_headers_and_reconnect_resweeps_
                 .expect("stream ended");
             if !matches!(
                 event,
-                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+                MonitorEvent::Extension(_)
+                    | MonitorEvent::Tip { .. }
+                    | MonitorEvent::CaughtUp
+                    // CM-R8: a held shallow discovery surfaces its mined fact
+                    // while held; the CONFIRMED fact must still not flow.
+                    | MonitorEvent::Unconfirmed { .. }
             ) {
                 break event;
             }
@@ -2161,7 +2188,12 @@ async fn s18_header_reorg_same_height_different_hash_invalidates_and_rederives()
                 .expect("stream ended while holding");
             if !matches!(
                 event,
-                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp
+                MonitorEvent::Extension(_)
+                    | MonitorEvent::Tip { .. }
+                    | MonitorEvent::CaughtUp
+                    // CM-R8: a held shallow discovery surfaces its mined fact
+                    // while held; the CONFIRMED fact must still not flow.
+                    | MonitorEvent::Unconfirmed { .. }
             ) {
                 break event;
             }
@@ -2209,7 +2241,7 @@ async fn s18_header_reorg_same_height_different_hash_invalidates_and_rederives()
     let confirmed = loop {
         let event = next_stream_event(&mut events).await;
         match event {
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Unconfirmed { .. } => {}
             MonitorEvent::CaughtUp => caught_up = true,
             MonitorEvent::Confirmed(confirmed) => {
                 assert!(
@@ -2814,7 +2846,10 @@ async fn s5b_blindbit_session_flavor_routing_pull_index_live_cut_through() {
                     tips.push((height, block_hash));
                 }
                 Ok(Some(
-                    MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. },
+                    MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. }
+                    // CM-R8: the re-swept window's shallow fold surfaces its
+                    // mined fact before the settle drains it Confirmed.
+                    | MonitorEvent::Unconfirmed { .. },
                 )) => {}
                 Ok(Some(other)) => panic!("unexpected event on the live tick, got {other:?}"),
                 Ok(None) => break,
@@ -2990,7 +3025,10 @@ async fn s7b_blindbit_session_tail_confirms_on_the_same_session() {
                     tips.push((height, block_hash));
                 }
                 Ok(Some(
-                    MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. },
+                    MonitorEvent::Extension(_) | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. }
+                    // CM-R8: the re-swept window's shallow fold surfaces its
+                    // mined fact before the settle drains it Confirmed.
+                    | MonitorEvent::Unconfirmed { .. },
                 )) => {}
                 Ok(Some(other)) => panic!("unexpected event on the advance tick, got {other:?}"),
                 Ok(None) => break,
@@ -3301,7 +3339,7 @@ async fn s8_height_0_mempool_rows_never_confirm_on_the_monitor() {
     let mut caught_up = false;
     loop {
         match next_stream_event(&mut events).await {
-            MonitorEvent::Unconfirmed(_) => saw_candidate = true,
+            MonitorEvent::Unconfirmed { .. } => saw_candidate = true,
             MonitorEvent::Confirmed(_) => {
                 panic!("height-0 mempool rows must not produce Confirmed events");
             }
@@ -3643,7 +3681,7 @@ async fn s16c_deep_output_shallow_spend_held_until_the_spend_block_deepens() {
     let confirmed = loop {
         let event = next_stream_event(&mut events).await;
         match event {
-            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } | MonitorEvent::Unconfirmed { .. } => {}
             MonitorEvent::CaughtUp => seen_caught_up = true,
             MonitorEvent::Confirmed(confirmed) => {
                 assert!(

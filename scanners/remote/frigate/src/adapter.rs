@@ -1739,7 +1739,10 @@ mod tests {
         // confirms it, so the spend is gated on its OWN block only (F5).
         let held = adapter
             .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
-        assert!(held.is_empty(), "the discovery is 1 deep — held");
+        assert!(
+            matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 6),
+            "held, but the mined fact surfaces (CM-R8), got {held:?}"
+        );
         let confirmed = adapter.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
         assert_eq!(
             confirmed.len(),
@@ -1970,6 +1973,51 @@ mod tests {
         assert_eq!(adapter.checkpoint(), (h(6), hash(6)));
     }
 
+    /// CM-R8: a shallow MINED discovery surfaces immediately as `Unconfirmed`
+    /// carrying `(height, block_hash)` — a hash-attested mined fact, not yet
+    /// spendable — and converts to `Confirmed` at depth through the fold's
+    /// existing depth buffer. The height-0 mempool shape is unchanged.
+    #[test]
+    fn cm_r8_shallow_mined_discovery_surfaces_unconfirmed_then_confirmed() {
+        let mut adapter = FrigateAdapter::new((h(5), hash(5))).with_confirm_depth(2);
+        let held = adapter
+            .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        assert_eq!(
+            held.len(), 1,
+            "the shallow mined fact surfaces immediately, got {held:?}"
+        );
+        match &held[0] {
+            MonitorEvent::Unconfirmed { output, height } => {
+                assert_eq!(*height, 6, "the mined fact carries its confirming height");
+                assert_eq!(output.txid, txid(1));
+                assert_eq!(
+                    output.block_hash,
+                    Some(hash(6)),
+                    "hash-attested, unlike the mempool case"
+                );
+                assert_eq!(output.confirmation_depth, 1, "truthful depth at fold time");
+                assert_eq!(output.spend, Some(discovered()), "spend material rides along");
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(
+            adapter.checkpoint(),
+            (h(5), hash(5)),
+            "a shallow height never commits"
+        );
+
+        // The next observed block makes it deep: the existing drain converts.
+        let confirmed = adapter.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert!(
+            matches!(
+                &confirmed[0],
+                MonitorEvent::Confirmed(output)
+                    if output.txid == txid(1) && output.block_hash == Some(hash(6))
+            ),
+            "the held discovery converts to Confirmed at depth, got {confirmed:?}"
+        );
+    }
+
     /// Height-0 confinement (D2): mempool discoveries are candidates ONLY —
     /// Unconfirmed events, never checkpoints, never confirmations — and the
     /// unconfirmed→confirmed conversion happens exclusively in a history
@@ -1985,10 +2033,11 @@ mod tests {
         ));
         assert_eq!(events.len(), 1, "duplicate candidate deduped");
         match &events[0] {
-            MonitorEvent::Unconfirmed(output) => {
+            MonitorEvent::Unconfirmed { output, height } => {
                 assert_eq!(output.txid, txid(1));
                 assert_eq!(output.block_hash, None);
                 assert_eq!(output.confirmation_depth, 0);
+                assert_eq!(*height, 0, "the mempool sentinel keeps height 0");
             }
             other => panic!("expected Unconfirmed, got {other:?}"),
         }
@@ -2251,8 +2300,8 @@ mod tests {
             vec![(txid(1), 0, discovered())],
         ));
         assert!(
-            events.is_empty(),
-            "shallow discovery must be held, got {events:?}"
+            matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 100),
+            "held, but the mined fact surfaces (CM-R8), got {events:?}"
         );
         assert_eq!(
             adapter.checkpoint(),
@@ -2286,8 +2335,8 @@ mod tests {
         ));
         assert_eq!(
             events.len(),
-            2,
-            "the now-deep discovery confirms and its commit fires the Checkpoint fact, got {events:?}"
+            3,
+            "the now-deep discovery confirms + its commit Checkpoint + the shallow tip-block's mined fact (CM-R8), got {events:?}"
         );
         match &events[0] {
             MonitorEvent::Confirmed(output) => {
@@ -2301,6 +2350,10 @@ mod tests {
             }
             other => panic!("expected Confirmed, got {other:?}"),
         }
+        assert!(
+            matches!(&events[2], MonitorEvent::Unconfirmed { height, .. } if *height == 105),
+            "the shallow tip-block discovery surfaces its mined fact (CM-R8), got {events:?}"
+        );
         assert_eq!(
             adapter.checkpoint(),
             (h(100), hash(100)),
@@ -2314,7 +2367,10 @@ mod tests {
             Some(hash(105)),
             vec![(txid(2), 0, discovered())],
         ));
-        assert!(events.is_empty(), "tip-block discovery stays held");
+        assert!(
+            events.is_empty(),
+            "the re-delivered shallow tip-block discovery dedupes away (its Unconfirmed already surfaced), got {events:?}"
+        );
     }
 
     /// D5 on the block-bundle fold: a shallow bundle is held WHOLE (its
@@ -2340,11 +2396,10 @@ mod tests {
             }],
             confirmation_depth: 1,
         };
+        let held_bundle = adapter.on_confirmed_block(&blk100, &[], DeliveryLeg::Pull);
         assert!(
-            adapter
-                .on_confirmed_block(&blk100, &[], DeliveryLeg::Pull)
-                .is_empty(),
-            "shallow bundle held whole"
+            matches!(&held_bundle[0], MonitorEvent::Unconfirmed { height, .. } if *height == 100),
+            "the shallow bundle is held whole, but its mined fact surfaces (CM-R8), got {held_bundle:?}"
         );
         assert!(
             adapter.owned_rows().is_empty(),
@@ -2394,15 +2449,12 @@ mod tests {
     fn reorg_drops_held_shallow_discoveries() {
         let mut adapter = FrigateAdapter::new((h(5), hash(5)));
 
-        // Shallow at tip 6: held.
+        // Shallow at tip 6: held — the mined fact surfaces (CM-R8).
+        let held = adapter
+            .on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
         assert!(
-            adapter
-                .on_sweep_discovery(&discovery(
-                    6,
-                    Some(hash(6)),
-                    vec![(txid(1), 0, discovered())]
-                ))
-                .is_empty()
+            matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 6),
+            "held, but the mined fact surfaces (CM-R8), got {held:?}"
         );
 
         // Same height, different hash: the reorg forked at 6 — the held
@@ -2459,15 +2511,12 @@ mod tests {
     #[test]
     fn reorg_rolls_back_the_depth_tip_no_confirms_against_a_dead_tip() {
         let mut adapter = FrigateAdapter::new((h(5), hash(5)));
-        // Held at the live tip (1 conf < 6).
+        // Held at the live tip (1 conf < 6); the mined fact surfaces (CM-R8).
+        let held = adapter
+            .on_sweep_discovery(&discovery(11, Some(hash(11)), vec![(txid(1), 0, discovered())]));
         assert!(
-            adapter
-                .on_sweep_discovery(&discovery(
-                    11,
-                    Some(hash(11)),
-                    vec![(txid(1), 0, discovered())]
-                ))
-                .is_empty()
+            matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 11),
+            "held, but the mined fact surfaces (CM-R8), got {held:?}"
         );
         // Tip candidates record the observed chain (12 becomes the fork anchor).
         assert!(
@@ -2508,8 +2557,8 @@ mod tests {
             vec![(txid(2), 0, discovered())],
         ));
         assert!(
-            events.is_empty(),
-            "post-fork discovery is held against the surviving chain, got {events:?}"
+            matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 12),
+            "post-fork discovery is held against the surviving chain, but its mined fact surfaces (CM-R8), got {events:?}"
         );
         // It confirms only once the NEW chain makes it deep.
         let events = adapter.on_sweep_discovery(&discovery(17, Some(hash(57)), vec![]));
@@ -2550,15 +2599,11 @@ mod tests {
                 parent_hash: hash(9),
             })
             .expect("honest tip observation");
+        let held = adapter
+            .on_sweep_discovery(&discovery(9, Some(hash(9)), vec![(txid(1), 0, discovered())]));
         assert!(
-            adapter
-                .on_sweep_discovery(&discovery(
-                    9,
-                    Some(hash(9)),
-                    vec![(txid(1), 0, discovered())]
-                ))
-                .is_empty(),
-            "a 2-conf discovery is held inside the depth buffer"
+            matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 9),
+            "a 2-conf discovery is held inside the depth buffer, but its mined fact surfaces (CM-R8), got {held:?}"
         );
 
         // The spend is confirmed at the tip (height 10, 1 conf). The OUTPUT

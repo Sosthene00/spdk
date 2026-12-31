@@ -131,8 +131,8 @@ fn pin_depth_buffer_drain_carries_spend_material() {
         vec![(txid(1), 0, discovered())],
     ));
     assert!(
-        held.is_empty(),
-        "the 1-deep discovery is held in the depth buffer, got {held:?}"
+        matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 6),
+        "the 1-deep discovery is held in the depth buffer, but its mined fact surfaces (CM-R8), got {held:?}"
     );
     // The next sweep at a deeper height makes the held block deep: the
     // drain releases it as a Confirmed.
@@ -155,7 +155,7 @@ fn pin_wi4_candidate_confirmation_carries_spend_material() {
     let candidates =
         fold.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0, discovered())]));
     assert!(
-        matches!(candidates.first(), Some(MonitorEvent::Unconfirmed(_))),
+        matches!(candidates.first(), Some(MonitorEvent::Unconfirmed { .. })),
         "the height-0 batch registers the mempool candidate, got {candidates:?}"
     );
     let events = fold.on_candidate_confirmation(txid(1), 6, hash(6));
@@ -177,7 +177,7 @@ fn pin_wi4_held_candidate_conversion_drains_with_spend_material() {
     let candidates =
         fold.on_sweep_discovery(&discovery(0, None, vec![(txid(1), 0, discovered())]));
     assert!(
-        matches!(candidates.first(), Some(MonitorEvent::Unconfirmed(_))),
+        matches!(candidates.first(), Some(MonitorEvent::Unconfirmed { .. })),
         "the height-0 batch registers the mempool candidate, got {candidates:?}"
     );
     // The conversion at 6 is 1 deep: held inside the depth buffer.

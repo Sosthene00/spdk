@@ -92,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
             // The stream is self-describing: the FIRST fact carries the
             // backend's real declared capability set.
             MonitorEvent::Capabilities(caps) => println!("capabilities: {caps:?}"),
-            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed(_) => {}
+            MonitorEvent::Extension(_) | MonitorEvent::Unconfirmed { .. } => {}
             MonitorEvent::Tip { height, .. } => println!("tip: {height}"),
             MonitorEvent::Checkpoint { height, block_hash } => {
                 // The persisted resume point: a real wallet stores this

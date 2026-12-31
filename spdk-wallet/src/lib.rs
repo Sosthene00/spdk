@@ -72,7 +72,7 @@
 //!             // Persist the outpoint; `output.spend` carries the spendable
 //!             // material (TxOut + tweak scalar + optional label).
 //!         }
-//!         MonitorEvent::Unconfirmed(_) | MonitorEvent::Spent(_) => {}
+//!         MonitorEvent::Unconfirmed { .. } | MonitorEvent::Spent(_) => {}
 //!         MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp | MonitorEvent::Extension(_) => {}
 //!         MonitorEvent::Checkpoint { height, block_hash } => {
 //!             // Persist the committed resume pair; pass the pair back into

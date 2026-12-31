@@ -167,7 +167,10 @@ mod blindbit_variant {
                 MonitorEvent::Capabilities(_)
                 | MonitorEvent::Extension(_)
                 | MonitorEvent::Tip { .. }
-                | MonitorEvent::Checkpoint { .. } => {}
+                | MonitorEvent::Checkpoint { .. }
+                // CM-R8: a shallow-folded payment surfaces its mined fact
+                // before the settle drains it Confirmed.
+                | MonitorEvent::Unconfirmed { .. } => {}
                 other => panic!("unexpected catch-up fact: {other:?}"),
             }
         }
@@ -1138,7 +1141,11 @@ mod blindbit_events_only {
                 MonitorEvent::Checkpoint { height, block_hash } => {
                     checkpoint = Some((height, block_hash));
                 }
-                MonitorEvent::Extension(_) | MonitorEvent::Tip { .. } => {}
+                MonitorEvent::Extension(_)
+                | MonitorEvent::Tip { .. }
+                // CM-R8: the shallow mined payment surfaces its Unconfirmed
+                // fact on catch-up before its Confirmed drains at depth.
+                | MonitorEvent::Unconfirmed { .. } => {}
                 other => panic!("unexpected catch-up fact: {other:?}"),
             }
         }
@@ -1184,7 +1191,10 @@ mod blindbit_events_only {
                 MonitorEvent::Capabilities(_)
                 | MonitorEvent::Extension(_)
                 | MonitorEvent::Tip { .. }
-                | MonitorEvent::Confirmed(_) => {}
+                | MonitorEvent::Confirmed(_)
+                // CM-R8: the shallow mined payment's mined fact precedes its
+                // Confirmed on the first run.
+                | MonitorEvent::Unconfirmed { .. } => {}
                 other => panic!("unexpected first-run fact: {other:?}"),
             }
         }

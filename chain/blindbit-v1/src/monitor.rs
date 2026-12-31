@@ -2252,8 +2252,8 @@ mod tests {
             block_hash,
             confirmation_depth,
             spend,
-        } = match &events[0] {
-            MonitorEvent::Confirmed(out) => out,
+        } = match events.iter().find(|event| matches!(event, MonitorEvent::Confirmed(_))) {
+            Some(MonitorEvent::Confirmed(out)) => out,
             other => panic!("expected the delta Confirmed, got {other:?}"),
         };
         assert_eq!((*txid, *vout), (Txid::from_byte_array([0xaa; 32]), 0));
@@ -2342,37 +2342,53 @@ mod tests {
             ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
         ]);
 
-        // Tick 2 (advance): the re-swept Confirmed, then the pull leg's D-E
-        // stream facts (CM-FIX grok F9 residual: pull Tip + CaughtUp), then
-        // the live leg's Extension tag and the new tip fact.
+        // Tick 2 (advance): block 901 folds SHALLOW (the sweep's depth tip
+        // has not settled yet), so its mined fact surfaces first as
+        // `Unconfirmed` under its own hash (CM-R8); the settle makes it 6
+        // deep and the drain releases the `Confirmed`, then the pull leg's
+        // D-E stream facts (CM-FIX grok F9 residual: pull Tip + CaughtUp),
+        // then the live leg's Extension tag and the new tip fact.
         let stream = session.events().expect("events after advance");
         let events: Vec<_> = block_on(stream.collect::<Vec<_>>());
         assert_eq!(
             events.len(),
-            6,
-            "Confirmed + the commit Checkpoint (901, not 900/906) + pull Tip + CaughtUp + Extension + Tip, got {events:?}"
+            7,
+            "Unconfirmed + Confirmed + the commit Checkpoint (901, not 900/906) + pull Tip + CaughtUp + Extension + Tip, got {events:?}"
+        );
+        assert!(
+            matches!(
+                &events[0],
+                MonitorEvent::Unconfirmed { output, height }
+                    if *height == 901 && output.block_hash == Some(hash_a)
+            ) && matches!(
+                &events[1],
+                MonitorEvent::Confirmed(o)
+                    if o.block_hash == Some(hash_a) && o.confirmation_depth == 6
+            ),
+            "the shallow-folded mined payment surfaces Unconfirmed first (CM-R8), \
+             then the settle drains it Confirmed at depth 6, got {events:?}"
         );
         assert_eq!(
-            events[1],
+            events[2],
             MonitorEvent::Checkpoint { height: height(901), block_hash: hash_a },
             "the settle commits the deepest deep height 901 at tip 906/depth 6, got {events:?}"
         );
         assert!(
-            matches!(&events[2], MonitorEvent::Tip { height, .. } if *height == h906()),
+            matches!(&events[3], MonitorEvent::Tip { height, .. } if *height == h906()),
             "the pull leg reports the re-swept window's tip, got {events:?}"
         );
         assert!(
-            matches!(&events[3], MonitorEvent::CaughtUp),
+            matches!(&events[4], MonitorEvent::CaughtUp),
             "the re-sweep completes with CaughtUp, got {events:?}"
         );
         assert_delta_confirmed(&events, hash_a, &output_key);
         assert_eq!(
-            events[4],
+            events[5],
             MonitorEvent::Extension(BackendExtension::Blindbit { cut_through: true }),
             "the live leg opens with the session's cut-through tag"
         );
         assert_eq!(
-            events[5],
+            events[6],
             MonitorEvent::Tip { height: height(906), block_hash: hash_b },
             "the advance reports the new tip after its drain"
         );

@@ -520,14 +520,56 @@ impl MonitorFold {
         });
     }
 
+    /// D5 depth-buffer hold with the CM-R8 mined-fact surfacing: a shallow
+    /// discovery is held inside the buffer — nothing is committed (no row,
+    /// no dedup memo, no checkpoint); a later fold or re-sweep confirms it
+    /// under this same hash once it is deep, the spend material riding the
+    /// buffer (WI-1/D-C). The MINED fact still surfaces immediately — an
+    /// `Unconfirmed` carrying `(height, block_hash)`, hash-attested and
+    /// distinct from the height-0 mempool shape — exactly once per delivery
+    /// of a not-yet-held output.
+    fn hold_shallow_output(
+        &mut self,
+        txid: Txid,
+        vout: u32,
+        output: &DiscoveredOutput,
+        block_hash: BlockHash,
+        height: u32,
+        events: &mut Vec<MonitorEvent>,
+    ) {
+        if self.output_held(&(txid, vout)) {
+            return;
+        }
+        self.pending_confirms.push(PendingConfirm {
+            txid,
+            vout,
+            block_hash,
+            height,
+            output: output.clone(),
+        });
+        events.push(MonitorEvent::Unconfirmed {
+            output: OutputEvent {
+                txid,
+                vout,
+                block_hash: Some(block_hash),
+                confirmation_depth: self.depth_of(height),
+                spend: Some(output.clone()),
+            },
+            height,
+        });
+    }
+
     /// Fold one history-sweep discovery batch (the startup sweep, a reconnect
     /// re-sweep, or a live silent-payments history delta — all are the
     /// backend's history-sweep surface, the only place an unconfirmed
     /// candidate may convert to a confirmation, CONTRACT rule 2).
     ///
     /// Height-0 batches emit [`MonitorEvent::Unconfirmed`] candidates only:
-    /// never checkpoints, never confirmations (D2). Confirmed batches emit
-    /// [`MonitorEvent::Confirmed`]; a confirmed height without a
+    /// never checkpoints, never confirmations (D2). A shallow MINED batch is
+    /// held inside the depth buffer but still surfaces its mined facts as
+    /// [`MonitorEvent::Unconfirmed`] events carrying `(height, block_hash)`
+    /// (CM-R8); the `Confirmed` fact itself waits for depth. Confirmed
+    /// batches emit [`MonitorEvent::Confirmed`]; a confirmed height without a
     /// backend-attested hash reports a [`ChainError::SweepFailed`] fact and
     /// emits nothing for it (a confirmation without a hash can never commit,
     /// D3/D4). Discoveries below the checkpoint are already reflected in it
@@ -540,13 +582,16 @@ impl MonitorFold {
                     self.unconfirmed.push((*txid, *vout));
                     self.unconfirmed_material
                         .insert((*txid, *vout), output.clone());
-                    events.push(MonitorEvent::Unconfirmed(OutputEvent {
-                        txid: *txid,
-                        vout: *vout,
-                        block_hash: None,
-                        confirmation_depth: 0,
-                        spend: Some(output.clone()),
-                    }));
+                    events.push(MonitorEvent::Unconfirmed {
+                        output: OutputEvent {
+                            txid: *txid,
+                            vout: *vout,
+                            block_hash: None,
+                            confirmation_depth: 0,
+                            spend: Some(output.clone()),
+                        },
+                        height: 0,
+                    });
                 }
             }
             return events;
@@ -598,24 +643,14 @@ impl MonitorFold {
         let depth = self.depth_of(discovery.height);
         for (txid, vout, output) in &discovery.outputs {
             if !self.confirms(discovery.height) {
-                // D5: held inside the depth buffer — nothing is committed
-                // (no event, no row, no dedup memo, no checkpoint); a later
-                // fold or re-sweep confirms it under this same hash once it
-                // is deep. The spend material rides the buffer (WI-1/D-C).
-                if !self.confirmed_seen.contains(&(*txid, *vout))
-                    && !self
-                        .pending_confirms
-                        .iter()
-                        .any(|pending| pending.txid == *txid && pending.vout == *vout)
-                {
-                    self.pending_confirms.push(PendingConfirm {
-                        txid: *txid,
-                        vout: *vout,
-                        block_hash,
-                        height: discovery.height,
-                        output: output.clone(),
-                    });
-                }
+                self.hold_shallow_output(
+                    *txid,
+                    *vout,
+                    output,
+                    block_hash,
+                    discovery.height,
+                    &mut events,
+                );
                 continue;
             }
             if !self.confirmed_seen.insert((*txid, *vout)) {
@@ -741,6 +776,25 @@ impl MonitorFold {
         if self.confirms(block.height.to_consensus_u32()) {
             events.extend(self.fold_block(block, spends));
         } else {
+            // CM-R8: the mined facts of a held bundle surface immediately —
+            // one `Unconfirmed` per matched output (hash-attested, not yet
+            // spendable); the `Confirmed`/`Spent` facts themselves still
+            // drain at depth, whole, in hold order.
+            for matched in &block.matched_outputs {
+                if !self.output_held(&(matched.txid, matched.vout)) {
+                    events.push(MonitorEvent::Unconfirmed {
+                        output: OutputEvent {
+                            txid: matched.txid,
+                            vout: matched.vout,
+                            block_hash: Some(block.block_hash),
+                            confirmation_depth: self
+                                .depth_of(block.height.to_consensus_u32()),
+                            spend: matched.spend.clone(),
+                        },
+                        height: block.height.to_consensus_u32(),
+                    });
+                }
+            }
             self.pending_blocks.push((block.clone(), spends.to_vec()));
         }
         // D-G: spends held behind this fold's confirmations release now,
@@ -1086,7 +1140,7 @@ mod tests {
     use bitcoin::{BlockHash, OutPoint, Txid};
 
     use super::{BlockLink, MonitorFold, SweepDiscovery};
-    use crate::monitor::{MonitorEvent, OutputEvent, SpendEvent};
+    use crate::monitor::{BlockDataBundle, MonitorEvent, OutputEvent, SpendEvent};
     use crate::scanner::DiscoveredOutput;
 
     fn hash(byte: u8) -> BlockHash {
@@ -1177,7 +1231,10 @@ mod tests {
             Some(hash(6)),
             vec![(txid(1), 0, discovered())],
         ));
-        assert!(held.is_empty(), "the discovery is 1 deep — held");
+        assert!(
+            matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 6),
+            "the shallow discovery is held but its mined fact surfaces (CM-R8), got {held:?}"
+        );
         let confirmed = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
         assert_eq!(
             confirmed,
@@ -1332,7 +1389,10 @@ mod tests {
             Some(hash(6)),
             vec![(txid(1), 0, discovered())],
         ));
-        assert!(held.is_empty(), "the discovery is 1 deep — held");
+        assert!(
+            matches!(&held[0], MonitorEvent::Unconfirmed { height, .. } if *height == 6),
+            "the shallow discovery is held but its mined fact surfaces (CM-R8), got {held:?}"
+        );
         let confirmed = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
         assert_eq!(
             confirmed.len(),
@@ -1409,7 +1469,10 @@ mod tests {
         // Block 100 folds with the observed tip at 100: 1 conf < 6 → held.
         let events =
             fold.on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
-        assert!(events.is_empty(), "shallow discovery must be held, got {events:?}");
+        assert!(
+            matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 100),
+            "held but the mined fact surfaces (CM-R8), got {events:?}"
+        );
         assert_eq!(
             fold.checkpoint(),
             (h(0), hash(0)),
@@ -1448,6 +1511,171 @@ mod tests {
             fold.checkpoint(),
             (h(100), hash(100)),
             "checkpoint = deepest deep block, never the shallow tip"
+        );
+    }
+
+    /// CM-R8: a shallow MINED discovery surfaces immediately as
+    /// `Unconfirmed` carrying `(height, block_hash)` — a hash-attested mined
+    /// fact, not yet spendable — and converts to `Confirmed` at depth through
+    /// the EXISTING depth-buffer path (`pending_confirms`/`drain_deep`). The
+    /// height-0 mempool shape is unchanged (rule 6).
+    #[test]
+    fn cm_r8_shallow_mined_discovery_surfaces_unconfirmed_then_confirmed() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(2);
+
+        // Block 6 folds with the observed tip at 6: 1 conf < 2 → held, but
+        // the mined fact surfaces NOW, under its own hash.
+        let events =
+            fold.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        assert_eq!(
+            events.len(), 1,
+            "the shallow mined discovery surfaces immediately, got {events:?}"
+        );
+        match &events[0] {
+            MonitorEvent::Unconfirmed { output, height } => {
+                assert_eq!(*height, 6, "the mined fact carries its confirming height");
+                assert_eq!(output.txid, txid(1));
+                assert_eq!(
+                    output.block_hash,
+                    Some(hash(6)),
+                    "hash-attested, unlike the mempool case"
+                );
+                assert_eq!(output.confirmation_depth, 1, "truthful depth at fold time");
+                assert_eq!(output.spend, Some(discovered()), "spend material rides along");
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(fold.checkpoint(), (h(0), hash(0)), "a shallow height never commits");
+        assert!(fold.owned_rows.is_empty(), "no owned row while shallow");
+
+        // The next observed block makes it deep: the EXISTING drain emits
+        // the Confirmed — no second Unconfirmed, no new state machine.
+        let confirmed = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert_eq!(
+            confirmed,
+            vec![
+                MonitorEvent::Confirmed(OutputEvent {
+                    txid: txid(1),
+                    vout: 0,
+                    block_hash: Some(hash(6)),
+                    confirmation_depth: 2,
+                    spend: Some(discovered()),
+                }),
+                MonitorEvent::Checkpoint {
+                    height: h(6),
+                    block_hash: hash(6),
+                },
+            ],
+            "Unconfirmed converts to Confirmed at depth via drain_deep, got {confirmed:?}"
+        );
+    }
+
+    /// CM-R8: a re-delivered shallow discovery (idempotent re-sweeps, a
+    /// cross-leg re-serve) never duplicates the `Unconfirmed` fact.
+    #[test]
+    fn cm_r8_shallow_redelivery_never_duplicates_unconfirmed() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(2);
+        let first =
+            fold.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        assert_eq!(first.len(), 1, "the first delivery surfaces the mined fact");
+
+        let re_served =
+            fold.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        assert!(
+            re_served.iter().all(|event| !matches!(event, MonitorEvent::Unconfirmed { .. })),
+            "a re-delivery of the held discovery dedupes away, got {re_served:?}"
+        );
+    }
+
+    /// CM-R8 on the pull-leg bundle surface (the blindbit/session path): a
+    /// shallow `BlockDataBundle` held whole surfaces `Unconfirmed` per
+    /// matched output at hold time, then `Confirmed` when the tip makes it
+    /// deep.
+    #[test]
+    fn cm_r8_shallow_bundle_surfaces_unconfirmed_per_output() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(2);
+        let block = BlockDataBundle {
+            height: h(6),
+            block_hash: hash(6),
+            tweaks: Vec::new(),
+            matched_outputs: vec![crate::monitor::core::MatchedOutput {
+                txid: txid(1),
+                vout: 0,
+                spend: Some(discovered()),
+            }],
+            matched_inputs: Vec::new(),
+            confirmation_depth: 1,
+        };
+        let events = fold.on_confirmed_block(&block, &[], super::DeliveryLeg::Pull);
+        assert_eq!(
+            events.len(), 1,
+            "the held bundle surfaces its mined facts, got {events:?}"
+        );
+        match &events[0] {
+            MonitorEvent::Unconfirmed { output, height } => {
+                assert_eq!(*height, 6);
+                assert_eq!(output.block_hash, Some(hash(6)));
+                assert_eq!(output.spend, Some(discovered()));
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+
+        // Tip advance: the held bundle drains whole — Confirmed under its
+        // own hash.
+        let drained = fold.on_sweep_discovery(&discovery(7, Some(hash(7)), vec![]));
+        assert!(
+            matches!(&drained[0], MonitorEvent::Confirmed(output) if output.txid == txid(1)),
+            "the held bundle drains Confirmed at depth, got {drained:?}"
+        );
+    }
+
+    /// CM-R8: depth is NOT a reorg assumption. A reorg deeper than the
+    /// confirmation threshold kills the held shallow discovery with the dead
+    /// chain (purge) and the re-sweep re-derives it under the surviving
+    /// chain's hash (pull is truth).
+    #[test]
+    fn cm_r8_reorg_deeper_than_depth_purges_and_resweeps() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(2);
+        let first =
+            fold.on_sweep_discovery(&discovery(6, Some(hash(6)), vec![(txid(1), 0, discovered())]));
+        assert_eq!(first.len(), 1, "the shallow mined fact surfaced on the dead chain");
+
+        // The same height re-observed under a DIFFERENT hash: a fork — the
+        // held discovery dies with the old chain.
+        fold.observe_block(BlockLink {
+            height: 6,
+            hash: bh(6),
+            parent_hash: bh(5),
+        })
+        .expect("the fork height records");
+        assert!(
+            fold.pending_confirms.is_empty(),
+            "the held shallow discovery was purged with the dead chain"
+        );
+        assert!(
+            !fold.output_held(&(txid(1), 0)),
+            "the stale mined fact no longer gates spends"
+        );
+
+        // The re-sweep over the surviving chain re-derives the discovery
+        // under the post-fork hash only.
+        let reswept =
+            fold.on_sweep_discovery(&discovery(6, Some(bh(6)), vec![(txid(1), 0, discovered())]));
+        assert_eq!(reswept.len(), 1, "the re-sweep re-surfaces the mined fact, got {reswept:?}");
+        match &reswept[0] {
+            MonitorEvent::Unconfirmed { output, height } => {
+                assert_eq!(*height, 6);
+                assert_eq!(output.block_hash, Some(bh(6)), "anchored on the surviving chain");
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+
+        // Depth on the surviving chain: the discovery confirms under the
+        // post-fork hash.
+        let confirmed = fold.on_sweep_discovery(&discovery(7, Some(bh(7)), vec![]));
+        assert!(
+            matches!(&confirmed[0], MonitorEvent::Confirmed(output) if output.block_hash == Some(bh(6))),
+            "confirms under the surviving chain's hash, got {confirmed:?}"
         );
     }
 
@@ -1500,8 +1728,8 @@ mod tests {
         let events = fold
             .on_sweep_discovery(&discovery(100, Some(hash(100)), vec![(txid(1), 0, discovered())]));
         assert!(
-            events.is_empty(),
-            "held while the sweep is in flight, got {events:?}"
+            matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 100),
+            "held while the sweep is in flight, but the mined fact surfaces (CM-R8), got {events:?}"
         );
 
         // Sweep complete: the connect tip settles the buffer.
@@ -1675,7 +1903,10 @@ mod tests {
         }
         let events =
             fold.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0, discovered())]));
-        assert!(events.is_empty(), "held shallow, got {events:?}");
+        assert!(
+            matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 5),
+            "held but the mined fact surfaces (CM-R8), got {events:?}"
+        );
 
         // Its confirmed spend (push leg) sits in block 6 — 1 conf, held
         // with the output (D-G).
@@ -1767,7 +1998,10 @@ mod tests {
         }
         let events =
             fold.on_sweep_discovery(&discovery(5, Some(hash(5)), vec![(txid(1), 0, discovered())]));
-        assert!(events.is_empty(), "held shallow, got {events:?}");
+        assert!(
+            matches!(&events[0], MonitorEvent::Unconfirmed { height, .. } if *height == 5),
+            "held but the mined fact surfaces (CM-R8), got {events:?}"
+        );
 
         // A confirmed push-leg spend with NO observed block hash (the
         // backend served the spend fact without its block) is held behind
