@@ -41,7 +41,7 @@ use fixture::{
 };
 use frigate::FrigateMonitor;
 use futures::{Stream, StreamExt as _};
-use spdk_core::monitor::{BackendExtension, ChainError, ChainMonitor as _, MonitorEvent};
+use spdk_core::monitor::{BackendExtension, ChainError, MonitorEvent};
 use spdk_wallet::client::{SpClient, SpendKey};
 use tokio::time::timeout;
 

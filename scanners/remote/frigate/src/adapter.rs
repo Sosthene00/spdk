@@ -360,14 +360,19 @@ impl FrigateMonitor {
         self
     }
 
-}
-
-impl ChainMonitor for FrigateMonitor {
-    fn capabilities(&self) -> &CapabilitySet {
+    /// The unified-surface capability set (D2): the mempool leg is real and
+    /// the electrum push stream is adapted down as an accelerator —
+    /// consumers branch on these flags, never on backend identity. See
+    /// [`frigate_capabilities`] for the base set and
+    /// [`FrigateMonitor::connect`] for the D4 `VerifiedTipWithHash` add.
+    pub const fn capabilities(&self) -> &CapabilitySet {
         &self.caps
     }
 
-    fn checkpoint(&self) -> (Height, BlockHash) {
+    /// The committed checkpoint `(height, block_hash)`: every reconnect is a
+    /// fresh stream re-sweeping from here (pull is truth, D6 — recovery is
+    /// consumer policy).
+    pub fn checkpoint(&self) -> (Height, BlockHash) {
         self.adapter.checkpoint()
     }
 
@@ -376,7 +381,7 @@ impl ChainMonitor for FrigateMonitor {
     /// pull-side I/O executes when the consumer polls (D1 execution-model
     /// ruling); no live event can flow before it because the stream sweeps
     /// first.
-    fn startup_sweep(&mut self) -> Result<(), ChainError> {
+    pub fn startup_sweep(&mut self) -> Result<(), ChainError> {
         if self.swept {
             return Err(ChainError::Consistency {
                 detail: "startup sweep is one-shot and already ran".to_owned(),
@@ -392,7 +397,7 @@ impl ChainMonitor for FrigateMonitor {
     /// the same checkpoint), then the adapted push leg. Failures surface as
     /// [`MonitorEvent::Disconnected`] facts and end the stream; recovery is
     /// consumer policy (D6).
-    fn events(
+    pub fn events(
         &mut self,
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
         if !self.swept {
@@ -429,6 +434,26 @@ impl ChainMonitor for FrigateMonitor {
             let item = next_event(&mut state, &mut driver).await;
             item.map(|event| (event, state))
         })))
+    }
+}
+
+impl ChainMonitor for FrigateMonitor {
+    fn capabilities(&self) -> &CapabilitySet {
+        Self::capabilities(self)
+    }
+
+    fn checkpoint(&self) -> (Height, BlockHash) {
+        Self::checkpoint(self)
+    }
+
+    fn startup_sweep(&mut self) -> Result<(), ChainError> {
+        Self::startup_sweep(self)
+    }
+
+    fn events(
+        &mut self,
+    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
+        Self::events(self)
     }
 }
 

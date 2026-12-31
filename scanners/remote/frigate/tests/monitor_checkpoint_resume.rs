@@ -34,7 +34,7 @@ use frigate::attest::BitcoindRpc;
 use serde_json::Value;
 use silentpayments::receiving::{Label, Receiver as SpReceiver};
 use silentpayments::{Network as SpNetwork, SpVersion};
-use spdk_core::monitor::{Capability, ChainError, ChainMonitor as _};
+use spdk_core::monitor::{Capability, ChainError};
 
 fn hash(byte: u8) -> BlockHash {
     BlockHash::from_byte_array([byte; 32])
