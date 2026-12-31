@@ -607,55 +607,18 @@ fn session_pull_failure_surfaces_as_disconnected_fact() {
     );
 }
 
-/// D-J adoption in the session pull leg: a zero-match stretch past the
-/// tip-delta limit escalates to a loud `Disconnected` fact — never silently
-/// swallowed as "no payments".
+/// CM-R2 (owner ruling 2026-12-31): the D-J session zero-match gate is
+/// REMOVED — a session pull leg over a long EMPTY stretch completes with no
+/// special-casing at all: no suspension flag, no hard-fact, empty history is
+/// the expected case (a birth bind and a months-closed resume face the same
+/// stretches). Liveness stays observable as coarse milestone logging only.
 #[test]
-fn session_pull_leg_escalates_zero_match_stretches_to_a_fact() {
-    let facts: Vec<_> = (1..=145u32)
-        .map(|height| {
-            Ok(bundle(
-                height,
-                u8::try_from(height).expect("fits"),
-                vec![],
-                vec![],
-            ))
-        })
-        .collect();
-    let mut session = MonitorSession::new(
-        MockCore {
-            caps: CapabilitySet::none(),
-            tip: Some((
-                Height::from_consensus(145).expect("valid"),
-                BlockHash::from_byte_array([145; 32]),
-            )),
-            facts: Mutex::new(facts),
-        },
-        (Height::from_consensus(0).expect("valid"), dummy_hash()),
-    );
-    session.startup_sweep().expect("sweep gate");
-
-    let events = collect(&mut session);
-    assert!(
-        matches!(
-            events.last(),
-            Some(MonitorEvent::Disconnected(ChainError::Consistency { .. }))
-        ),
-        "145 consecutive empty blocks must escalate to a fact, got {events:?}"
-    );
-}
-
-/// CM-FIX (birth sweeps): a session with the D-J gate suspended does NOT
-/// escalate long empty stretches — empty history is the expected case for a
-/// session bound at a birth checkpoint, and a `Disconnected` fact there
-/// would abort every real-world birth scan.
-#[test]
-fn session_with_suspended_zero_match_gate_survives_long_empty_sweeps() {
+fn session_pull_leg_survives_a_long_empty_stretch_with_no_gate() {
     let facts: Vec<_> = (1..=200u32)
         .map(|height| {
             Ok(bundle(
                 height,
-                u8::try_from(height % 256).expect("fits"),
+                u8::try_from(height).expect("fits"),
                 vec![],
                 vec![],
             ))
@@ -671,129 +634,6 @@ fn session_with_suspended_zero_match_gate_survives_long_empty_sweeps() {
             facts: Mutex::new(facts),
         },
         (Height::from_consensus(0).expect("valid"), dummy_hash()),
-    )
-    .with_zero_match_suspended();
-    session.startup_sweep().expect("sweep gate");
-
-    let events = collect(&mut session);
-    assert!(
-        events
-            .iter()
-            .all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
-        "200 consecutive empty blocks must not escalate once the gate is suspended, got {events:?}"
-    );
-}
-
-/// CM-FIX (grok fix-series review 2026-12-27, minors): the birth D-J
-/// suspension ENDS when the birth sweep reaches the tip — the gate re-arms
-/// at the sweep's `CaughtUp`, so a later tick's FIRST-OBSERVED empty growth
-/// is graded again (a long-lived birth session must not leave the graded
-/// signal off forever).
-#[test]
-fn session_birth_suspension_re_arms_after_the_sweep_reaches_the_tip() {
-    // Tick 1: the birth sweep 1..=200, all empty — the suspended gate
-    // must survive it.
-    let tick1: Vec<Result<BlockDataBundle, ChainError>> = (1..=200u32)
-        .map(|height| {
-            Ok(bundle(
-                height,
-                u8::try_from(height).expect("fits"),
-                vec![],
-                vec![],
-            ))
-        })
-        .collect();
-    // Tick 2: the chain advanced 200 -> 346 and every new block is empty —
-    // the RE-ARMED gate grades the first-observed empty stretch and
-    // escalates past the tip-delta limit.
-    let tick2: Vec<Result<BlockDataBundle, ChainError>> = (201..=346u32)
-        .map(|height| {
-            Ok(bundle(
-                height,
-                u8::try_from(height % 256).expect("fits"),
-                vec![],
-                vec![],
-            ))
-        })
-        .collect();
-    let mut session = MonitorSession::new(
-        TickingCore {
-            caps: CapabilitySet::none(),
-            tips: Mutex::new(vec![
-                Some((
-                    Height::from_consensus(200).expect("valid"),
-                    BlockHash::from_byte_array([200; 32]),
-                )),
-                Some((
-                    Height::from_consensus(346).expect("valid"),
-                    BlockHash::from_byte_array([250; 32]),
-                )),
-            ]),
-            batches: Mutex::new(vec![tick1, tick2]),
-        },
-        (Height::from_consensus(0).expect("valid"), dummy_hash()),
-    )
-    .with_zero_match_suspended();
-    session.startup_sweep().expect("sweep gate");
-
-    let first = collect(&mut session);
-    assert!(
-        first.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
-        "the birth sweep's empty history must not trip the suspended gate, got {first:?}"
-    );
-    let second = collect(&mut session);
-    assert!(
-        matches!(
-            second.last(),
-            Some(MonitorEvent::Disconnected(ChainError::Consistency { .. }))
-        ),
-        "after the birth sweep reached the tip the gate re-arms: the new empty \
-         stretch escalates to a fact, got {second:?}"
-    );
-}
-
-/// D-J graded signal: a match resets the zero-match stretch, so empty
-/// stretches that never exceed the limit within one grade window stay clean.
-#[test]
-fn session_pull_leg_zero_match_signal_resets_on_a_match() {
-    let mut facts: Vec<_> = (1..=100u32)
-        .map(|height| {
-            Ok(bundle(
-                height,
-                u8::try_from(height).expect("fits"),
-                vec![],
-                vec![],
-            ))
-        })
-        .collect();
-    facts.push(Ok(bundle(
-        101,
-        101,
-        vec![MatchedOutput {
-            txid: dummy_txid(1),
-            vout: 0,
-            spend: None,
-        }],
-        vec![],
-    )));
-    facts.extend((102..=201u32).map(|height| {
-        Ok(bundle(
-            height,
-            u8::try_from(height).expect("fits"),
-            vec![],
-            vec![],
-        ))
-    }));
-    let mut session = MonitorSession::new(
-        MockCore {
-            caps: CapabilitySet::none(),
-            tip: Some((
-                Height::from_consensus(201).expect("valid"),
-                BlockHash::from_byte_array([201; 32]),
-            )),
-            facts: Mutex::new(facts),
-        },
-        (Height::from_consensus(0).expect("valid"), dummy_hash()),
     );
     session.startup_sweep().expect("sweep gate");
 
@@ -802,29 +642,11 @@ fn session_pull_leg_zero_match_signal_resets_on_a_match() {
         events
             .iter()
             .all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
-        "the reset keeps the leg clean: no graded fact, got {events:?}"
-    );
-    assert_eq!(
-        events.iter().filter(|e| matches!(e, MonitorEvent::Checkpoint { .. })).count(),
-        196,
-        "every newly-deep height 1..=196 moved the committed pair and fired its Checkpoint fact, got {events:?}"
-    );
-    let non_checkpoint: Vec<&MonitorEvent> = events
-        .iter()
-        .filter(|e| !matches!(e, MonitorEvent::Checkpoint { .. }))
-        .collect();
-    assert_eq!(
-        non_checkpoint.len(),
-        3,
-        "beside the Checkpoint facts: exactly the Confirmed, the pull leg's Tip and CaughtUp, got {non_checkpoint:?}"
+        "200 consecutive empty blocks must not escalate (CM-R2: no gate exists), got {events:?}"
     );
     assert!(
-        matches!(non_checkpoint[0], MonitorEvent::Confirmed(o) if o.txid == dummy_txid(1)),
-        "the matched output confirms, got {non_checkpoint:?}"
-    );
-    assert!(
-        matches!(non_checkpoint[2], MonitorEvent::CaughtUp),
-        "the pull sweep completes with CaughtUp, got {non_checkpoint:?}"
+        events.iter().any(|e| matches!(e, MonitorEvent::CaughtUp)),
+        "the pull sweep over the long empty stretch reaches CaughtUp, got {events:?}"
     );
 }
 

@@ -36,6 +36,6 @@ pub use events::{
 };
 pub use chain_correctness::checkpoint::ObservedBlock;
 pub use integrity::{
-    DepthBuffer, VerifiedCheckpoint, ZeroMatchGate, commit_on_observed, integrity_fact,
+    DepthBuffer, VerifiedCheckpoint, commit_on_observed, integrity_fact,
     probe_chain_identity, verify_resume,
 };

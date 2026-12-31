@@ -23,7 +23,7 @@ hex.workspace = true
 log.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
 
 [lints]
 workspace = true
