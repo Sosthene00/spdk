@@ -163,8 +163,8 @@ pub trait LiveEventSource: Send + Sync {
 /// any live source is folded (pull is truth, CONTRACT rule 5). The session's
 /// checkpoints commit only through [`commit_on_observed`] (rule 7), and the
 /// pull leg grades empty stretches through [`ZeroMatchGate`] (D-J).
-pub struct MonitorSession<C: ChainMonitorCore> {
-    core: C,
+pub struct MonitorSession {
+    core: Box<dyn ChainMonitorCore>,
     checkpoint: (Height, BlockHash),
     swept: bool,
     live: Option<(Box<dyn LiveEventSource>, BackendExtension)>,
@@ -176,12 +176,12 @@ pub struct MonitorSession<C: ChainMonitorCore> {
     zero_match: ZeroMatchGate,
 }
 
-impl<C: ChainMonitorCore> MonitorSession<C> {
+impl MonitorSession {
     /// Bind a backend core to a checkpoint `(height, block_hash)`.
-    pub fn new(core: C, checkpoint: (Height, BlockHash)) -> Self {
+    pub fn new(core: impl ChainMonitorCore + 'static, checkpoint: (Height, BlockHash)) -> Self {
         Self {
             fold: MonitorFold::new(checkpoint),
-            core,
+            core: Box::new(core),
             checkpoint,
             swept: false,
             live: None,
@@ -255,7 +255,7 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
 ///   checkpoint and never confirm.
 /// - **Terminality is consumer policy** (D6): the monitor reports facts and
 ///   never decides recovery.
-impl<C: ChainMonitorCore> MonitorSession<C> {
+impl MonitorSession {
     /// The capability set this backend declares (D2).
     pub fn capabilities(&self) -> &CapabilitySet {
         self.core.capabilities()
@@ -311,7 +311,7 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
             (&mut **source as &mut dyn LiveEventSource, extension.clone())
         });
         Ok(Box::pin(session_legs(
-            core, fold, zero_match, checkpoint, live,
+            &mut **core, fold, zero_match, checkpoint, live,
         )))
     }
 }
@@ -332,8 +332,8 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
     clippy::too_many_lines,
     reason = "one coherent tick state machine — refresh, pull, drain, live fold, tip — whose leg ordering IS the contract; splitting the unfold state machine would obscure it"
 )]
-fn session_legs<'a, C: ChainMonitorCore>(
-    core: &'a mut C,
+fn session_legs<'a>(
+    core: &'a mut dyn ChainMonitorCore,
     fold: &'a mut MonitorFold,
     zero_match: &'a mut ZeroMatchGate,
     checkpoint: &'a mut (Height, BlockHash),
@@ -342,11 +342,11 @@ fn session_legs<'a, C: ChainMonitorCore>(
     /// One tick's phase. The mutable core view is consumed by the tip
     /// re-attestation and downgraded to the pull leg's shared borrow; the
     /// pull stream keeps the core borrowed for the tick's lifetime.
-    enum Leg<'a, C: ChainMonitorCore> {
+    enum Leg<'a> {
         Refresh,
         Pull {
             /// Kept alive here: the pull stream borrows the core through it.
-            core: &'a C,
+            core: &'a dyn ChainMonitorCore,
             data: Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + 'a>>,
         },
         Drain,
@@ -372,7 +372,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                 live,
                 None,
                 false,
-                Leg::<C>::Refresh,
+                Leg::Refresh,
             ),
             |(mut core_slot, fold, zero_match, checkpoint, mut live, mut sweep_tip, mut sweep_complete, mut leg)| async move {
                 loop {
@@ -397,7 +397,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             // by the re-attestation; the pull
                                             // stream borrows the core
                                             // immutably for the tick.
-                                            let core: &'a C =
+                                            let core: &'a dyn ChainMonitorCore =
                                                 core_slot.take().expect("just checked");
                                             let data =
                                                 core.block_data_stream(start_height..=tip_height);

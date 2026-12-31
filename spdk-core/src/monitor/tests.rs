@@ -309,7 +309,7 @@ fn height(h: u32) -> bitcoin::absolute::Height {
     bitcoin::absolute::Height::from_consensus(h).expect("valid height")
 }
 
-fn live_session(ticks: Vec<Result<LiveTick, ChainError>>) -> MonitorSession<MockCore> {
+fn live_session(ticks: Vec<Result<LiveTick, ChainError>>) -> MonitorSession {
     MonitorSession::new(
         MockCore {
             caps: CapabilitySet::none(),
@@ -329,7 +329,7 @@ fn live_session(ticks: Vec<Result<LiveTick, ChainError>>) -> MonitorSession<Mock
     )
 }
 
-fn collect<C: ChainMonitorCore>(session: &mut MonitorSession<C>) -> Vec<MonitorEvent> {
+fn collect(session: &mut MonitorSession) -> Vec<MonitorEvent> {
     let stream = session.events().expect("events after the startup sweep");
     futures::executor::block_on_stream(stream).collect()
 }

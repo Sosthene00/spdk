@@ -271,7 +271,7 @@ enum Engine {
     /// ticks back to back).
     #[cfg(feature = "backend-blindbit-v1")]
     Blindbit {
-        session: Box<MonitorSession<BlindbitMonitor>>,
+        session: Box<MonitorSession>,
         poll_interval: Duration,
     },
     /// The frigate monitor (`FrigateMonitor::connect`).
@@ -523,7 +523,7 @@ impl ChainMonitor {
 /// The driven stream's state. The session borrow returns with the
 /// state after every step; no borrow is held across steps.
 struct State<'a> {
-    session: &'a mut MonitorSession<BlindbitMonitor>,
+    session: &'a mut MonitorSession,
     poll_interval: Duration,
     /// The first tick opens without a wait; every later tick follows
     /// the in-monitor wait.
@@ -633,7 +633,7 @@ impl Stream for StickyCompletion<'_> {
 }
 
 fn blindbit_long_lived_stream<'a>(
-    session: &'a mut MonitorSession<BlindbitMonitor>,
+    session: &'a mut MonitorSession,
     poll_interval: Duration,
 ) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
     Box::pin(

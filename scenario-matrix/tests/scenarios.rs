@@ -2311,7 +2311,7 @@ async fn blindbit_resume_session(
     wallet: &Wallet,
     checkpoint: (Height, BlockHash),
 ) -> Result<
-    spdk_core::monitor::MonitorSession<backend_blindbit_v1::BlindbitMonitor>,
+    spdk_core::monitor::MonitorSession,
     spdk_core::monitor::ChainError,
 > {
     backend_blindbit_v1::BlindbitMonitor::connect_and_resume(

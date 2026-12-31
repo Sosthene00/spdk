@@ -549,7 +549,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         bind: BindPoint,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -590,7 +590,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         bind: BindPoint,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -636,7 +636,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         Self::connect_and_resume_inner(
             client,
             dust_limit,
@@ -661,7 +661,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         Self::connect_and_resume_inner(
             client,
             dust_limit,
@@ -697,7 +697,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         Self::connect_and_resume_inner(
             client,
             dust_limit,
@@ -731,7 +731,7 @@ impl BlindbitMonitor {
         checkpoint: (Height, BlockHash),
         birth: bool,
         with_live: bool,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -792,7 +792,7 @@ impl BlindbitMonitor {
         checkpoint: (Height, BlockHash),
         birth: bool,
         with_live: bool,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let (height, hash) = monitor.verified_tip().await?;
         {
             // Still uniquely held here: arm the pull leg before sharing.

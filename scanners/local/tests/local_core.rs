@@ -220,7 +220,7 @@ impl ChainBackend for ReceiveThenSpendBackend {
 
 /// WI-6 acceptance: an output received and spent within one sweep emits
 /// `Confirmed` and then `Spent` (D-G ordering) through a
-/// `MonitorSession<LocalScanCore<_>>`.
+/// `MonitorSession`.
 #[tokio::test]
 async fn receive_and_spend_within_one_sweep_emits_confirmed_then_spent() {
     let secp = Secp256k1::signing_only();
