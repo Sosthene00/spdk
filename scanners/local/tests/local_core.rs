@@ -23,9 +23,7 @@ use silentpayments::utils::receiving::{
 };
 use silentpayments::{Network as SpNetwork, SpVersion};
 use spdk_core::chain::{BlockData, BoxedBlockData, ChainBackend, UtxoData};
-use spdk_core::monitor::{
-    ChainMonitor as _, ChainMonitorCore as _, LocalScanCore, MonitorEvent, MonitorSession,
-};
+use spdk_core::monitor::{ChainMonitorCore as _, LocalScanCore, MonitorEvent, MonitorSession};
 use spdk_core::scanner::DiscoveredOutput;
 use spdk_core::scanner::Scanner as _;
 

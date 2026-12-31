@@ -12,8 +12,8 @@ use futures::Stream;
 
 use crate::monitor::capability::{Capability, CapabilitySet};
 use crate::monitor::core::{
-    BlockDataBundle, ChainMonitor as _, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput,
-    MatchedOutput, MonitorSession,
+    BlockDataBundle, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput, MatchedOutput,
+    MonitorSession,
 };
 use crate::monitor::error::ChainError;
 use crate::monitor::events::{BackendExtension, MonitorEvent, SpendEvent, events_for_block};

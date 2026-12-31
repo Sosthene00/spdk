@@ -276,16 +276,47 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
     }
 }
 
-impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
-    fn capabilities(&self) -> &CapabilitySet {
+/// The session's unified-surface methods on the INHERENT impl (DEGEN-1): the
+/// same signatures and bodies the [`ChainMonitor`] trait impl forwards to, so
+/// later cards can delete the trait without changing call-site syntax
+/// (`session.startup_sweep()` / `session.events()` / `session.checkpoint()` /
+/// `session.capabilities()` keep compiling — inherent methods win over trait
+/// methods of the same name). The contract semantics are unchanged and pinned
+/// by `CONTRACT.md`:
+///
+/// - **The startup sweep is a gate; the sweep is the first leg of `events`**
+///   (D-D): [`MonitorSession::startup_sweep`] performs no I/O — it arms the
+///   one-shot gate; consuming events earlier is refused with
+///   [`ChainError::ContractViolation`], a second sweep with
+///   [`ChainError::Consistency`]. The sweep itself is the first leg of every
+///   events stream: a pull leg over `checkpoint+1..=verified_tip` through the
+///   shared fold before any live source (pull is truth, CONTRACT rule 5).
+/// - **Failures are facts**: sweep/subscribe failures surface as
+///   [`MonitorEvent::Disconnected`] or errors — never swallowed, never
+///   silently retried inside the monitor.
+/// - **Push is an optimization, pull is truth**: every reconnect re-sweeps
+///   from [`MonitorSession::checkpoint`].
+/// - **Mempool candidates only**: height-0 discoveries never move the
+///   checkpoint and never confirm.
+/// - **Terminality is consumer policy** (D6): the monitor reports facts and
+///   never decides recovery.
+impl<C: ChainMonitorCore> MonitorSession<C> {
+    /// The capability set this backend declares (D2).
+    pub fn capabilities(&self) -> &CapabilitySet {
         self.core.capabilities()
     }
 
-    fn checkpoint(&self) -> (Height, BlockHash) {
+    /// Last committed checkpoint `(height, block_hash)`. Commits happen only
+    /// on a hash seen in the active backend's own data path (D3/D4); mempool
+    /// candidates never move it.
+    pub const fn checkpoint(&self) -> (Height, BlockHash) {
         self.checkpoint
     }
 
-    fn startup_sweep(&mut self) -> Result<(), ChainError> {
+    /// One-shot mandatory startup sweep (from the last checkpoint, synthesized
+    /// from the full tweak index on pull-shaped backends). A second call is
+    /// refused with [`ChainError::Consistency`] (the sweep already ran).
+    pub fn startup_sweep(&mut self) -> Result<(), ChainError> {
         if self.swept {
             return Err(ChainError::Consistency {
                 detail: "startup sweep is one-shot and already ran".to_owned(),
@@ -295,7 +326,9 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
         Ok(())
     }
 
-    fn events(
+    /// Live event stream. Refused with [`ChainError::ContractViolation`]
+    /// until [`MonitorSession::startup_sweep`] has completed.
+    pub fn events(
         &mut self,
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
         if !self.swept {
@@ -325,6 +358,26 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
         Ok(Box::pin(session_legs(
             core, fold, zero_match, checkpoint, live,
         )))
+    }
+}
+
+impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
+    fn capabilities(&self) -> &CapabilitySet {
+        Self::capabilities(self)
+    }
+
+    fn checkpoint(&self) -> (Height, BlockHash) {
+        Self::checkpoint(self)
+    }
+
+    fn startup_sweep(&mut self) -> Result<(), ChainError> {
+        Self::startup_sweep(self)
+    }
+
+    fn events(
+        &mut self,
+    ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
+        Self::events(self)
     }
 }
 
