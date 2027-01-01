@@ -113,6 +113,11 @@ pub struct MonitorFold {
     /// in hold order, appended after the output's `Confirmed` — on the
     /// fold that emits it; no `Spent` may precede its `Confirmed`.
     pub(crate) pending_spends: Vec<SpendEvent>,
+    /// CM-S2 ingest seam: the last connect tip observed through
+    /// `Observation::Tip` (`observe_tip`-recorded, depth untouched), which
+    /// `Observation::CatchUpComplete` settles (`settle_connect_tip`) once
+    /// the history leg reports complete.
+    pub(crate) last_connect_tip: Option<(u32, BlockHash)>,
 }
 
 impl MonitorFold {
@@ -133,6 +138,7 @@ impl MonitorFold {
             pending_confirms: Vec::new(),
             pending_blocks: Vec::new(),
             pending_spends: Vec::new(),
+            last_connect_tip: None,
         }
     }
 

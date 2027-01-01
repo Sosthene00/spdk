@@ -12,6 +12,7 @@ pub mod capability;
 pub mod core;
 pub mod error;
 pub mod fold;
+pub mod observation;
 pub mod events;
 pub mod integrity;
 pub mod local;
@@ -30,6 +31,7 @@ pub use core::{
 pub use error::ChainError;
 pub use local::{LocalScanCore, spender_unattested};
 pub use fold::{DeliveryLeg, MonitorFold, SweepDiscovery};
+pub use observation::{Observation, Origin};
 pub use events::{
     BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
     validate_confirmed_spend_material,
