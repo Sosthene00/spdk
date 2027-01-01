@@ -1,10 +1,12 @@
-//! Unified chain-monitor trait layer (grill rulings D1/D2, card G1).
+//! Unified chain-monitor engine layer (grill rulings D1/D2, card G1).
 //!
 //! One pull-shaped block-data core ([`ChainMonitorCore`]), one unified event
-//! surface ([`ChainMonitor`] + [`MonitorEvent`]), explicit capabilities
-//! ([`CapabilitySet`]), and a closed facts-only error enum ([`ChainError`]).
-//! The binding event contract lives in `CONTRACT.md` next to this module and
-//! is mirrored as doc comments on [`ChainMonitor`]. Terminality and recovery
+//! surface (inherent methods on [`MonitorSession`] and `FrigateMonitor` +
+//! [`MonitorEvent`]; DEGEN-3 deleted the `ChainMonitor` trait), explicit
+//! capabilities ([`CapabilitySet`]), and a closed facts-only error enum
+//! ([`ChainError`]). The binding event contract lives in `CONTRACT.md` next
+//! to this module and is mirrored as doc comments on the inherent engine
+//! surfaces. Terminality and recovery
 //! are consumer policy (D6); reorg handling is deferred with schema reserved
 //! on every event (D5). Backends conform in later cards (G2/G3).
 
@@ -24,8 +26,8 @@ mod spend_material_pin;
 
 pub use capability::{Capability, CapabilitySet};
 pub use core::{
-    BlockDataBundle, ChainMonitor, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput,
-    MatchedOutput, MonitorSession, RefreshTipFuture,
+    BlockDataBundle, ChainMonitorCore, LiveEventSource, LiveTick, MatchedInput, MatchedOutput,
+    MonitorSession, RefreshTipFuture,
 };
 pub use error::ChainError;
 pub use local::{LocalScanCore, spender_unattested};

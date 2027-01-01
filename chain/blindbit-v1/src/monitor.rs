@@ -497,7 +497,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         bind: BindPoint,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -532,7 +532,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         bind: BindPoint,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -572,7 +572,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         Self::connect_and_resume_inner(
             client,
             dust_limit,
@@ -596,7 +596,7 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         Self::connect_and_resume_inner(
             client,
             dust_limit,
@@ -627,7 +627,7 @@ impl BlindbitMonitor {
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
         with_live: bool,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let monitor = Self::connect(
             client,
             dust_limit,
@@ -685,7 +685,7 @@ impl BlindbitMonitor {
         mut monitor: Self,
         checkpoint: (Height, BlockHash),
         with_live: bool,
-    ) -> Result<MonitorSession<Self>, ChainError> {
+    ) -> Result<MonitorSession, ChainError> {
         let (height, hash) = monitor.verified_tip().await?;
         {
             // Still uniquely held here: arm the pull leg before sharing.
@@ -813,8 +813,7 @@ mod tests {
     use bitcoin::{Amount, BlockHash, Network, OutPoint, Txid};
     use futures::StreamExt as _;
     use spdk_core::monitor::{
-        BackendExtension, ChainError, ChainMonitor as _, ChainMonitorCore as _, MonitorEvent,
-        MonitorSession,
+        BackendExtension, ChainError, ChainMonitorCore as _, MonitorEvent, MonitorSession,
     };
 
     use super::{BindPoint, BlindbitMonitor, spender_unattested};

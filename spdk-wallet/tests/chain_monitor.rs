@@ -5,7 +5,7 @@
 //! Contracts pinned here (red-first against a tree without the facade):
 //!
 //! * C1 — the `BackendConfig::Blindbit` variant constructs a `ChainMonitor` bound to the supplied
-//!   hash-backed checkpoint `(height, block_hash)` (the wrapped `MonitorSession<BlindbitMonitor>`
+//!   hash-backed checkpoint `(height, block_hash)` (the wrapped `MonitorSession`
 //!   reports exactly that pair as its checkpoint).
 //! * C2 — the `BackendConfig::Frigate` variant constructs a `ChainMonitor` bound to the supplied
 //!   hash-backed checkpoint (the wrapped `FrigateMonitor`'s adapter starts at exactly that pair).

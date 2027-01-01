@@ -1,6 +1,6 @@
 # DESIGN — G1 unified chain-monitor trait layer → rulings
 
-- Deliverable 1 (module + `ChainMonitorCore` + `ChainMonitor`/`MonitorEvent`): **D1** — pull-shaped core with the push stream adapted down later; one unified event stream over FRB, no second surface.
+- Deliverable 1 (module + `ChainMonitorCore` + inherent engine surface/`MonitorEvent`; DEGEN-3 deleted the `ChainMonitor` trait): **D1** — pull-shaped core with the push stream adapted down later; one unified event stream over FRB, no second surface.
 - Deliverable 2 (`CONTRACT.md` + trait doc comments): **D2** — frigate's contract is the shared contract (Confirmed-before-Spent, one-shot mandatory sweep, terminal-on-sweep-failure as fact, pull is truth, mempool candidates only).
 - Deliverable 3 (`CapabilitySet`): **D2** — consumers branch on capability, never backend identity; capabilities are never faked.
 - Deliverable 4 (`ChainError`, closed, facts-only): **D6** — terminality is consumer policy; the trait never decides recovery.

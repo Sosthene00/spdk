@@ -84,7 +84,7 @@ use frigate::{BitcoindRpc, FrigateMonitor};
 use futures::{Stream, StreamExt as _};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
-    BackendExtension, ChainError, ChainMonitor as BackendSurface, MonitorEvent, MonitorSession,
+    BackendExtension, ChainError, MonitorEvent, MonitorSession,
     validate_confirmed_spend_material,
 };
 #[cfg(feature = "frigate")]
@@ -245,7 +245,7 @@ enum Engine {
     /// ticks back to back).
     #[cfg(feature = "backend-blindbit-v1")]
     Blindbit {
-        session: Box<MonitorSession<BlindbitMonitor>>,
+        session: Box<MonitorSession>,
         poll_interval: Duration,
     },
     /// The frigate monitor (`FrigateMonitor::connect`).
@@ -425,7 +425,7 @@ impl ChainMonitor {
                 // The stream is SELF-DESCRIBING (consumer redesign): the
                 // FIRST fact carries the wrapped backend's REAL declared
                 // set (D2: capabilities are never faked).
-                let caps = *BackendSurface::capabilities(&**session);
+                let caps = *session.capabilities();
                 Ok(Box::pin(
                     futures::stream::iter([MonitorEvent::Capabilities(caps)]).chain(
                         blindbit_long_lived_stream(session, *poll_interval),
@@ -444,7 +444,7 @@ impl ChainMonitor {
                     Err(err) if is_already_swept(&err) => {}
                     Err(fact) => return Err(fact),
                 }
-                let caps = *BackendSurface::capabilities(&**monitor);
+                let caps = *monitor.capabilities();
                 Ok(Box::pin(
                     futures::stream::iter([MonitorEvent::Capabilities(caps)]).chain(
                         collapse_unchanged_tips((**monitor).events()?),
@@ -483,7 +483,7 @@ impl ChainMonitor {
 /// The driven stream's state. The session borrow returns with the
 /// state after every step; no borrow is held across steps.
 struct State<'a> {
-    session: &'a mut MonitorSession<BlindbitMonitor>,
+    session: &'a mut MonitorSession,
     poll_interval: Duration,
     /// The first tick opens without a wait; every later tick follows
     /// the in-monitor wait.
@@ -593,7 +593,7 @@ impl Stream for StickyCompletion<'_> {
 }
 
 fn blindbit_long_lived_stream<'a>(
-    session: &'a mut MonitorSession<BlindbitMonitor>,
+    session: &'a mut MonitorSession,
     poll_interval: Duration,
 ) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
     Box::pin(

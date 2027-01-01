@@ -8,7 +8,8 @@
 //!   [`spdk_core::monitor::fold::MonitorFold`], which folds sweep discoveries
 //!   and spend facts into [`MonitorEvent`]s while enforcing the shared
 //!   contract (`spdk-core/src/monitor/CONTRACT.md`).
-//! - [`FrigateMonitor`] implements [`ChainMonitor`] over a live
+//! - [`FrigateMonitor`] serves the unified surface on inherent methods
+//!   (DEGEN-3: there is no `ChainMonitor` trait) over a live
 //!   [`FrigateClient`]. Its event stream is *driven*: the pull sweep and the
 //!   push leg execute only while the consumer polls, no task is spawned, and
 //!   dropping the stream cancels all I/O (D1 execution-model ruling — the
@@ -50,8 +51,8 @@ use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::BlockDataBundle;
 pub use spdk_core::monitor::fold::SweepDiscovery;
 use spdk_core::monitor::{
-    BackendExtension, CapabilitySet, ChainError, ChainMonitor, MonitorEvent, MonitorFold,
-    OutputEvent, SpendEvent, probe_chain_identity, validate_confirmed_spend_material,
+    BackendExtension, CapabilitySet, ChainError, MonitorEvent, MonitorFold, OutputEvent,
+    SpendEvent, probe_chain_identity, validate_confirmed_spend_material,
 };
 use spdk_core::scanner::DiscoveredOutput;
 
@@ -360,14 +361,19 @@ impl FrigateMonitor {
         self
     }
 
-}
-
-impl ChainMonitor for FrigateMonitor {
-    fn capabilities(&self) -> &CapabilitySet {
+    /// The unified-surface capability set (D2): the mempool leg is real and
+    /// the electrum push stream is adapted down as an accelerator —
+    /// consumers branch on these flags, never on backend identity. See
+    /// [`frigate_capabilities`] for the base set and
+    /// [`FrigateMonitor::connect`] for the D4 `VerifiedTipWithHash` add.
+    pub const fn capabilities(&self) -> &CapabilitySet {
         &self.caps
     }
 
-    fn checkpoint(&self) -> (Height, BlockHash) {
+    /// The committed checkpoint `(height, block_hash)`: every reconnect is a
+    /// fresh stream re-sweeping from here (pull is truth, D6 — recovery is
+    /// consumer policy).
+    pub fn checkpoint(&self) -> (Height, BlockHash) {
         self.adapter.checkpoint()
     }
 
@@ -376,7 +382,7 @@ impl ChainMonitor for FrigateMonitor {
     /// pull-side I/O executes when the consumer polls (D1 execution-model
     /// ruling); no live event can flow before it because the stream sweeps
     /// first.
-    fn startup_sweep(&mut self) -> Result<(), ChainError> {
+    pub fn startup_sweep(&mut self) -> Result<(), ChainError> {
         if self.swept {
             return Err(ChainError::Consistency {
                 detail: "startup sweep is one-shot and already ran".to_owned(),
@@ -392,7 +398,7 @@ impl ChainMonitor for FrigateMonitor {
     /// the same checkpoint), then the adapted push leg. Failures surface as
     /// [`MonitorEvent::Disconnected`] facts and end the stream; recovery is
     /// consumer policy (D6).
-    fn events(
+    pub fn events(
         &mut self,
     ) -> Result<Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>, ChainError> {
         if !self.swept {

@@ -115,8 +115,9 @@ pub use spdk_core::{chain, monitor, scanner};
 // Consumer redesign: the concrete consumer facade — one `ChainMonitor`
 // constructed from a `BackendConfig` enum, wrapping the existing engines
 // (blindbit resume session / frigate monitor). The concrete type is
-// re-exported at the crate ROOT: the `monitor::ChainMonitor` name stays
-// the spdk-core trait.
+// re-exported at the crate ROOT: after DEGEN-3 there is NO
+// `spdk_core::monitor::ChainMonitor` trait — this facade is THE
+// `ChainMonitor`.
 mod chain_monitor;
 #[cfg(feature = "backend-blindbit-v1")]
 pub use chain_monitor::BlindbitConfig;
