@@ -18,7 +18,7 @@ use crate::monitor::capability::CapabilitySet;
 use crate::monitor::error::ChainError;
 use crate::monitor::events::{BackendExtension, MonitorEvent, SpendEvent};
 use crate::monitor::fold::{DeliveryLeg, MonitorFold};
-use crate::monitor::integrity::{ZeroMatchGate, commit_on_observed, integrity_fact};
+use crate::monitor::integrity::{commit_on_observed, integrity_fact};
 use chain_correctness::checkpoint::ObservedBlock;
 
 /// The boxed tip re-attestation future a [`ChainMonitorCore`] data path
@@ -206,8 +206,9 @@ pub trait LiveEventSource: Send + Sync {
 /// of every [`ChainMonitor::events`] stream — a pull leg over
 /// `checkpoint+1..=verified_tip` through the shared [`MonitorFold`] before
 /// any live source is folded (pull is truth, CONTRACT rule 5). The session's
-/// checkpoints commit only through [`commit_on_observed`] (rule 7), and the
-/// pull leg grades empty stretches through [`ZeroMatchGate`] (D-J).
+/// checkpoints commit only through [`commit_on_observed`] (rule 7). CM-R2
+/// (owner ruling 2026-12-31): no zero-match gate exists — empty stretches
+/// carry no special-casing.
 pub struct MonitorSession<C: ChainMonitorCore> {
     core: C,
     checkpoint: (Height, BlockHash),
@@ -217,8 +218,6 @@ pub struct MonitorSession<C: ChainMonitorCore> {
     /// exactly-once dedupe, the D5 depth buffer, owned rows and the
     /// checkpoint evidence (WI-5b/D-D).
     fold: MonitorFold,
-    /// D-J graded zero-match signal over the session's pull legs.
-    zero_match: ZeroMatchGate,
 }
 
 impl<C: ChainMonitorCore> MonitorSession<C> {
@@ -230,7 +229,6 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
             checkpoint,
             swept: false,
             live: None,
-            zero_match: ZeroMatchGate::new(),
         }
     }
 
@@ -253,25 +251,6 @@ impl<C: ChainMonitorCore> MonitorSession<C> {
         extension: BackendExtension,
     ) -> Self {
         self.live = Some((source, extension));
-        self
-    }
-
-    /// Suspend the D-J graded zero-match gate for this session's pull legs
-    /// (CM-FIX, birth sweeps). A session bound at a BIRTH checkpoint —
-    /// genesis or wallet birthday — legitimately traverses long empty
-    /// stretches (most history holds no payment for the wallet), so the
-    /// cumulative gate would false-trip into a `Disconnected` fact long
-    /// before the sweep reaches the tip. A suspended gate records nothing
-    /// and never hard-fails; empty-but-valid data is still refused by the
-    /// backend's per-block capability cross-check. Resume sessions keep the
-    /// gate armed (the default). The suspension is SCOPED to the birth
-    /// sweep (CM-FIX, grok fix-series review 2026-12-27 minors): the
-    /// session re-arms the gate when a pull sweep reports `CaughtUp`, so a
-    /// long-lived birth session still grades first-observed empty growth
-    /// after catch-up.
-    #[must_use]
-    pub const fn with_zero_match_suspended(mut self) -> Self {
-        self.zero_match.suspend();
         self
     }
 }
@@ -315,16 +294,13 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
             core,
             checkpoint,
             fold,
-            zero_match,
             live,
             ..
         } = self;
         let live = live.as_mut().map(|(source, extension)| {
             (&mut **source as &mut dyn LiveEventSource, extension.clone())
         });
-        Ok(Box::pin(session_legs(
-            core, fold, zero_match, checkpoint, live,
-        )))
+        Ok(Box::pin(session_legs(core, fold, checkpoint, live)))
     }
 }
 
@@ -334,11 +310,9 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
 /// commits ONLY through [`commit_on_observed`] (D3, rule 7) — both legs sync
 /// it via the fold's hash-backed advance against their own observations. A
 /// height re-observed with a DIFFERENT hash forks the chain there (D5, the
-/// discovery-fold rule). Empty stretches grade through the
-/// [`ZeroMatchGate`] (D-J) on FIRST observation only — the per-tick
-/// re-sweep re-serves already-observed heights, and re-grading them every
-/// tick would false-trip the cumulative gate on a quiet chain. A reported
-/// [`ChainError`] fact from either leg surfaces as a terminal
+/// discovery-fold rule). CM-R2 (owner ruling 2026-12-31): no zero-match
+/// gate exists — empty stretches carry no special-casing on any leg. A
+/// reported [`ChainError`] fact from either leg surfaces as a terminal
 /// [`MonitorEvent::Disconnected`] and ends the stream (D6).
 #[expect(
     clippy::too_many_lines,
@@ -347,7 +321,6 @@ impl<C: ChainMonitorCore> ChainMonitor for MonitorSession<C> {
 fn session_legs<'a, C: ChainMonitorCore>(
     core: &'a mut C,
     fold: &'a mut MonitorFold,
-    zero_match: &'a mut ZeroMatchGate,
     checkpoint: &'a mut (Height, BlockHash),
     live: Option<(&'a mut dyn LiveEventSource, BackendExtension)>,
 ) -> Pin<Box<dyn Stream<Item = MonitorEvent> + Send + 'a>> {
@@ -379,14 +352,13 @@ fn session_legs<'a, C: ChainMonitorCore>(
             (
                 Some(core),
                 fold,
-                zero_match,
                 checkpoint,
                 live,
                 None,
                 false,
                 Leg::<C>::Refresh,
             ),
-            |(mut core_slot, fold, zero_match, checkpoint, mut live, mut sweep_tip, mut sweep_complete, mut leg)| async move {
+            |(mut core_slot, fold, checkpoint, mut live, mut sweep_tip, mut sweep_complete, mut leg)| async move {
                 loop {
                     match leg {
                         Leg::Refresh => {
@@ -431,7 +403,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         (
                                             core_slot,
                                             fold,
-                                            zero_match,
                                             checkpoint,
                                             live,
                                             sweep_tip,
@@ -450,12 +421,11 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         &bundle,
                                         fold,
                                         checkpoint,
-                                        Some(&mut *zero_match),
                                         DeliveryLeg::Pull,
                                     );
                                     // CM-FIX (grok fix-series review 2026-12-27
                                     // Major 3): a graded fact from the fold
-                                    // (D-J hard-fail, integrity, checkpoint
+                                    // (integrity, checkpoint
                                     // commit) ends the STREAM — Drain must not
                                     // re-open the live leg after the
                                     // `Disconnected` fact (CONTRACT rule 4).
@@ -470,7 +440,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                             (
                                                 core_slot,
                                                 fold,
-                                                zero_match,
                                                 checkpoint,
                                                 live,
                                             sweep_tip,
@@ -487,7 +456,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         (
                                             core_slot,
                                             fold,
-                                            zero_match,
                                             checkpoint,
                                             live,
                                             sweep_tip,
@@ -529,7 +497,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             if !events.is_empty() {
                                 return Some((
                                     events,
-                                    (core_slot, fold, zero_match, checkpoint, live, sweep_tip, sweep_complete, leg),
+                                    (core_slot, fold, checkpoint, live, sweep_tip, sweep_complete, leg),
                                 ));
                             }
                         }
@@ -539,7 +507,7 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                 leg = Leg::LiveTick;
                                 return Some((
                                     vec![fact],
-                                    (core_slot, fold, zero_match, checkpoint, live, sweep_tip, sweep_complete, leg),
+                                    (core_slot, fold, checkpoint, live, sweep_tip, sweep_complete, leg),
                                 ));
                             }
                             leg = Leg::Done;
@@ -568,7 +536,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         (
                                             core_slot,
                                             fold,
-                                            zero_match,
                                             checkpoint,
                                             live,
                                             sweep_tip,
@@ -591,7 +558,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                     &bundle,
                                     fold,
                                     checkpoint,
-                                    None,
                                     DeliveryLeg::Live,
                                 );
                                 // CM-FIX (grok fix-series review 2026-12-27
@@ -611,7 +577,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         (
                                             core_slot,
                                             fold,
-                                            zero_match,
                                             checkpoint,
                                             live,
                                             sweep_tip,
@@ -633,7 +598,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                         (
                                             core_slot,
                                             fold,
-                                            zero_match,
                                             checkpoint,
                                             live,
                                             sweep_tip,
@@ -653,13 +617,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                             // the backend's reported completion — after the
                             // last sweep-derived fact, BEFORE the live leg's
                             // opening `Extension` fact.
-                            // CM-FIX (grok fix-series review 2026-12-27,
-                            // minors): a birth sweep's D-J suspension ends
-                            // HERE — the sweep reached the tip, so later
-                            // ticks' first-observed empty growth is graded
-                            // again (the tracker recorded nothing while
-                            // suspended, so the signal restarts clean).
-                            zero_match.rearm();
                             let mut events = Vec::new();
                             if let Some((height, block_hash)) = tip {
                                 events.push(MonitorEvent::Tip { height, block_hash });
@@ -675,7 +632,6 @@ fn session_legs<'a, C: ChainMonitorCore>(
                                 (
                                     core_slot,
                                     fold,
-                                    zero_match,
                                     checkpoint,
                                     live,
                                     sweep_tip,
@@ -699,31 +655,12 @@ fn session_legs<'a, C: ChainMonitorCore>(
 /// STREAM (`Leg::Done`, D6; grok fix-series review 2026-12-27 Major 3: the
 /// pull leg must not fall through to Drain, which would re-open the live
 /// leg, and the live fold must not serve its remaining bundles).
-/// `zero_match` grades the PULL leg's empty blocks (D-J); the live leg
-/// passes `None` — live emptiness is the backend's own graded signal.
 fn fold_session_bundle(
     bundle: &BlockDataBundle,
     fold: &mut MonitorFold,
     checkpoint: &mut (Height, BlockHash),
-    zero_match: Option<&mut ZeroMatchGate>,
     leg: DeliveryLeg,
 ) -> (Vec<MonitorEvent>, bool) {
-    // D-J: grade the pull leg's empty blocks on FIRST observation only —
-    // the per-tick re-sweep re-serves heights the fold already observed,
-    // and re-grading them would false-trip the cumulative gate on a quiet
-    // chain. One block per record; the tip advanced one block since the
-    // last — a match resets the graded signal.
-    if let Some(zero_match) = zero_match
-        && !fold.observed_blocks.contains_key(&bundle.height.to_consensus_u32())
-    {
-        if bundle.matched_outputs.is_empty() && bundle.matched_inputs.is_empty() {
-            if let Err(e) = zero_match.record_empty(1, 1) {
-                return (vec![MonitorEvent::Disconnected(e)], true);
-            }
-        } else {
-            zero_match.record_match();
-        }
-    }
     // D5: the bundle's own hash is a data-path observation; a height
     // re-observed with a DIFFERENT hash forks the chain there.
     let height_u32 = bundle.height.to_consensus_u32();

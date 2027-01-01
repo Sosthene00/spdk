@@ -183,20 +183,22 @@ mod blindbit_variant {
 }
 
 #[cfg(feature = "backend-blindbit-v1")]
-mod blindbit_first_run {
-    //! CM-R1: a first-run blindbit sweep through the facade false-trips the
-    //! D-J graded zero-match gate — no birth flag on the facade. The
-    //! first-run flag on `BlindbitConfig` suspends the gate for the FIRST
-    //! sweep (the engine re-arms it when the sweep reports `CaughtUp`); a
-    //! non-birth resume keeps the gate armed — pre-existing behavior.
+mod blindbit_long_empty_sweep {
+    //! CM-R2 (owner ruling 2026-12-31): the D-J graded zero-match machinery
+    //! is REMOVED entirely — engine-side (`grade_empty_range`, the
+    //! `empty_*` thresholds) and session-side (`ZeroMatchGate`), with no
+    //! birth flag and no first-run exceptions. Empty stretches are the
+    //! EXPECTED case for both a birth bind and a months-closed resume, so
+    //! no gate may exist to false-trip on them. Liveness over a silent
+    //! sweep stays observable as coarse milestone logging only.
     //!
-    //! Contracts pinned here (red-first against a facade that ignores the
-    //! first-run flag):
+    //! Contract pinned here (red-first against the pre-removal tree, where
+    //! an armed gate hard-failed a >500-block empty resume):
     //!
-    //! * F1 — a first-run facade wallet over a >500-block EMPTY stretch
-    //!   completes the sweep to `CaughtUp` (no `Disconnected` gate trip).
-    //! * F2 — a non-birth resume over the same stretch still trips the
-    //!   gate into `Disconnected` (graded empty behavior unchanged).
+    //! * F1 — a facade wallet bound at the GENESIS checkpoint sweeps a
+    //!   500+-block EMPTY stretch through to `CaughtUp` with NO
+    //!   special-casing at all: no `first_run` flag, no suspended gate —
+    //!   the strongest form of the regression test.
 
     use std::collections::HashSet;
     use std::time::Duration;
@@ -275,45 +277,12 @@ mod blindbit_first_run {
         (caught_up, disconnected)
     }
 
-    /// F1: a first-run (birth) bind at the genesis checkpoint completes the
-    /// sweep over the >500-block empty stretch — the D-J gate is suspended
-    /// for the first sweep and the stream reaches `CaughtUp` with NO
-    /// `Disconnected` fact.
+    /// F1: a bind at the genesis checkpoint completes the sweep over the
+    /// >500-block empty stretch with NO special-casing — no `first_run`
+    /// flag exists anymore (CM-R2: the zero-match gate is gone entirely),
+    /// and the stream reaches `CaughtUp` with NO `Disconnected` fact.
     #[tokio::test]
-    async fn first_run_facade_sweep_survives_a_long_empty_stretch() {
-        let fixture = long_empty_fixture();
-        let (b_scan, receiver) = test_keys();
-
-        let mut monitor = ChainMonitor::connect(
-            b_scan,
-            receiver,
-            Network::Regtest,
-            (height(0), genesis_block(Network::Regtest).block_hash()),
-            HashSet::new(),
-            BackendConfig::Blindbit(
-                BlindbitConfig::new(&fixture.url, Amount::from_sat(546))
-                    .with_first_run(true),
-            ),
-        )
-        .await
-        .expect("first-run facade connect");
-
-        let (caught_up, disconnected) = drain_to_outcome(&mut monitor).await;
-        assert!(
-            disconnected.is_none(),
-            "a first-run sweep must NOT trip the zero-match gate: {disconnected:?}"
-        );
-        assert!(
-            caught_up,
-            "the first-run sweep reaches CaughtUp over the 700-block empty stretch"
-        );
-    }
-
-    /// F2: the SAME bind without the first-run flag keeps the gate armed —
-    /// the sweep trips into `Disconnected` (graded empty behavior on
-    /// non-birth resumes is unchanged).
-    #[tokio::test]
-    async fn resume_facade_sweep_still_trips_the_zero_match_gate() {
+    async fn long_empty_facade_sweep_reaches_caught_up_with_no_special_casing() {
         let fixture = long_empty_fixture();
         let (b_scan, receiver) = test_keys();
 
@@ -329,18 +298,17 @@ mod blindbit_first_run {
             )),
         )
         .await
-        .expect("resume facade connect");
+        .expect("facade connect");
 
         let (caught_up, disconnected) = drain_to_outcome(&mut monitor).await;
         assert!(
-            !caught_up,
-            "a non-birth sweep over 700 empty blocks must not reach CaughtUp"
+            disconnected.is_none(),
+            "a sweep over 700 empty blocks must NOT trip any zero-match gate \
+             (CM-R2: the gate is removed): {disconnected:?}"
         );
-        let err = disconnected
-            .expect("the graded zero-match gate trips into a Disconnected fact");
         assert!(
-            matches!(err, spdk_core::monitor::ChainError::Consistency { .. }),
-            "the gate trip is a Consistency fact, got {err:?}"
+            caught_up,
+            "the sweep reaches CaughtUp over the 700-block empty stretch"
         );
     }
 }

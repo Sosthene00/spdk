@@ -12,8 +12,6 @@
 //!   height-0 (mempool sentinel) never confirms.
 //! - **D4 identity probe**: [`probe_chain_identity`] fails fast on network /
 //!   genesis / hash@1 mismatch, refusing to scan.
-//! - **D6 zero-match grading**: [`ZeroMatchGate`] grades empty ranges
-//!   (warn → hard-fail above the tip-delta limit).
 //!
 //! Where an API *conflicts* rather than aligns, no forcing happens here —
 //! conflicts are recorded as findings on the integration card.
@@ -23,7 +21,6 @@ use chain_correctness::checkpoint::{ChainCheckpoint, ObservedBlock};
 use chain_correctness::depth;
 use chain_correctness::error::ChainIntegrityError;
 use chain_correctness::identity::{probe_identity, ObservedChainIdentity};
-use chain_correctness::zero_match::{ZeroMatchGrade, ZeroMatchTracker};
 
 use crate::monitor::error::ChainError;
 
@@ -181,92 +178,13 @@ pub fn probe_chain_identity(
         .map_err(|e| integrity_fact(&e))
 }
 
-/// D6 graded zero-match signal: `warn` → hard-fail once consecutive empty
-/// ranges cover more than the tip-delta limit (144 by default).
-///
-/// The gate can be **suspended** (CM-FIX, birth sweeps): a session bound at
-/// a birth checkpoint (`BindPoint::Birth` — genesis or wallet birthday)
-/// legitimately traverses long empty stretches (most history holds no
-/// payment for the wallet), so the cumulative gate would false-trip long
-/// before the sweep reaches the tip. A suspended gate records nothing and
-/// never hard-fails; the backend's per-block capability cross-check still
-/// refuses a lying backend. Resume sessions keep the gate armed. The
-/// suspension is SCOPED to the birth sweep (CM-FIX, grok fix-series review
-/// 2026-12-27 minors): the session re-arms the gate when a pull sweep
-/// reports `CaughtUp` — see [`ZeroMatchGate::rearm`].
-#[derive(Debug)]
-pub struct ZeroMatchGate {
-    tracker: ZeroMatchTracker,
-    suspended: bool,
-}
-
-impl Default for ZeroMatchGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ZeroMatchGate {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            tracker: ZeroMatchTracker::new(),
-            suspended: false,
-        }
-    }
-
-    /// Suspend the graded signal: `record_empty` records nothing and never
-    /// hard-fails (birth sweeps — see the type docs).
-    pub const fn suspend(&mut self) {
-        self.suspended = true;
-    }
-
-    /// Whether the graded signal is suspended.
-    #[must_use]
-    pub const fn is_suspended(&self) -> bool {
-        self.suspended
-    }
-
-    /// CM-FIX (grok fix-series review 2026-12-27, minors): re-arm the graded
-    /// signal — a birth sweep's suspension ends when the sweep reaches the
-    /// tip (the session re-arms the gate when a pull sweep reports
-    /// `CaughtUp`), so later FIRST-OBSERVED empty growth is graded again.
-    /// The tracker records nothing while suspended, so the graded signal
-    /// restarts clean.
-    pub const fn rearm(&mut self) {
-        self.suspended = false;
-    }
-
-    /// Record an empty range; `Ok(Warn)` while inside the limit,
-    /// `Err(Consistency)` once the graded signal hard-fails. A suspended
-    /// gate records nothing and stays at `Ok(Warn)`.
-    ///
-    /// # Errors
-    /// [`ChainError::Consistency`] when the graded signal hard-fails (D6).
-    pub fn record_empty(
-        &mut self,
-        range_len: u32,
-        tip_delta: u32,
-    ) -> Result<ZeroMatchGrade, ChainError> {
-        if self.suspended {
-            return Ok(ZeroMatchGrade::Warn);
-        }
-        self.tracker
-            .record_empty(range_len, tip_delta)
-            .map_err(|e| integrity_fact(&e))
-    }
-
-    /// Record a range with at least one match (resets the graded signal).
-    pub const fn record_match(&mut self) {
-        self.tracker.record_match();
-    }
-
-    /// Current grade without recording anything.
-    #[must_use]
-    pub const fn grade(&self) -> ZeroMatchGrade {
-        self.tracker.grade()
-    }
-}
+// CM-R2 (owner ruling 2026-12-31): the D-J session-level zero-match gate
+// (`ZeroMatchGate`) is REMOVED entirely — its premise was unsound (a resume
+// wallet closed for months faces the same >500-empty-block stretches as a
+// birth bind, so empty runs are the EXPECTED case for both and the gate
+// false-tripped real users). Empty stretches carry no special-casing on the
+// unified surface; liveness stays observable as coarse milestone logging in
+// the backends.
 
 #[cfg(test)]
 mod tests {
@@ -320,20 +238,5 @@ mod tests {
         let gate = DepthBuffer::new(10);
         assert!(!gate.confirms(6), "10-6+1 = 5 deep < 6");
         assert!(gate.confirms(5), "10-5+1 = 6 deep");
-    }
-
-    #[test]
-    fn zero_match_gate_grades_then_hard_fails() {
-        let mut gate = ZeroMatchGate::new();
-        for _ in 0..10 {
-            gate.record_empty(10, 5).expect("warn range");
-        }
-        assert!(matches!(gate.grade(), ZeroMatchGrade::Warn));
-        let mut gate = ZeroMatchGate::new();
-        let err = gate.record_empty(200, 0).unwrap_err();
-        assert!(matches!(
-            err,
-            ChainError::Consistency { .. }
-        ));
     }
 }

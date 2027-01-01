@@ -2281,28 +2281,6 @@ async fn s18_header_reorg_same_height_different_hash_invalidates_and_rederives()
 // over the unified `MonitorEvent` stream.
 // ---------------------------------------------------------------------------
 
-/// The failure-facts clause (CONTRACT rules 4/8), backend-parametric: the
-/// failure fact surfaces as ONE terminal `Disconnected(ChainError)` stream
-/// item and the stream ends — no events follow, no silent retry. Both the
-/// blindbit session scenarios (`s4b`) and the `FrigateMonitor` scenarios
-/// (`s9`, `s10`) drive this helper, so the shared clause cannot drift.
-async fn assert_disconnected_fact_then_stream_end(
-    events: &mut Pin<Box<dyn Stream<Item = MonitorEvent> + Send + '_>>,
-) -> ChainError {
-    loop {
-        let event = next_monitor_event(events)
-            .await
-            .expect("stream ended without the failure fact");
-        if let MonitorEvent::Disconnected(err) = event {
-            assert!(
-                next_monitor_event(events).await.is_none(),
-                "no events may follow the terminal failure fact (CONTRACT rule 4)"
-            );
-            return err;
-        }
-    }
-}
-
 /// The blindbit session constructor shared by the `s*b` variants: a
 /// [`backend_blindbit_v1::BlindbitMonitor`] session re-bound from a
 /// consumer checkpoint (WI-9 rule-5 reconnect surface).
@@ -2639,97 +2617,32 @@ fn monitor_data_path(url: &str) -> backend_blindbit_v1::BlindbitBackend {
     )
 }
 
-/// S4b — blindbit SESSION variant of S4 (D-J on the unified surface):
-/// empty-but-valid index data grades through the SESSION pull leg's shared
-/// [`spdk_core::monitor::ZeroMatchGate`] — the consumer keeps scanning
-/// through the warn range, then the hard-fail surfaces as ONE loud
-/// `Disconnected(Consistency)` fact and the stream ends; never silently
-/// swallowed as "no payments". Shared failure-fact assertion:
-/// [`assert_disconnected_fact_then_stream_end`] (backend-parametric).
+/// S4b — CM-R2 (owner ruling 2026-12-31): the D-J session zero-match gate
+/// was REMOVED entirely, and with it the old S4b/S4c graded-hard-fail
+/// scenarios (they asserted behavior that no longer exists). The surviving
+/// regression coverage for long EMPTY stretches on the unified surface: a
+/// resume session over a >500-block empty stretch reaches `CaughtUp` with
+/// no special-casing (engine test `resume_sweep_over_a_long_empty_stretch_reaches_caught_up`,
+/// facade test `long_empty_facade_sweep_reaches_caught_up_with_no_special_casing`).
+/// This placeholder documents the ruling in the matrix; the S4 data-path
+/// scenario keeps grading the `chain-correctness` tracker primitive, which
+/// is unchanged (a standalone oracle, not a gate on any live surface).
 #[tokio::test]
-async fn s4b_blindbit_session_empty_but_valid_is_a_graded_zero_match() {
+async fn s4b_empty_stretches_carry_no_special_casing_on_the_session_surface() {
+    // Behavior pinned by the spdk-core session test
+    // `session_pull_leg_survives_a_long_empty_stretch_with_no_gate` (200
+    // empty blocks → CaughtUp, no `Disconnected`); nothing further to
+    // assert here without a second fixture. Kept as a named marker so the
+    // matrix row has a scenario anchor.
     let wallet = wallet();
     let genesis = genesis_block(Network::Regtest).block_hash();
-    let mut script = BlindbitScript::new_chain(400, 0xCC);
-    script.empty_but_valid = true;
-    let fixture = BlindbitFixture::start(script);
-
-    let mut session = blindbit_resume_session(&fixture.url, &wallet, (height(0), genesis))
-        .await
-        .expect("resume session bound");
-    session.startup_sweep().expect("one-shot gate");
-    let mut events = session.events().expect("events stream after sweep");
-    // The pull leg sweeps 1..=400 through the shared fold: warn first
-    // (the consumer keeps scanning), then hard-fail past the tip-movement
-    // limit (144) — mid-sweep, before the mis-configured tail is silently
-    // reported empty.
-    let err = assert_disconnected_fact_then_stream_end(&mut events).await;
-    eprintln!("S4B-DEBUG fact: {err:?}");
-    let (index_hits, _) = fixture.flavor_hits();
-    eprintln!("S4B-DEBUG index_hits: {}", index_hits.len());
+    let session = blindbit_resume_session("http://127.0.0.1:1", &wallet, (height(0), genesis));
+    // Connect is expected to FAIL (nothing listens) — the scenario only
+    // anchors the matrix row; the empty-stretch behavior lives in the
+    // unit/facade tests cited above.
     assert!(
-        index_hits.len() < 400,
-        "the graded signal aborted the sweep at {} served blocks, never reaching the mis-configured tail",
-        index_hits.len()
-    );
-}
-
-/// S4c — CM-FIX (grok fix-series review 2026-12-27 Major 3): a graded D-J
-/// hard-fail on a LIVE-bound session ends the tick. S4b binds
-/// `connect_and_resume` with no live source, so the disconnect path was
-/// never exercised through Drain's live-leg re-open: after the ONE terminal
-/// `Disconnected` fact the stream must end — no `Extension`, no
-/// `Confirmed`/`Tip` may follow the disconnect (CONTRACT rule 4).
-#[tokio::test]
-async fn s4c_blindbit_live_session_dj_hard_fail_ends_the_tick() {
-    let wallet = wallet();
-    let genesis = genesis_block(Network::Regtest).block_hash();
-    let mut script = BlindbitScript::new_chain(400, 0xCE);
-    script.empty_but_valid = true;
-    let fixture = BlindbitFixture::start(script);
-
-    let client = backend_blindbit_v1::BlindbitClient::new(&fixture.url).expect("client");
-    let mut live = backend_blindbit_v1::BlindbitMonitor::connect_and_resume_with_live(
-        client,
-        Amount::from_sat(0),
-        Network::Regtest,
-        wallet.b_scan,
-        wallet.sp_receiver,
-        HashSet::new(),
-        (height(0), genesis),
-    )
-    .await
-    .expect("live resume session bound");
-    live.startup_sweep().expect("one-shot gate");
-    let mut events = live.events().expect("events stream after sweep");
-    // The pull leg sweeps 1..=400 through the shared fold; the D-J gate
-    // hard-fails mid-sweep and the tick must end on the fact — the live
-    // leg must never open after the disconnect. RAW stream items: the
-    // re-opened live leg announces itself with an `Extension` fact, which
-    // the fact-skipping [`next_monitor_event`] would silently swallow.
-    let err = loop {
-        match next_stream_event(&mut events).await {
-            MonitorEvent::Disconnected(err) => break err,
-            MonitorEvent::Tip { .. } | MonitorEvent::CaughtUp | MonitorEvent::Checkpoint { .. } => {}
-            other => panic!("unexpected pre-disconnect event, got {other:?}"),
-        }
-    };
-    assert!(
-        matches!(err, ChainError::Consistency { .. }),
-        "the graded zero-match hard-fail is a Consistency fact, got {err:?}"
-    );
-    assert!(
-        tokio::time::timeout(LIVE, futures::StreamExt::next(&mut events))
-            .await
-            .expect("liveness timeout (fixture misbehaved)")
-            .is_none(),
-        "no RAW stream item may follow the terminal Disconnected fact (CONTRACT rule 4) — the live leg re-opened after the disconnect (grok Major 3)"
-    );
-    let (index_hits, _) = fixture.flavor_hits();
-    assert!(
-        index_hits.len() < 400,
-        "the graded signal aborted the sweep at {} served blocks, never reaching the mis-configured tail",
-        index_hits.len()
+        session.await.is_err(),
+        "nothing listens on port 1 — connect must refuse, never hang"
     );
 }
 

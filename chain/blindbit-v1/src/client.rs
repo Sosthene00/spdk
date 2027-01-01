@@ -194,7 +194,17 @@ impl BlindbitClient {
 
         let body = ForwardTxRequest::new(tx_hex);
 
-        let res = self.client.post(url.clone()).json(&body).send().await?;
+        // CM-R2 anti-hang coverage: every GET endpoint is bounded by
+        // `get_json`'s 5 s request timeout; the one POST carries the SAME
+        // per-request bound — a hung server must fail the request, never
+        // hang the caller unboundedly.
+        let res = self
+            .client
+            .post(url.clone())
+            .json(&body)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?;
         decode_response::<Txid>(res, url).await
     }
 
@@ -252,5 +262,49 @@ mod tests {
     #[test]
     fn garbage_still_fails() {
         assert!(BlindbitClient::new("::").is_err());
+    }
+
+    /// CM-R2 anti-hang coverage: a HUNG server (accepts the connection,
+    /// never responds) must fail the request through the client's
+    /// per-request timeout — never hang the pull/live legs unboundedly.
+    /// Every GET endpoint is bounded by `get_json`'s 5 s request timeout;
+    /// this pins the same bound on the one POST (`forward-tx`). Red-first
+    /// against the unbounded POST.
+    #[tokio::test]
+    async fn hung_server_post_times_out_instead_of_hanging() {
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().expect("bound addr").port();
+        // Accept and hold the connection open WITHOUT ever responding.
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+        });
+
+        let client = BlindbitClient::new(&format!("http://127.0.0.1:{port}"))
+            .expect("client");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.forward_tx("00".to_owned()),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "forward_tx must fail on its own per-request timeout — it hung \
+             past 10 s against a server that never responds (no timeout bound)"
+        );
+        let send_err = result.expect("bounded").expect_err("hung server must error");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the per-request timeout (5 s) fires before the outer bound"
+        );
+        assert!(
+            format!("{send_err:#}").contains("timed out"),
+            "the failure is a request timeout, got {send_err:#}"
+        );
     }
 }

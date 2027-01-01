@@ -18,7 +18,6 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bitcoin::absolute::Height;
@@ -44,23 +43,24 @@ pub fn spender_unattested() -> Txid {
     core_spender_unattested()
 }
 
-/// Graded empty signal (D6): warn after this many consecutive zero-match
-/// blocks.
-pub const DEFAULT_EMPTY_WARN_AFTER: u32 = 100;
-/// Graded empty signal (D6): hard-fail after this many consecutive
-/// zero-match blocks, when the stretch also extends below the tip delta.
-pub const DEFAULT_EMPTY_FAIL_AFTER: u32 = 500;
-/// Graded empty signal (D6): zero-match blocks within this distance of the
-/// tip are exempt from the hard-fail (recent blocks are legitimately empty).
-pub const DEFAULT_EMPTY_TIP_DELTA: u32 = 10;
+/// CM-R2 (owner ruling 2026-12-31): the D-J graded empty signal is removed
+/// entirely — empty stretches are the EXPECTED case for both a birth bind
+/// and a months-closed resume, so no zero-match gate may exist to
+/// false-trip on them. Liveness over a long silent sweep stays observable
+/// as coarse milestone logging only (see `EMPTY_MILESTONE_BLOCKS`).
+///
+/// Coarse EMPTY-RANGE progress-log interval: one log line every this many
+/// consecutive zero-match blocks, so a long silent sweep stays visible in
+/// logs. Logging only — never an error, never a gate.
+pub const EMPTY_MILESTONE_BLOCKS: u32 = 10_000;
 
 /// The blindbit-v1 backend as a [`ChainMonitorCore`]: pull-shaped truth leg
-/// over the full tweak index, with capability probe, backend-verified tip
-/// and graded empty signal integrated.
+/// over the full tweak index, with capability probe and backend-verified
+/// tip integrated.
 ///
 /// Cheaply cloneable (WI-7): every clone shares ONE matcher state (the
 /// rolling owned-outpoint set inside the `Arc`'d [`LocalScanCore`]) and ONE
-/// graded empty counter, so the live-delta leg ([`crate::live::
+/// empty-milestone counter, so the live-delta leg ([`crate::live::
 /// BlindbitLiveSource`]) and the pull core are the same matching instance.
 #[derive(Debug, Clone)]
 pub struct BlindbitMonitor {
@@ -84,26 +84,15 @@ struct BlindbitMonitorInner {
     /// server's self-report at connect). Anchors the genesis birth
     /// checkpoint (`BindPoint::Birth(None)`).
     network: Network,
-    /// Provisional tip reported by the capability probe. Used **only** for
-    /// the graded empty-signal geometry; a bare height is never a
-    /// checkpoint (D4).
+    /// Provisional tip reported by the capability probe. Used **only** as
+    /// the degraded D5 depth-attribution fallback when the attested tip is
+    /// unreachable; a bare height is never a checkpoint (D4).
     provisional_tip: Height,
-    /// Interior-mutable so the shared `Arc` state can grade the rolling
-    /// empty signal through `&self`; clones share ONE counter.
-    consecutive_empty: Arc<Mutex<u32>>,
-    empty_warn_after: u32,
-    empty_fail_after: u32,
-    empty_tip_delta: u32,
-    /// CM-R1: the D-J birth-sweep suspension of the per-block graded empty
-    /// signal. `true` while a FIRST-run (birth) sweep is in flight — empty
-    /// stretches are the expected case in full history, so the graded
-    /// signal would false-trip long before the sweep reaches the tip. The
-    /// flag is shared by every clone (same `Arc`), set by
-    /// `resume_session` for birth binds and re-armed when the birth
-    /// sweep's pull stream reaches its end block (`block_data_stream`) —
-    /// the engine-side counterpart of the session re-arming its own
-    /// zero-match gate on `CaughtUp`.
-    birth_sweep: Arc<AtomicBool>,
+    /// CM-R2 liveness: rolling consecutive-empty-block count for the coarse
+    /// milestone log (logging only, never an error). Interior-mutable so
+    /// the shared `Arc` state can count through `&self`; clones share ONE
+    /// counter and a match resets it.
+    empty_progress: Arc<Mutex<u32>>,
 }
 
 impl BlindbitMonitorInner {
@@ -192,11 +181,7 @@ impl BlindbitMonitorInner {
             caps: CapabilitySet::none().with_verified_tip_with_hash(),
             network: expected_network,
             provisional_tip: info.height,
-            consecutive_empty: Arc::new(Mutex::new(0)),
-            empty_warn_after: DEFAULT_EMPTY_WARN_AFTER,
-            empty_fail_after: DEFAULT_EMPTY_FAIL_AFTER,
-            empty_tip_delta: DEFAULT_EMPTY_TIP_DELTA,
-            birth_sweep: Arc::new(AtomicBool::new(false)),
+            empty_progress: Arc::new(Mutex::new(0)),
         })
     }
 
@@ -354,7 +339,7 @@ impl BlindbitMonitorInner {
                 spent_by: spender_unattested(),
             })
             .collect();
-        self.grade_empty_range(block_height, &matched_outputs, &matched_inputs)?;
+        self.record_empty_milestone(block_height, &matched_outputs, &matched_inputs);
 
         Ok(BlockDataBundle {
             height: block_height,
@@ -370,47 +355,29 @@ impl BlindbitMonitorInner {
         })
     }
 
-    /// Graded empty signal (D6): zero-match blocks warn first, then
-    /// hard-fail once the consecutive empty stretch exceeds the fail
-    /// threshold **and** extends more than the tip delta below the
-    /// provisional tip (recent blocks near the tip are legitimately empty).
-    fn grade_empty_range(
+    /// CM-R2 liveness (logging only, never an error): count consecutive
+    /// zero-match blocks and log ONE coarse milestone line every
+    /// [`EMPTY_MILESTONE_BLOCKS`] of them, so a long silent sweep stays
+    /// visible in logs. A match resets the count. This replaces the removed
+    /// D-J graded empty signal — no gate, no hard-fail, no thresholds.
+    fn record_empty_milestone(
         &self,
         block_height: Height,
         matched_outputs: &[MatchedOutput],
         matched_inputs: &[MatchedInput],
-    ) -> Result<(), ChainError> {
-        // CM-R1: suspended for a BIRTH sweep (D-J — empty stretches are the
-        // expected case in full history); the session's zero-match gate
-        // carries the same suspension and this flag is re-armed when the
-        // birth sweep's pull stream reaches its end block.
-        if self.birth_sweep.load(Ordering::Relaxed) {
-            return Ok(());
+    ) {
+        let mut progress = self.empty_progress.lock().expect("empty-progress lock");
+        if matched_outputs.is_empty() && matched_inputs.is_empty() {
+            *progress = progress.saturating_add(1);
+            if (*progress).is_multiple_of(EMPTY_MILESTONE_BLOCKS) {
+                log::info!(
+                    "blindbit monitor: {progress} consecutive zero-match blocks \
+                     (liveness milestone at block {block_height}; logging only)"
+                );
+            }
+        } else {
+            *progress = 0;
         }
-        if !matched_outputs.is_empty() || !matched_inputs.is_empty() {
-            *self.consecutive_empty.lock().expect("empty-signal lock") = 0;
-            return Ok(());
-        }
-        let empty = {
-            let mut counter = self.consecutive_empty.lock().expect("empty-signal lock");
-            *counter += 1;
-            *counter
-        };
-        if empty == self.empty_warn_after {
-            log::warn!("blindbit monitor: {empty} consecutive zero-match blocks (graded signal)");
-        }
-        let tip_floor = self
-            .provisional_tip
-            .to_consensus_u32()
-            .saturating_sub(self.empty_tip_delta);
-        if empty >= self.empty_fail_after && block_height.to_consensus_u32() < tip_floor {
-            return Err(ChainError::Consistency {
-                detail: format!(
-                    "{empty} consecutive zero-match blocks below the tip delta — refusing to scan blindly"
-                ),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -504,25 +471,6 @@ impl BlindbitMonitor {
         })
     }
 
-    /// Builder: override the graded empty-signal thresholds (D6). The
-    /// rebuilt shared state keeps the SAME `Arc`'d matcher, so the rolling
-    /// owned-outpoint set survives the override.
-    #[must_use]
-    pub fn with_empty_signal_thresholds(
-        self,
-        warn_after: u32,
-        fail_after: u32,
-        tip_delta: u32,
-    ) -> Self {
-        let mut inner = (*self.inner).clone();
-        inner.empty_warn_after = warn_after;
-        inner.empty_fail_after = fail_after;
-        inner.empty_tip_delta = tip_delta;
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
     /// Backend-verified tip `(height, block_hash)` (D4) — see
     /// [`BlindbitMonitorInner::verified_tip`].
     pub async fn verified_tip(&self) -> Result<(Height, BlockHash), ChainError> {
@@ -563,13 +511,7 @@ impl BlindbitMonitor {
             BindPoint::CaughtUp => monitor.verified_tip().await?,
             BindPoint::Birth(birthday) => monitor.birth_checkpoint(birthday).await?,
         };
-        Self::resume_session(
-            monitor,
-            checkpoint,
-            matches!(bind, BindPoint::Birth(_)),
-            false,
-        )
-        .await
+        Self::resume_session(monitor, checkpoint, false).await
     }
 
     /// Like [`BlindbitMonitor::connect_and_bind`], with the WI-7 live leg
@@ -604,13 +546,7 @@ impl BlindbitMonitor {
             BindPoint::CaughtUp => monitor.verified_tip().await?,
             BindPoint::Birth(birthday) => monitor.birth_checkpoint(birthday).await?,
         };
-        Self::resume_session(
-            monitor,
-            checkpoint,
-            matches!(bind, BindPoint::Birth(_)),
-            true,
-        )
-        .await
+        Self::resume_session(monitor, checkpoint, true).await
     }
 
     /// WI-9 (rule 5 reconnect): bind a session whose pull leg re-sweeps from
@@ -646,7 +582,6 @@ impl BlindbitMonitor {
             owned_outpoints,
             checkpoint,
             false,
-            false,
         )
         .await
     }
@@ -670,48 +605,10 @@ impl BlindbitMonitor {
             sp_receiver,
             owned_outpoints,
             checkpoint,
-            false,
             true,
         )
         .await
     }
-
-    /// CM-R1 (facade birth flag): like [`Self::connect_and_resume_with_live`],
-    /// but the binding is the wallet's FIRST run (a birth bind at a
-    /// consumer-supplied checkpoint — the genesis or `(birthday - 1, hash)`
-    /// pair a first-run wallet hands the facade). The checkpoint is verified
-    /// exactly as in [`Self::connect_and_resume_inner`], and the D-J graded
-    /// zero-match gate is suspended for the first sweep (empty stretches are
-    /// the EXPECTED case in full history — the cumulative gate would
-    /// false-trip into a `Disconnected` fact long before the sweep reaches
-    /// the tip); the session re-arms the gate when the sweep reports
-    /// `CaughtUp`, so post-catch-up empty growth is graded again. A RESUME
-    /// from a persisted checkpoint belongs to
-    /// [`Self::connect_and_resume_with_live`] (gate armed) — a persisted
-    /// checkpoint was already caught up once.
-    pub async fn connect_and_resume_first_run_with_live(
-        client: BlindbitClient,
-        dust_limit: Amount,
-        expected_network: Network,
-        b_scan: SecretKey,
-        sp_receiver: SpReceiver,
-        owned_outpoints: HashSet<OutPoint>,
-        checkpoint: (Height, BlockHash),
-    ) -> Result<MonitorSession<Self>, ChainError> {
-        Self::connect_and_resume_inner(
-            client,
-            dust_limit,
-            expected_network,
-            b_scan,
-            sp_receiver,
-            owned_outpoints,
-            checkpoint,
-            true,
-            true,
-        )
-        .await
-    }
-
 
     /// Shared consumer-resume binding (D4, owner unpark 2026-12-30): the
     /// consumer's persisted checkpoint hash is verified against the
@@ -729,7 +626,6 @@ impl BlindbitMonitor {
         sp_receiver: SpReceiver,
         owned_outpoints: HashSet<OutPoint>,
         checkpoint: (Height, BlockHash),
-        birth: bool,
         with_live: bool,
     ) -> Result<MonitorSession<Self>, ChainError> {
         let monitor = Self::connect(
@@ -776,7 +672,7 @@ impl BlindbitMonitor {
             }
             Err(err) => return Err(err),
         }
-        Self::resume_session(monitor, checkpoint, birth, with_live).await
+        Self::resume_session(monitor, checkpoint, with_live).await
     }
 
     /// Shared binding: verify the tip, arm the session's pull leg (D4/D-D)
@@ -784,13 +680,10 @@ impl BlindbitMonitor {
     /// checkpoint is the CALLER's ([`BindPoint::CaughtUp`] the
     /// backend-verified tip; [`BindPoint::Birth`] genesis or `birthday - 1`
     /// with a data-path-attested hash; `connect_and_resume` the consumer's
-    /// persisted checkpoint, WI-9). `birth` marks a BIRTH session: the D-J
-    /// graded zero-match gate is suspended for its sweeps (empty stretches
-    /// are the expected case in full history).
+    /// persisted checkpoint, WI-9).
     async fn resume_session(
         mut monitor: Self,
         checkpoint: (Height, BlockHash),
-        birth: bool,
         with_live: bool,
     ) -> Result<MonitorSession<Self>, ChainError> {
         let (height, hash) = monitor.verified_tip().await?;
@@ -800,22 +693,6 @@ impl BlindbitMonitor {
             inner.core.set_verified_tip((height, hash));
         }
         let mut session = MonitorSession::new(monitor.clone(), checkpoint);
-        if birth {
-            // CM-R1: suspend the ENGINE-side graded empty signal too — the
-            // session's zero-match gate is only one of the two gates that
-            // would false-trip on a full-history sweep.
-            monitor.inner.birth_sweep.store(true, Ordering::Relaxed);
-            // D-J: empty stretches are the EXPECTED case in a birth sweep
-            // (most history holds no payment for this wallet) — the
-            // cumulative gate would false-trip into a `Disconnected` fact
-            // long before the sweep reaches the tip. The per-block
-            // capability cross-check still refuses a lying backend. The
-            // suspension is SCOPED to the birth sweep (CM-FIX, grok
-            // fix-series review 2026-12-27 minors): the session re-arms the
-            // gate when the sweep reports `CaughtUp`, so post-catch-up empty
-            // growth is graded again.
-            session = session.with_zero_match_suspended();
-        }
         if with_live {
             session = session.with_live_source(
                 Box::new(crate::live::BlindbitLiveSource::new(monitor)),
@@ -886,8 +763,7 @@ impl ChainMonitorCore for BlindbitMonitorInner {
         // The pull core is the shared `LocalScanCore` (WI-6): full tweak
         // index, shared matcher, rolling owned-outpoint set. This wrapper
         // only adds the blindbit-specific D5 depth attribution and the
-        // graded empty signal.
-        let end = range.end().to_consensus_u32();
+        // CM-R2 empty-milestone liveness logging.
         let inner = self.core.block_data_stream(range);
         Box::pin(
             stream::once(async move { (self.depth_tip().await, inner) }).flat_map(
@@ -900,20 +776,13 @@ impl ChainMonitorCore for BlindbitMonitorInner {
                                         .confirmations(bundle.height.to_consensus_u32()),
                                     ..bundle
                                 };
-                                self.grade_empty_range(
+                                // CM-R2: liveness milestone logging only —
+                                // no graded gate exists anymore.
+                                self.record_empty_milestone(
                                     bundle.height,
                                     &bundle.matched_outputs,
                                     &bundle.matched_inputs,
-                                )?;
-                                // CM-R1: the birth sweep reached its end
-                                // block — re-arm the graded signal so
-                                // post-catch-up empty growth grades again
-                                // (the session re-arms its own zero-match
-                                // gate on `CaughtUp`).
-                                if bundle.height.to_consensus_u32() == end {
-                                    self.birth_sweep
-                                        .store(false, Ordering::Relaxed);
-                                }
+                                );
                                 Ok(bundle)
                             }
                             Err(fact) => Err(fact),
@@ -1556,53 +1425,58 @@ mod tests {
         );
     }
 
-    /// CM-R1: a BIRTH sweep over a >500-block EMPTY stretch must complete —
-    /// the per-block graded empty signal (`grade_empty_range`, fail threshold
-    /// 500) is suspended alongside the session's zero-match gate for a birth
-    /// bind, and re-arms when the birth sweep's pull reaches its end block (the
-    /// engine-side counterpart of the session re-arming on `CaughtUp`).
+    /// CM-R2 (owner ruling 2026-12-31): a RESUME sweep (the previously
+    /// gate-armed path) over a >500-block EMPTY stretch completes with no
+    /// special-casing — the D-J graded machinery is removed entirely
+    /// (engine `grade_empty_range`, the `empty_*` thresholds and the
+    /// session `ZeroMatchGate`), because empty stretches are the EXPECTED
+    /// case for a resume wallet that was closed for months, exactly as for
+    /// a birth bind. Red-first against the pre-removal tree, where the
+    /// armed gates hard-failed this sweep into a `Disconnected` fact.
     #[test]
-    fn birth_sweep_over_a_long_empty_stretch_suspends_the_graded_empty_signal() {
-        const TIP: u32 = 700; // > DEFAULT_EMPTY_FAIL_AFTER (500) empty blocks.
+    fn resume_sweep_over_a_long_empty_stretch_reaches_caught_up() {
+        const TIP: u32 = 700; // > the old DEFAULT_EMPTY_FAIL_AFTER (500).
         let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
         let (scan_sk, receiver, output_key, tweak) = live_fixture();
 
         let routes = birth_sweep_routes(TIP, None, &output_key, &tweak.to_string());
         let server = spawn_mock(routes);
 
+        let mainnet_genesis: BlockHash = MAINNET_GENESIS.parse().expect("genesis hash");
         let client = BlindbitClient::new(&url(server.port)).expect("client");
-        let mut session = block_on(BlindbitMonitor::connect_and_bind(
+        let mut session = block_on(BlindbitMonitor::connect_and_resume(
             client,
             Amount::from_sat(1_000),
             Network::Bitcoin,
             scan_sk,
             receiver,
             HashSet::new(),
-            BindPoint::Birth(None),
+            (height(0), mainnet_genesis),
         ))
-        .expect("birth session");
+        .expect("resume session at the genesis checkpoint");
         session.startup_sweep().expect("sweep");
         let events: Vec<_> =
             block_on(session.events().expect("events").collect::<Vec<_>>());
         assert!(
             events.iter().all(|e| !matches!(e, MonitorEvent::Disconnected(_))),
-            "a birth sweep over {TIP} empty blocks must NOT trip the graded empty signal, got {events:?}"
+            "a resume sweep over {TIP} empty blocks must NOT trip any zero-match \
+             gate (CM-R2: the gate is removed), got {events:?}"
         );
         assert!(
             events.iter().any(|e| matches!(e, MonitorEvent::CaughtUp)),
-            "the birth sweep reaches CaughtUp over the long empty stretch, got {events:?}"
+            "the resume sweep reaches CaughtUp over the long empty stretch, got {events:?}"
         );
     }
 
     /// CM-FIX: a birth session bound at the wallet birthday checkpoints at
     /// `birthday - 1` with a data-path-attested hash (never the tip, never
-    /// a bare height), and the D-J graded zero-match gate is suspended —
-    /// this sweep crosses 200 consecutive empty blocks, which would
-    /// hard-fail an armed gate mid-sweep.
+    /// a bare height). The sweep crosses 201 consecutive empty blocks —
+    /// the expected case in history scanning (CM-R2: no gate exists to
+    /// trip on them).
     #[test]
-    fn birth_session_at_birthday_binds_at_birthday_minus_one_and_suspends_zero_match() {
+    fn birth_session_at_birthday_binds_at_birthday_minus_one() {
         const BIRTHDAY: u32 = 100;
-        const TIP: u32 = 300; // 201 empty swept blocks — past the D-J limit.
+        const TIP: u32 = 300; // 201 empty swept blocks.
         let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
         let (scan_sk, receiver, output_key, tweak) = live_fixture();
         let hash_a: BlockHash = HASH_A.parse().expect("hash");
@@ -1793,49 +1667,6 @@ mod tests {
         assert!(
             matches!(item, Some(Err(ChainError::FetchFailed { .. }))),
             "got {item:?}"
-        );
-    }
-
-    /// Empty-but-valid data is graded: hard-fail once the consecutive empty
-    /// stretch exceeds the threshold below the tip, exempt within the tip
-    /// delta (D6).
-    #[test]
-    fn graded_empty_signal_hard_fails_below_tip() {
-        let mut routes = vec![
-            ("/info".to_owned(), 200, info_json("main", 900, true, true, true)),
-            ("/filter/new-utxos/0".to_owned(), 200, filter_json(MAINNET_GENESIS, 0)),
-        ];
-        for h in [100u32, 101] {
-            routes.push((format!("/tweak-index/{h}"), 200, "[]".to_owned()));
-            routes.push((format!("/filter/new-utxos/{h}"), 200, filter_json(HASH_A, h)));
-            routes.push((format!("/filter/spent/{h}"), 200, filter_json(HASH_A, h)));
-            routes.push((format!("/utxos/{h}"), 200, "[]".to_owned()));
-        }
-        let server = spawn_mock(routes.clone());
-        let monitor = connect_monitor(server.port, Network::Bitcoin)
-            .with_empty_signal_thresholds(1, 2, 0);
-
-        let items: Vec<_> =
-            block_on(monitor.block_data_stream(height(100)..=height(101)).collect::<Vec<_>>());
-        assert!(
-            items[0].is_ok(),
-            "first empty block still streams: {items:?}"
-        );
-        assert!(
-            matches!(items[1], Err(ChainError::Consistency { .. })),
-            "graded hard-fail once past the threshold below the tip: {items:?}"
-        );
-
-        // Within the tip delta the stretch is exempt (recent blocks are
-        // legitimately empty).
-        let server = spawn_mock(routes.clone());
-        let monitor = connect_monitor(server.port, Network::Bitcoin)
-            .with_empty_signal_thresholds(1, 2, 900);
-        let items: Vec<_> =
-            block_on(monitor.block_data_stream(height(100)..=height(101)).collect::<Vec<_>>());
-        assert!(
-            items.iter().all(Result::is_ok),
-            "no hard-fail within the tip delta: {items:?}"
         );
     }
 
