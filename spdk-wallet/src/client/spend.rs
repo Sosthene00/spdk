@@ -2,14 +2,10 @@ use std::collections::HashMap;
 
 use anyhow::{Error, Result};
 use bitcoin::absolute::LockTime;
-use bitcoin::hashes::Hash as _;
 use bitcoin::key::TapTweak as _;
-use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
-use bitcoin::sighash::{Prevouts, SighashCache};
-use bitcoin::taproot::Signature;
 use bitcoin::transaction::Version;
 use bitcoin::{
-    Amount, Network, OutPoint, ScriptBuf, Sequence, TapLeafHash, Transaction, TxIn, TxOut, Witness,
+    Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
 };
 use silentpayments::utils::sending::PartialSecret;
 use silentpayments::{Network as SpNetwork, SilentPaymentCode, utils as sp_utils};
@@ -336,89 +332,6 @@ impl SpClient {
         Ok(unsigned_transaction)
     }
 
-    fn taproot_sighash<
-        T: std::ops::Deref<Target = Transaction> + std::borrow::Borrow<Transaction>,
-    >(
-        hash_ty: bitcoin::TapSighashType,
-        prevouts: &[TxOut],
-        input_index: usize,
-        cache: &mut SighashCache<T>,
-        tapleaf_hash: Option<TapLeafHash>,
-    ) -> Result<Message, Error> {
-        let prevouts = Prevouts::All(prevouts);
-
-        let sighash = match tapleaf_hash {
-            Some(leaf_hash) => cache.taproot_script_spend_signature_hash(
-                input_index,
-                &prevouts,
-                leaf_hash,
-                hash_ty,
-            )?,
-            None => cache.taproot_key_spend_signature_hash(input_index, &prevouts, hash_ty)?,
-        };
-        let msg = Message::from_digest(sighash.to_byte_array());
-        Ok(msg)
-    }
-
-    pub fn sign_transaction(
-        &self,
-        unsigned_tx: &SilentPaymentUnsignedTransaction,
-        aux_rand: &[u8; 32],
-    ) -> Result<Transaction> {
-        // TODO check that we have aux_rand, at least that it's not all `0`s
-        let b_spend = self.try_secret_spend_key()?;
-
-        let Some(to_sign) = unsigned_tx.unsigned_tx.as_ref() else {
-            return Err(Error::msg("Missing unsigned transaction"));
-        };
-
-        let mut signed = to_sign.clone();
-
-        let mut cache = SighashCache::new(to_sign);
-
-        let prevouts: Vec<_> = unsigned_tx
-            .selected_utxos
-            .iter()
-            .map(|(_, o)| o.txout.clone())
-            .collect();
-
-        let secp = Secp256k1::signing_only();
-        let sighash_type = bitcoin::TapSighashType::Default; // We impose Default for now
-
-        for (i, input) in to_sign.input.iter().enumerate() {
-            let tap_leaf_hash: Option<TapLeafHash> = None;
-
-            let msg = Self::taproot_sighash(sighash_type, &prevouts, i, &mut cache, tap_leaf_hash)?;
-
-            let (_, owned_output) = unsigned_tx
-                .selected_utxos
-                .iter()
-                .find(|(o, _)| o == &input.previous_output)
-                .ok_or_else(|| {
-                    Error::msg(format!("prevout for input {i} not in selected utxos"))
-                })?;
-
-            let sk = b_spend.add_tweak(&owned_output.tweak)?;
-
-            let keypair = Keypair::from_secret_key(&secp, &sk);
-
-            let signature = secp.sign_schnorr_with_aux_rand(&msg, &keypair, aux_rand);
-
-            let mut witness = Witness::new();
-            witness.push(
-                Signature {
-                    signature,
-                    sighash_type,
-                }
-                .to_vec(),
-            );
-
-            signed.input[i].witness = witness;
-        }
-
-        Ok(signed)
-    }
-
     pub fn partial_secret_for_selected_utxos(
         &self,
         selected_utxos: &[(OutPoint, DiscoveredOutput)],
@@ -449,7 +362,8 @@ impl SpClient {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::secp256k1::{Scalar, SecretKey};
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Keypair, Scalar, SecretKey, Secp256k1};
     use bitcoin::{Address, Txid};
 
     use super::*;

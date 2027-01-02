@@ -36,7 +36,6 @@ impl BitcoindScript {
 #[derive(Debug)]
 pub struct BitcoindFixture {
     addr: String,
-    script: Arc<Mutex<BitcoindScript>>,
 }
 
 impl BitcoindFixture {
@@ -53,7 +52,7 @@ impl BitcoindFixture {
                 std::thread::spawn(move || serve(stream, &served));
             }
         });
-        Self { addr, script }
+        Self { addr }
     }
 
     /// RPC URL for [`frigate::attest::BitcoindRpc::new`] (no credentials —
@@ -68,14 +67,6 @@ impl BitcoindFixture {
         &self.addr
     }
 
-    /// Restage a height's attested hash (explicit test action only).
-    pub fn set_hash(&self, height: u32, hash: BlockHash) {
-        self.script
-            .lock()
-            .expect("script lock")
-            .hashes
-            .insert(height, hash);
-    }
 }
 
 fn serve(mut stream: TcpStream, script: &Arc<Mutex<BitcoindScript>>) {

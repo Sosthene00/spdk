@@ -85,7 +85,6 @@ use futures::{Stream, StreamExt as _};
 use silentpayments::receiving::Receiver as SpReceiver;
 use spdk_core::monitor::{
     BackendExtension, ChainError, ChainMonitor as BackendSurface, MonitorEvent, MonitorSession,
-    validate_confirmed_spend_material,
 };
 #[cfg(feature = "frigate")]
 use spdk_core::monitor::OutputEvent;
@@ -229,6 +228,7 @@ impl FrigateConfig {
     ///
     /// [`ChainError::Consistency`] naming the first spend-less output.
     pub fn validated(self) -> Result<Self, ChainError> {
+        use spdk_core::monitor::validate_confirmed_spend_material;
         validate_confirmed_spend_material(&self.confirmed_outputs)?;
         Ok(self)
     }

@@ -1,9 +1,8 @@
-use std::io::Write as _;
 
 use anyhow::{Error, Result};
 use bitcoin::Network;
 use bitcoin::secp256k1::{Secp256k1, SecretKey};
-use silentpayments::bitcoin_hashes::{Hash as _, sha256};
+
 use silentpayments::receiving::{Label, Receiver};
 use silentpayments::{Network as SpNetwork, SilentPaymentCode, SpVersion};
 
@@ -88,24 +87,6 @@ impl SpClient {
             SpendKey::Public(_) => Err(Error::msg("Don't have secret key")),
             SpendKey::Secret(sk) => Ok(sk),
         }
-    }
-
-    pub fn client_fingerprint(&self) -> Result<[u8; 8]> {
-        let sp_code: SilentPaymentCode = self.receiving_code();
-        let scan_pk = sp_code.scan_key();
-        let spend_pk = sp_code.m_pubkey();
-
-        // take a fingerprint of the wallet by hashing its keys
-        let mut engine = sha256::HashEngine::default();
-        engine.write_all(&scan_pk.serialize())?;
-        engine.write_all(&spend_pk.serialize())?;
-        let hash = sha256::Hash::from_engine(engine);
-
-        // take first 8 bytes as fingerprint
-        let mut wallet_fingerprint = [0u8; 8];
-        wallet_fingerprint.copy_from_slice(&hash.to_byte_array()[..8]);
-
-        Ok(wallet_fingerprint)
     }
 }
 

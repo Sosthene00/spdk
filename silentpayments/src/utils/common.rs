@@ -10,7 +10,6 @@ use bech32::{FromBase32 as _, ToBase32 as _};
 #[cfg(any(feature = "sending", feature = "receiving"))]
 use bitcoin_hashes::Hash as _;
 use secp256k1::PublicKey;
-use secp256k1::constants::PUBLIC_KEY_SIZE;
 #[cfg(any(feature = "sending", feature = "receiving"))]
 use secp256k1::{Scalar, Secp256k1, SecretKey};
 
@@ -215,12 +214,6 @@ impl SilentPaymentKeyMaterial {
     /// `m_pubkey` is the spend pubkey (`B_m`), which may be labeled or not.
     pub const fn new_v0(scan_key: PublicKey, m_pubkey: PublicKey) -> Self {
         Self::new(SpVersion::ZERO, scan_key, m_pubkey)
-    }
-
-    pub fn try_from_byte_array_v0(bytes: &[u8; PUBLIC_KEY_SIZE * 2]) -> Result<Self> {
-        let scan_key = PublicKey::from_slice(&bytes[..PUBLIC_KEY_SIZE])?;
-        let m_pubkey = PublicKey::from_slice(&bytes[PUBLIC_KEY_SIZE..])?;
-        Ok(Self::new(SpVersion::ZERO, scan_key, m_pubkey))
     }
 
     pub const fn version(&self) -> SpVersion {
