@@ -31,7 +31,7 @@ pub use core::{
 pub use error::ChainError;
 pub use local::{LocalScanCore, spender_unattested};
 pub use fold::{DeliveryLeg, MonitorFold, SweepDiscovery};
-pub use observation::{Observation, Origin};
+pub use observation::{Observation, Origin, Stop};
 pub use events::{
     BackendExtension, MonitorEvent, OutputEvent, SpendEvent, events_for_block,
     validate_confirmed_spend_material,
