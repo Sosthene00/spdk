@@ -1824,6 +1824,42 @@ mod tests {
         assert_eq!(fold.checkpoint(), (h(2), hash(2)), "the checkpoint survives");
     }
 
+    /// Owner ruling (CM-N1 / matrix G-1 fix): a reorg does NOT purge
+    /// mempool candidates. `invalidate_from` touches owned rows, the
+    /// pending_* buffers, observed blocks and the depth tip — never
+    /// `unconfirmed`: a mempool transaction is unaffected by a reorg of
+    /// the confirmed chain and sits until a history sweep mines it (T14)
+    /// or the stream ends.
+    #[test]
+    fn a_reorg_keeps_mempool_candidates() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(1);
+
+        // A mempool candidate (height-0 batch) and a mined output with a
+        // spend anchored above the fork the reorg below must purge.
+        let candidates =
+            fold.on_sweep_discovery(&discovery(0, None, vec![(txid(9), 0, discovered())]));
+        assert!(
+            matches!(&candidates[0], MonitorEvent::Unconfirmed { height: 0, .. }),
+            "the height-0 batch surfaces a mempool candidate, got {candidates:?}"
+        );
+        fold.on_sweep_discovery(&discovery(2, Some(hash(2)), vec![(txid(1), 0, discovered())]));
+        fold.record_spend(&spend(1, 0, 2, 3), 3);
+        assert_eq!(fold.owned_rows.len(), 2, "a Confirmed row and a Spent row");
+
+        fold.invalidate_from(3).expect("fork above the checkpoint");
+        assert_eq!(
+            fold.owned_rows.len(),
+            1,
+            "the Spent row anchored on the dead chain is purged"
+        );
+        assert_eq!(
+            fold.unconfirmed(),
+            &[(txid(9), 0)],
+            "the reorg does NOT purge mempool candidates: a mempool tx is \
+             unaffected by a reorg and sits until mined"
+        );
+    }
+
     /// CM-FIX (grok review 2026-12-25 finding 5): the D5 gate applies to the
     /// SPEND's own block, not only to the spend's output. A confirmed spend
     /// of an already-deep output at a shallow block is held until the
