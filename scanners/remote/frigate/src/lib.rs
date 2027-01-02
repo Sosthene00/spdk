@@ -11,6 +11,7 @@
 mod adapter;
 pub mod attest;
 mod client;
+pub mod producer;
 mod scanner;
 
 pub use attest::BitcoindRpc;
@@ -18,4 +19,5 @@ pub use attest::BitcoindRpc;
 pub use adapter::{
     FrigateAdapter, FrigateMonitor, SweepDiscovery, frigate_capabilities, frigate_extension,
 };
+pub use producer::FrigateObservationProducer;
 pub use scanner::{FrigateEvent, FrigateScanner, FrigateStream, process_outputs};

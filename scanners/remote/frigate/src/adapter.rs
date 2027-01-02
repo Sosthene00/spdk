@@ -85,15 +85,15 @@ pub const fn frigate_capabilities() -> CapabilitySet {
 /// fails intermittently would otherwise never cross the budget while
 /// silently dropping outputs (F-rev1214, N5 — same budget as
 /// [`crate::scanner::FrigateScanner`]).
-const MAX_TX_FETCH_FAILURES: u32 = 10;
+pub(crate) const MAX_TX_FETCH_FAILURES: u32 = 10;
 
 /// A queued re-fetch: a `get_transaction` skipped below the failure budget
 /// (N5), kept so the fetch is retried in-run instead of dropping the
 /// transaction silently. `height` is the entry's confirming block height
 /// (`0` = mempool candidate leg).
-struct PendingFetch {
-    tweak_key: PublicKey,
-    height: u32,
+pub(crate) struct PendingFetch {
+    pub(crate) tweak_key: PublicKey,
+    pub(crate) height: u32,
 }
 
 /// Thin frigate wrapper over the shared monitor fold (WI-5a): the whole
@@ -196,6 +196,18 @@ pub struct FrigateMonitor {
     adapter: FrigateAdapter,
     swept: bool,
 }
+
+/// The transport pieces [`FrigateMonitor::into_transport`] hands to the
+/// CM-N4 Observation producer: client + socket driver, the scan keys, the
+/// labels and the persistent tracked-output set.
+pub(crate) type FrigateTransport = (
+    FrigateClient,
+    AsyncMutex<FrigateWorker>,
+    SecretKey,
+    SpReceiver,
+    Option<Vec<u32>>,
+    HashMap<ScriptBuf, HashSet<OutPoint>>,
+);
 
 impl FrigateMonitor {
     /// Connect to the frigate electrum backend and bind the adapter to
@@ -358,6 +370,22 @@ impl FrigateMonitor {
     pub fn with_confirm_depth(mut self, depth: u32) -> Self {
         self.adapter = self.adapter.with_confirm_depth(depth);
         self
+    }
+
+    /// CM-N4: hand the connected transport pieces to the Observation
+    /// producer ([`crate::producer::FrigateObservationProducer::from_monitor`]
+    /// wraps THIS monitor's flow). Crate-private: the producer surface shares
+    /// the attested connect (the bitcoind cross-check stays internal) and the
+    /// persistent tracked-output set; the engine itself is untouched.
+    pub(crate) fn into_transport(self) -> FrigateTransport {
+        (
+            self.client,
+            self.driver,
+            self.b_scan,
+            self.sp_receiver,
+            self.labels,
+            self.tracked_outputs,
+        )
     }
 
 }
@@ -684,7 +712,8 @@ async fn fold_single_history_entry(
         state.tracked_outputs,
         &discovered,
     )
-    .await?;
+    .await
+    .map_err(FrigateAdapter::disconnected)?;
 
     let outputs: Vec<(Txid, u32, DiscoveredOutput)> = discovered
         .into_iter()
@@ -1056,7 +1085,7 @@ async fn connect_and_subscribe(
 /// reconnect re-subscribe past the spend forever. Mempool legs (height 0)
 /// have no confirming block to be jumped past, so they do not cap the
 /// commit.
-fn commit_ceiling(
+pub(crate) fn commit_ceiling(
     retry_fetches: &HashMap<Txid, PendingFetch>,
     deferred_spends: &HashMap<ElectrumScriptHash, Vec<(Txid, u32)>>,
 ) -> Option<u32> {
@@ -1548,14 +1577,21 @@ async fn connect_client(host_url: &str) -> Result<(FrigateClient, FrigateWorker)
 
 /// Poll `driver` until `fut` finishes. The socket is idle unless the driver is
 /// polled, so every request and notification wait goes through here.
-async fn drive<T>(driver: &mut FrigateWorker, fut: impl Future<Output = T>) -> std::io::Result<T> {
+pub(crate) async fn drive<T>(driver: &mut FrigateWorker, fut: impl Future<Output = T>) -> std::io::Result<T> {
     FrigateClient::drive_worker(driver, fut).await
 }
 
-fn io_lost(err: &std::io::Error) -> MonitorEvent {
-    FrigateAdapter::disconnected(ChainError::ConnectionLost {
+/// The connection-lost fact ([`ChainError`] shape) shared with the CM-N4
+/// Observation producer; [`io_lost`] wraps it into the engine's
+/// [`MonitorEvent`] surface.
+pub(crate) fn connection_lost(err: &std::io::Error) -> ChainError {
+    ChainError::ConnectionLost {
         detail: format!("electrum connection ended: {err}"),
-    })
+    }
+}
+
+fn io_lost(err: &std::io::Error) -> MonitorEvent {
+    FrigateAdapter::disconnected(connection_lost(err))
 }
 
 /// Track discovered outpoints and subscribe each new script once.
@@ -1574,13 +1610,13 @@ fn io_lost(err: &std::io::Error) -> MonitorEvent {
 /// surface can convert the candidate later. A refused subscription is
 /// terminal (t4 parity): the script's pre-existing history rides only the
 /// subscribe response, so the script is unrecoverable on this stream.
-async fn subscribe_outputs(
+pub(crate) async fn subscribe_outputs(
     client: &FrigateClient,
     driver: &mut FrigateWorker,
     tracked_scripts: &mut HashMap<ElectrumScriptHash, HashSet<OutPoint>>,
     tracked_outputs: &mut HashMap<ScriptBuf, HashSet<OutPoint>>,
     discovered_outputs: &HashMap<OutPoint, DiscoveredOutput>,
-) -> Result<(), MonitorEvent> {
+) -> Result<(), ChainError> {
     for (outpoint, output) in discovered_outputs {
         tracked_outputs
             .entry(output.txout.script_pubkey.clone())
@@ -1599,11 +1635,11 @@ async fn subscribe_outputs(
 
         let request = request::ScriptHashSubscribe { script_hash };
         match drive(driver, client.scripthash_subscribe(request)).await {
-            Err(err) => return Err(io_lost(&err)),
+            Err(err) => return Err(connection_lost(&err)),
             Ok(Err(err)) => {
-                return Err(FrigateAdapter::disconnected(ChainError::SubscribeFailed {
+                return Err(ChainError::SubscribeFailed {
                     detail: format!("scripthash.subscribe for {script_hash} refused: {err}"),
-                }));
+                });
             }
             Ok(Ok(_)) => {}
         }
