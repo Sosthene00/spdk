@@ -9,6 +9,27 @@ describes only the facade consumer path — the deprecated items
 until Dana has migrated (ruling D-B) and removed afterwards. They no
 longer receive fixes — every fix goes into the unified surface.
 
+## Transaction signing is removed on this branch (CM-N0)
+
+The CM-N0 dead-surface cleanup deleted the wallet's transaction-signing
+implementation: `SpClient::sign_transaction` (with its taproot sighash
+helper), `SilentPaymentKeyMaterial::try_from_byte_array_v0`,
+`SpClient::client_fingerprint` and the mainnet derivation-path constants.
+This branch therefore cannot produce a signed transaction:
+`SpClient::finalize_transaction` still builds the unsigned transaction
+skeleton, but nothing converts it into a signed, broadcastable
+transaction.
+
+If you migrate to this branch today, you lose the ability to spend —
+wait for the restored signing surface before switching. The replacement
+plan is wallet-side signing built on the kept
+`SpClient::partial_secret_for_selected_utxos` (the partial secret is the
+signing material a wallet derives per selected UTXO) plus the
+`finalize_transaction` skeleton; a later CM-N build card restores a
+signing entry point on top of these. Dana itself is unaffected for now:
+it pins the separate `cygnet3/spdk@master` lineage, where the removed
+surface still exists.
+
 ## The facade surface
 
 - **One type.** `spdk_wallet::ChainMonitor`. After construction the

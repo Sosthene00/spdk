@@ -247,6 +247,13 @@ impl SpClient {
 
     /// Resolves silent-payment placeholder outputs to their final script
     /// pubkeys and assembles the [`Transaction`] skeleton (no witnesses yet).
+    ///
+    /// KEPT FOR DANA (CM-NC0): this has no in-workspace caller since the
+    /// CM-N0 signing removal, but Dana calls `SpClient::finalize_transaction`
+    /// over the Flutter Rust Bridge (`rust/src/api/wallet/transaction.rs:115`)
+    /// and mirrors [`SilentPaymentUnsignedTransaction`] — including its
+    /// `unsigned_tx` field — to Dart. Delete only after Dana stops
+    /// referencing it (D-B migration gate).
     pub fn finalize_transaction(
         mut unsigned_transaction: SilentPaymentUnsignedTransaction,
     ) -> Result<SilentPaymentUnsignedTransaction> {

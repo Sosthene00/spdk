@@ -59,6 +59,11 @@ pub struct SilentPaymentUnsignedTransaction {
     pub selected_utxos: Vec<(OutPoint, DiscoveredOutput)>,
     pub recipients: Vec<Recipient>,
     pub partial_secret: PartialSecret,
+    /// KEPT FOR DANA (CM-NC0): write-only in this workspace (only
+    /// `SpClient::finalize_transaction` fills it), but Dana calls
+    /// `finalize_transaction` over the Flutter Rust Bridge and mirrors this
+    /// struct to Dart (`rust/src/api/wallet/transaction.rs:115`). Delete only
+    /// alongside `finalize_transaction` after Dana migrates (D-B).
     pub unsigned_tx: Option<Transaction>,
     pub network: Network,
     /// Wallet change amount (zero for drain / changeless selections).
