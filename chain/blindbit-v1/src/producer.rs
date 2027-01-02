@@ -187,71 +187,48 @@ impl BlindbitObservationProducer {
     /// - a failed poll: a terminal [`Observation::Failed`] fact — the
     ///   monitor never retries (D6).
     pub async fn live_tick(&mut self) -> Vec<Observation> {
-        let (tip_height, tip_hash) = match self.monitor.verified_tip().await {
+        let tip = match self.monitor.verified_tip().await {
             Ok(pair) => pair,
             Err(fact) => return vec![Observation::Failed { fact }],
         };
-        let Some((observed_height, observed_hash)) = self.observed else {
-            self.observed = Some((tip_height, tip_hash));
-            return vec![Observation::Tip {
-                height: tip_height.to_consensus_u32(),
-                hash: tip_hash,
-            }];
-        };
-        if tip_height == observed_height {
-            if tip_hash == observed_hash {
-                // Quiet tick: no facts — the consumer drives the next tick.
-                return Vec::new();
+        match crate::live::tip_decision(&mut self.observed, tip) {
+            Ok(crate::live::TipDecision::First { tip: (height, hash) }) => {
+                vec![Observation::Tip {
+                    height: height.to_consensus_u32(),
+                    hash,
+                }]
             }
-            return vec![Observation::Failed {
-                fact: ChainError::Consistency {
-                    detail: format!(
-                        "reorg of the observed view: height {} re-observed with {tip_hash} (was {observed_hash})",
-                        observed_height.to_consensus_u32()
-                    ),
-                },
-            }];
-        }
-        if tip_height < observed_height {
-            return vec![Observation::Failed {
-                fact: ChainError::Consistency {
-                    detail: format!(
-                        "observed tip went backwards: {} -> {}",
-                        observed_height.to_consensus_u32(),
-                        tip_height.to_consensus_u32()
-                    ),
-                },
-            }];
-        }
-
-        // Advance (rule 11): serve the newly observed blocks as cut-through
-        // deltas under the LIVE leg. Depth gating, dedupe against the pull
-        // leg and the checkpoint commit happen in the consumer's shared
-        // fold (CM-N2), not here.
-        let start_u32 = observed_height
-            .to_consensus_u32()
-            .checked_add(1)
-            .expect("observed tip below Height::MAX cannot overflow");
-        let start = Height::from_consensus(start_u32)
-            .expect("observed tip + 1 is a valid height until Height::MAX");
-        let mut observations = vec![Observation::Tip {
-            height: tip_height.to_consensus_u32(),
-            hash: tip_hash,
-        }];
-        let mut deltas = self.monitor.live_delta_stream(start..=tip_height);
-        while let Some(item) = deltas.next().await {
-            match item {
-                Ok(bundle) => observations.push(confirmed_block(DeliveryLeg::Live, bundle)),
-                Err(fact) => {
-                    // The fact is terminal; the observed view is left at the
-                    // last GOOD tip (the consumer re-observes on reconnect).
-                    observations.push(Observation::Failed { fact });
-                    return observations;
+            Ok(crate::live::TipDecision::Quiet) => Vec::new(),
+            Ok(crate::live::TipDecision::Advance {
+                tip: (tip_height, tip_hash),
+                start,
+            }) => {
+                let mut observations = vec![Observation::Tip {
+                    height: tip_height.to_consensus_u32(),
+                    hash: tip_hash,
+                }];
+                // The tick's own verified tip attributes the delta depths —
+                // one poll per advancing tick (CM-NC3 review finding 4).
+                let mut deltas = self.monitor.live_delta_stream(
+                    start..=tip_height,
+                    tip_height.to_consensus_u32(),
+                );
+                while let Some(item) = deltas.next().await {
+                    match item {
+                        Ok(bundle) => observations.push(confirmed_block(DeliveryLeg::Live, bundle)),
+                        Err(fact) => {
+                            // The fact is terminal; the observed view is left at the
+                            // last GOOD tip (the consumer re-observes on reconnect).
+                            observations.push(Observation::Failed { fact });
+                            return observations;
+                        }
+                    }
                 }
+                self.observed = Some((tip_height, tip_hash));
+                observations
             }
+            Err(fact) => vec![Observation::Failed { fact }],
         }
-        self.observed = Some((tip_height, tip_hash));
-        observations
     }
 }
 

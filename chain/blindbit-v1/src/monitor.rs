@@ -264,18 +264,19 @@ impl BlindbitMonitorInner {
     /// (birth/recovery/startup sweeps) must go through
     /// [`ChainMonitorCore::block_data_stream`], which always uses the full
     /// `/tweak-index` because cut-through silently misses spent outputs.
+    ///
+    /// `depth_tip` is the caller's already-verified tip (D5): the deltas
+    /// are depth-attributed against the tip the tick emitted, not a
+    /// re-fetched — possibly newer — one (CM-NC3 review finding 4).
     pub fn live_delta_stream(
         &self,
         range: RangeInclusive<Height>,
+        depth_tip: u32,
     ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
         let start = range.start().to_consensus_u32();
         let end = range.end().to_consensus_u32();
-        // D5 depth attribution: one tip fetch per stream, then every bundle
-        // carries its truthful confirmation count against that tip.
-        Box::pin(stream::once(self.depth_tip()).flat_map(move |tip| {
-            stream::iter(start..=end).then(move |height| async move {
-                self.live_bundle(height, true, tip).await
-            })
+        Box::pin(stream::iter(start..=end).then(move |height| async move {
+            self.live_bundle(height, true, depth_tip).await
         }))
     }
 
@@ -861,12 +862,15 @@ impl BlindbitMonitor {
     }
 
     /// Cut-through stream for **live deltas only** (`/tweaks`) — see
-    /// [`BlindbitMonitorInner::live_delta_stream`].
+    /// [`BlindbitMonitorInner::live_delta_stream`]. The caller supplies the
+    /// D5 depth tip it already verified (one poll per tick, CM-NC3 review
+    /// finding 4).
     pub fn live_delta_stream(
         &self,
         range: RangeInclusive<Height>,
+        depth_tip: u32,
     ) -> Pin<Box<dyn Stream<Item = Result<BlockDataBundle, ChainError>> + Send + '_>> {
-        self.inner.live_delta_stream(range)
+        self.inner.live_delta_stream(range, depth_tip)
     }
 }
 
@@ -2875,6 +2879,238 @@ mod tests {
             ),
             other => panic!("expected the terminal reorg fact, got {other:?}"),
         }
+    }
+
+    /// CM-NC3 (review finding 2): a mid-delta failure on the live leg is a
+    /// PARTIAL stream — the tip fact and the successfully served deltas,
+    /// then the terminal [`Observation::Failed`] fact — and the observed
+    /// view stays at the last GOOD tip, so the next tick re-serves from
+    /// the failed block onward.
+    #[test]
+    fn producer_live_mid_delta_failure_is_partial_then_a_failed_fact() {
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let mut routes = vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            (
+                "/filter/new-utxos/0".to_owned(),
+                200,
+                filter_json(MAINNET_GENESIS, 0),
+            ),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ];
+        routes.extend(live_delta_routes(906, &output_key, &tweak.to_string()));
+        let server = spawn_mock(routes);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+        let hash_b: BlockHash = HASH_B.parse().expect("hash");
+
+        let tick = block_on(producer.live_tick());
+        assert_eq!(
+            tick,
+            vec![Observation::Tip {
+                height: 900,
+                hash: HASH_A.parse().expect("hash")
+            }]
+        );
+
+        // Advance 900 -> 906 with block 903's cut-through endpoint failing:
+        // 901 and 902 are served first, then the fact ends the tick.
+        server.update_routes(vec![
+            ("/block-height".to_owned(), 200, r#"{"block_height":906}"#.to_owned()),
+            ("/filter/new-utxos/906".to_owned(), 200, filter_json(HASH_B, 906)),
+            ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
+            ("/tweaks/903".to_owned(), 500, r#"{"error":"boom"}"#.to_owned()),
+        ]);
+        let tick = block_on(producer.live_tick());
+        assert_eq!(
+            tick.len(),
+            4,
+            "Tip + the deltas served before the failure + the fact: {tick:?}"
+        );
+        assert_eq!(
+            tick[0],
+            Observation::Tip {
+                height: 906,
+                hash: hash_b
+            }
+        );
+        for (i, block_height) in (901u32..=902).enumerate() {
+            let Observation::ConfirmedBlock { block, .. } = &tick[1 + i] else {
+                panic!("expected a ConfirmedBlock, got {tick:?}");
+            };
+            assert_eq!(block.height, height(block_height));
+        }
+        match &tick[3] {
+            Observation::Failed {
+                fact: ChainError::FetchFailed { detail },
+            } => assert!(
+                detail.contains("903"),
+                "the fact names the failed block: {detail}"
+            ),
+            other => panic!("expected the terminal fetch fact, got {other:?}"),
+        }
+
+        // The observed view stayed at the last GOOD tip (900): the next
+        // tick re-serves from 901 once the endpoint recovers.
+        server.update_routes(vec![(
+            "/tweaks/903".to_owned(),
+            200,
+            "[]".to_owned(),
+        )]);
+        let tick = block_on(producer.live_tick());
+        assert_eq!(tick.len(), 7, "re-served 901..=906: {tick:?}");
+        let Observation::ConfirmedBlock { block, .. } = &tick[1] else {
+            panic!("expected a ConfirmedBlock, got {tick:?}");
+        };
+        assert_eq!(
+            block.height,
+            height(901),
+            "the re-serve starts AT the failed block, not after it"
+        );
+    }
+
+    /// CM-NC3 (review finding 2): a backwards tip is a terminal
+    /// [`Observation::Failed`] reorg-of-view fact (rule 11).
+    #[test]
+    fn producer_live_backwards_tip_is_a_terminal_failed_fact() {
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let mut routes = vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            (
+                "/filter/new-utxos/0".to_owned(),
+                200,
+                filter_json(MAINNET_GENESIS, 0),
+            ),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ];
+        routes.extend(live_delta_routes(906, &output_key, &tweak.to_string()));
+        let server = spawn_mock(routes);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+
+        let tick = block_on(producer.live_tick());
+        assert_eq!(
+            tick,
+            vec![Observation::Tip {
+                height: 900,
+                hash: HASH_A.parse().expect("hash")
+            }]
+        );
+
+        // Advance first so the observed view moves past the connect tip.
+        server.update_routes(vec![
+            ("/block-height".to_owned(), 200, r#"{"block_height":906}"#.to_owned()),
+            ("/filter/new-utxos/906".to_owned(), 200, filter_json(HASH_B, 906)),
+            ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
+        ]);
+        let tick = block_on(producer.live_tick());
+        assert_eq!(tick.len(), 7, "the advance tick served: {tick:?}");
+
+        // The backend reports a LOWER height: terminal fact, no facts
+        // about the regression are invented.
+        server.update_routes(vec![
+            ("/block-height".to_owned(), 200, r#"{"block_height":899}"#.to_owned()),
+            ("/filter/new-utxos/899".to_owned(), 200, filter_json(HASH_A, 899)),
+            ("/filter/spent/899".to_owned(), 200, filter_json(HASH_A, 899)),
+        ]);
+        let tick = block_on(producer.live_tick());
+        assert_eq!(tick.len(), 1, "the fact ends the stream: {tick:?}");
+        match &tick[0] {
+            Observation::Failed {
+                fact: ChainError::Consistency { detail },
+            } => assert!(
+                detail.contains("observed tip went backwards"),
+                "the fact names the backwards tip: {detail}"
+            ),
+            other => panic!("expected the terminal backwards fact, got {other:?}"),
+        }
+    }
+
+    /// CM-NC3 (review finding 4): an advancing tick polls the verified tip
+    /// exactly ONCE — the delta depth attribution reuses the tick's
+    /// already-attested tip instead of re-fetching it (a duplicate poll can
+    /// also attribute depths against a NEWER tip than the emitted Tip).
+    #[test]
+    fn producer_live_advance_polls_the_verified_tip_once_per_tick() {
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let mut routes = vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            (
+                "/filter/new-utxos/0".to_owned(),
+                200,
+                filter_json(MAINNET_GENESIS, 0),
+            ),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ];
+        routes.extend(live_delta_routes(906, &output_key, &tweak.to_string()));
+        let server = spawn_mock(routes);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+
+        let tick = block_on(producer.live_tick());
+        assert_eq!(tick.len(), 1, "first tick: {tick:?}");
+
+        server.update_routes(vec![
+            ("/block-height".to_owned(), 200, r#"{"block_height":906}"#.to_owned()),
+            ("/filter/new-utxos/906".to_owned(), 200, filter_json(HASH_B, 906)),
+            ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
+        ]);
+        server.requests.lock().expect("lock").clear();
+        let tick = block_on(producer.live_tick());
+        assert_eq!(tick.len(), 7, "the advance tick served: {tick:?}");
+        let polls = server
+            .requests
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| *r == "/block-height")
+            .count();
+        assert_eq!(
+            polls, 1,
+            "one verified-tip poll per advancing tick, got {polls}"
+        );
     }
 
     /// An already-caught-up wallet (checkpoint AT the verified tip): the

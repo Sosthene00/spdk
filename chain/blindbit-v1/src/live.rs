@@ -80,66 +80,118 @@ impl BlindbitLiveSource {
     /// reorg of the observed view ([`ChainError::Consistency`]) — never
     /// swallowed, never silently resolved (rule 11).
     async fn tick(&mut self) -> Result<LiveTick, ChainError> {
-        let (tip_height, tip_hash) = self.monitor.verified_tip().await?;
-        let Some((observed_height, observed_hash)) = self.observed else {
-            // First observation: the connect-time tip report (rule 11), no
-            // bundles — the session's pull leg re-sweeps everything below it.
-            self.observed = Some((tip_height, tip_hash));
-            return Ok(LiveTick {
-                tip: Some((tip_height, tip_hash)),
+        let tip = self.monitor.verified_tip().await?;
+        match tip_decision(&mut self.observed, tip) {
+            Ok(TipDecision::First { tip }) => Ok(LiveTick {
+                tip: Some(tip),
                 bundles: Vec::new(),
-            });
-        };
-        if tip_height == observed_height {
-            if tip_hash == observed_hash {
-                // Quiet tick: no facts — the stream ends (D-H — the consumer
-                // drives the next tick).
-                return Ok(LiveTick {
-                    tip: None,
-                    bundles: Vec::new(),
-                });
+            }),
+            Ok(TipDecision::Quiet) => Ok(LiveTick {
+                tip: None,
+                bundles: Vec::new(),
+            }),
+            Ok(TipDecision::Advance {
+                tip: (tip_height, tip_hash),
+                start,
+            }) => {
+                // Serve the newly observed blocks as raw bundles. Depth
+                // gating, dedupe against the pull leg and the checkpoint
+                // commit happen in the SESSION's shared fold (D-I), not
+                // here. The tick's own verified tip attributes the depths
+                // (one poll per tick, CM-NC3 review finding 4).
+                let mut bundles = Vec::new();
+                let mut deltas = self
+                    .monitor
+                    .live_delta_stream(start..=tip_height, tip_height.to_consensus_u32());
+                while let Some(item) = deltas.next().await {
+                    let bundle: BlockDataBundle = item?;
+                    bundles.push(bundle);
+                }
+                self.observed = Some((tip_height, tip_hash));
+                Ok(LiveTick {
+                    tip: Some((tip_height, tip_hash)),
+                    bundles,
+                })
             }
-            return Err(ChainError::Consistency {
-                detail: format!(
-                    "reorg of the observed view: height {} re-observed with {tip_hash} (was {observed_hash})",
-                    observed_height.to_consensus_u32()
-                ),
-            });
+            Err(fact) => Err(fact),
         }
-        if tip_height < observed_height {
-            return Err(ChainError::Consistency {
-                detail: format!(
-                    "observed tip went backwards: {} -> {}",
-                    observed_height.to_consensus_u32(),
-                    tip_height.to_consensus_u32()
-                ),
-            });
-        }
-
-        // Advance (rule 11): serve the newly observed blocks as raw bundles.
-        // Depth gating, dedupe against the pull leg and the checkpoint
-        // commit happen in the SESSION's shared fold (D-I), not here.
-        let start_u32 = observed_height
-            .to_consensus_u32()
-            .checked_add(1)
-            .ok_or_else(|| ChainError::Consistency {
-                detail: "observed tip height overflow".to_owned(),
-            })?;
-        let start = Height::from_consensus(start_u32).map_err(|e| ChainError::Consistency {
-            detail: format!("invalid height {start_u32}: {e}"),
-        })?;
-        let mut bundles = Vec::new();
-        let mut deltas = self.monitor.live_delta_stream(start..=tip_height);
-        while let Some(item) = deltas.next().await {
-            let bundle: BlockDataBundle = item?;
-            bundles.push(bundle);
-        }
-        self.observed = Some((tip_height, tip_hash));
-        Ok(LiveTick {
-            tip: Some((tip_height, tip_hash)),
-            bundles,
-        })
     }
+}
+
+/// The shared per-tick tip decision (CM-NC3, review finding 3): ONE
+/// implementation of the D-H comparison for both live surfaces — the
+/// engine's [`BlindbitLiveSource`] and the CM-N3 observation producer —
+/// so the fact-shaped advance guards and the reorg / backwards fact
+/// messages cannot drift apart again (the producer's copy had already
+/// drifted the guards into `expect` panics, review finding 1).
+pub(crate) enum TipDecision {
+    /// First tick: the connect-time tip, no bundles (the consumer's pull
+    /// leg re-sweeps everything below it).
+    First { tip: (Height, BlockHash) },
+    /// Quiet tick: nothing observed.
+    Quiet,
+    /// Advance: serve `start..=tip.0` as live deltas. The caller records
+    /// `tip` as observed ONLY after the deltas are served — a mid-delta
+    /// failure leaves the observed view at the last good tip, so the next
+    /// tick re-serves from `start`.
+    Advance {
+        tip: (Height, BlockHash),
+        start: Height,
+    },
+}
+
+/// Classify one verified-tip poll against the observed view. Only the
+/// FIRST tick mutates `observed` (to the connect-time tip); the advance
+/// commit is the caller's, after its deltas are served. A reorg of the
+/// observed view or a backwards tip is a terminal
+/// [`ChainError::Consistency`] fact (rule 11), as is an unrepresentable
+/// advance start height (fact-shaped guards, never panics).
+pub(crate) fn tip_decision(
+    observed: &mut Option<(Height, BlockHash)>,
+    (tip_height, tip_hash): (Height, BlockHash),
+) -> Result<TipDecision, ChainError> {
+    let Some((observed_height, observed_hash)) = *observed else {
+        // First observation: the connect-time tip report (rule 11), no
+        // bundles — the pull leg re-sweeps everything below it.
+        *observed = Some((tip_height, tip_hash));
+        return Ok(TipDecision::First {
+            tip: (tip_height, tip_hash),
+        });
+    };
+    if tip_height == observed_height {
+        if tip_hash == observed_hash {
+            // Quiet tick: no facts — the consumer drives the next tick.
+            return Ok(TipDecision::Quiet);
+        }
+        return Err(ChainError::Consistency {
+            detail: format!(
+                "reorg of the observed view: height {} re-observed with {tip_hash} (was {observed_hash})",
+                observed_height.to_consensus_u32()
+            ),
+        });
+    }
+    if tip_height < observed_height {
+        return Err(ChainError::Consistency {
+            detail: format!(
+                "observed tip went backwards: {} -> {}",
+                observed_height.to_consensus_u32(),
+                tip_height.to_consensus_u32()
+            ),
+        });
+    }
+    let start_u32 = observed_height
+        .to_consensus_u32()
+        .checked_add(1)
+        .ok_or_else(|| ChainError::Consistency {
+            detail: "observed tip height overflow".to_owned(),
+        })?;
+    let start = Height::from_consensus(start_u32).map_err(|e| ChainError::Consistency {
+        detail: format!("invalid height {start_u32}: {e}"),
+    })?;
+    Ok(TipDecision::Advance {
+        tip: (tip_height, tip_hash),
+        start,
+    })
 }
 
 impl LiveEventSource for BlindbitLiveSource {
