@@ -725,7 +725,10 @@ fn fold_session_bundle(
         }
     }
     // D5: the bundle's own hash is a data-path observation; a height
-    // re-observed with a DIFFERENT hash forks the chain there.
+    // re-observed with a DIFFERENT hash forks the chain there. This is the
+    // session-layer copy of the seam's `observe_confirmed_block` fork-check
+    // (observation.rs) — legacy pending D1 deletion, where the seam is the
+    // ONE owner.
     let height_u32 = bundle.height.to_consensus_u32();
     if let Some(&seen) = fold.observed_blocks.get(&height_u32)
         && seen != bundle.block_hash
@@ -747,7 +750,10 @@ fn fold_session_bundle(
     let mut events = fold.on_confirmed_block(bundle, &spends, leg);
     // D3 (rule 7): the session checkpoint commits ONLY through
     // commit_on_observed, on the fold's hash-backed advance against this
-    // leg's own observations.
+    // leg's own observations. This is the session-layer copy of the seam's
+    // `commit_on_observed_gate` (observation.rs) — legacy pending D1
+    // deletion; the gate's failure branch is pinned by
+    // `seam_gate_failure_on_unbacked_checkpoint_advance_ends_the_stream`.
     let (fold_height, fold_hash) = fold.checkpoint();
     if fold_height > checkpoint.0 {
         let fold_u32 = fold_height.to_consensus_u32();

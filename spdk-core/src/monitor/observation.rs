@@ -916,6 +916,59 @@ mod tests {
         );
     }
 
+    /// CM-NC2 (CM-NR2 S3): the B3 gate's failure branch is unreachable
+    /// through `observe()` — every fold commit path hash-observes its height
+    /// before committing — so pin it with a direct same-module test: a
+    /// checkpoint advance that is NOT hash-backed by the seam's own
+    /// observations (missing or mismatched observed hash) is a loud
+    /// Consistency fact and ends the stream (rule 4).
+    #[test]
+    fn seam_gate_failure_on_unbacked_checkpoint_advance_ends_the_stream() {
+        let mut fold = MonitorFold::new((h(0), hash(0))).with_confirm_depth(1);
+        fold.observe(&Observation::BlockHeader {
+            height: 30,
+            hash: bh(30),
+            parent_hash: bh(29),
+        });
+        let (_, stop) = fold.observe(&Observation::ConfirmedBlock {
+            leg: DeliveryLeg::Pull,
+            block: bundle(30, bh(30), vec![txid(4)]),
+            spends: vec![],
+        });
+        assert_eq!(stop, Stop::Continue);
+        assert!(fold.checkpoint().0 > h(0), "the fold advanced its checkpoint");
+
+        // Missing observation: the seam never hash-observed the advanced
+        // height, so the advance has no hash-backed attestation.
+        fold.observed_blocks.remove(&30);
+        let (events, stop) =
+            fold.commit_on_observed_gate(Vec::new(), Stop::Continue, (h(0), hash(0)));
+        assert_eq!(stop, Stop::Ended, "an unbacked advance ends the stream (rule 4)");
+        assert!(
+            matches!(
+                events.first(),
+                Some(MonitorEvent::Disconnected(ChainError::Consistency { detail }))
+                    if detail.contains("not hash-backed")
+            ),
+            "a missing observed hash is a loud Consistency fact, got {events:?}"
+        );
+
+        // Mismatched observation: the height WAS observed, but with a
+        // different hash than the fold's checkpoint carries.
+        fold.observed_blocks.insert(30, bh(99));
+        let (events, stop) =
+            fold.commit_on_observed_gate(Vec::new(), Stop::Continue, (h(0), hash(0)));
+        assert_eq!(stop, Stop::Ended, "a mismatched advance ends the stream (rule 4)");
+        assert!(
+            matches!(
+                events.first(),
+                Some(MonitorEvent::Disconnected(ChainError::Consistency { detail }))
+                    if detail.contains("not hash-backed")
+            ),
+            "a mismatched observed hash is a loud Consistency fact, got {events:?}"
+        );
+    }
+
     /// CM-N2: the graded-stop flag — a terminal observation
     /// (`Disconnected`/`Failed`) ends the stream; every other observation
     /// continues it.
