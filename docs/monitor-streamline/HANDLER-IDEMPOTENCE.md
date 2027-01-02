@@ -129,8 +129,11 @@ duplicate; the gap is that one fact class can fail to arrive at all.
 CM-N1 reconciliation: the sub-gap's named mechanism
 (`FrigateConfig::confirmed_outputs` rebuild from still-unspent Confirmed
 outputs) was verified present at `b71401ee`
-(`spdk-wallet/src/chain_monitor.rs`, `scanners/remote/frigate/src/adapter.rs`
-`validate_confirmed_spend_material`), so the FAIL verdict and its
+(`validate_confirmed_spend_material` is defined in
+`spdk-core/src/monitor/events.rs:49` and called from
+`spdk-wallet/src/chain_monitor.rs:226` (`ChainMonitor::validated`);
+`scanners/remote/frigate/src/adapter.rs:247` only carries the
+`confirmed_outputs` parameter into the wallet), so the FAIL verdict and its
 "never delete this note" obligation carry over unchanged. The delivery
 ruling for the whole surface remains D3 at-least-once; the
 `spender_unattested()` zero-marker `Spent` (amended D2) is a DELIVERED

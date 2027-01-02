@@ -187,8 +187,10 @@ twin is `pin_blindbit_confirmed_events_carry_spend_material` in
 | `pin_depth_buffer_drain_carries_spend_material` | **implementation-coupled**. |
 | `pin_wi4_candidate_confirmation_carries_spend_material` | **implementation-coupled**. |
 | `pin_wi4_held_candidate_conversion_drains_with_spend_material` | **implementation-coupled**. |
+| `pin_events_for_block_passthrough_carries_spend_material` | **implementation-coupled**. Pins the bundle passthrough `events_for_block` (both the plain-confirm and confirm-first-before-spend branches of a same-block spend). |
+| `pin_confirmed_block_glue_carries_spend_material` | **implementation-coupled**. Pins the `on_confirmed_block` glue path used by every backend adapter. |
 
-Summary: 0 portable, 0 portable-with-fixture, 4 implementation-coupled.
+Summary: 0 portable, 0 portable-with-fixture, 6 implementation-coupled.
 
 ## 7. `chain/blindbit-v1/src/monitor.rs` — monitor tests (CM-N1)
 
@@ -281,8 +283,8 @@ Summary: 0 portable, 0 portable-with-fixture, 3 implementation-coupled.
 | `s19_spend_inspection_fetch_failure_defers_and_retries` | **portable-with-fixture**. |
 | `s19b_spend_path_fetch_budget_exhaustion_is_a_terminal_fact` | **portable-with-fixture**. |
 
-Summary: 0 portable, 28 portable-with-fixture, 10 implementation-coupled
-(6 raw-backend + 5 legacy-scanner; every one has a named monitor-seam twin
+Summary: 0 portable, 27 portable-with-fixture, 11 implementation-coupled
+(6 raw-backend + 5 legacy-scanner; 38 tests total; every one has a named monitor-seam twin
 or is re-expressed by one — nothing deleted silently).
 
 ## 10. Series-level ruling
