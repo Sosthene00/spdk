@@ -949,6 +949,8 @@ mod tests {
     };
 
     use super::{BindPoint, BlindbitMonitor, spender_unattested};
+    use crate::producer::BlindbitObservationProducer;
+    use spdk_core::monitor::{DeliveryLeg, Observation};
     use crate::BlindbitClient;
     use crate::live::BlindbitLiveSource;
     use crate::utils::input_hashes_map;
@@ -2486,4 +2488,440 @@ mod tests {
             other => panic!("expected a terminal reorg fact, got {other:?}"),
         }
     }
+
+    // ---- CM-N3: the blindbit Observation PRODUCER beside the engine ----
+
+    /// CM-N3 acceptance (catch-up leg): the producer's catch-up over
+    /// `checkpoint+1..=verified_tip` emits the N2-table sequence — the
+    /// verified tip as [`Observation::Tip`] (the connect tip the fold's
+    /// `CatchUpComplete` settles), one PULL-leg `ConfirmedBlock` per block
+    /// of the FULL tweak-index sweep, then `CatchUpComplete`.
+    #[test]
+    fn producer_catch_up_emits_tip_pull_blocks_and_catch_up_complete() {
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let server = spawn_mock(birth_sweep_routes(
+            107,
+            Some(101),
+            &output_key,
+            &tweak.to_string(),
+        ));
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+
+        let observations: Vec<Observation> = block_on(async {
+            producer
+                .catch_up(height(100))
+                .await
+                .expect("catch-up stream")
+                .collect::<Vec<_>>()
+                .await
+        });
+
+        assert_eq!(
+            observations.first(),
+            Some(&Observation::Tip {
+                height: 107,
+                hash: hash_a
+            }),
+            "the verified tip opens the catch-up, got {observations:?}"
+        );
+        assert_eq!(
+            observations.last(),
+            Some(&Observation::CatchUpComplete),
+            "the catch-up ends with the readiness fact"
+        );
+        let blocks: Vec<_> = observations[1..observations.len() - 1]
+            .iter()
+            .map(|obs| match obs {
+                Observation::ConfirmedBlock { leg, block, .. } => (*leg, block),
+                other => panic!("expected a ConfirmedBlock, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            blocks.len(),
+            7,
+            "one PULL ConfirmedBlock per block 101..=107: {blocks:?}"
+        );
+        for (offset, (leg, block)) in blocks.iter().enumerate() {
+            let height_u32 = u32::try_from(101 + offset).expect("fixture height fits u32");
+            assert_eq!(*leg, DeliveryLeg::Pull, "the catch-up leg is Pull");
+            assert_eq!(
+                block.height,
+                height(height_u32),
+                "ascending full-index sweep: {blocks:?}"
+            );
+        }
+        let (_, pay) = blocks[0];
+        assert_eq!(
+            pay.matched_outputs.len(),
+            1,
+            "the payment block carries its match: {pay:?}"
+        );
+        assert!(
+            pay.matched_outputs[0].spend.is_some(),
+            "real spend material rides the pull leg"
+        );
+        assert!(
+            pay.matched_inputs.is_empty(),
+            "the birth fixture has no owned inputs"
+        );
+
+        // The pull leg never touches cut-through `/tweaks/` — the legs'
+        // scan split is unchanged (full index is reserved for catch-up).
+        let requests = server.requests.lock().expect("lock");
+        assert!(
+            !requests.iter().any(|path| path.starts_with("/tweaks/")),
+            "catch-up is a FULL tweak-index sweep, got {requests:?}"
+        );
+    }
+
+    /// CM-N3 (rule 4): a per-block pull failure surfaces as a
+    /// [`Observation::Failed`] fact and the catch-up ends — a
+    /// `CatchUpComplete` readiness fact NEVER follows a failure.
+    #[test]
+    fn producer_catch_up_failure_is_a_failed_fact_never_catch_up_complete() {
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
+        let server = spawn_mock(vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            (
+                "/filter/new-utxos/0".to_owned(),
+                200,
+                filter_json(MAINNET_GENESIS, 0),
+            ),
+            ("/block-height".to_owned(), 200, r#"{"block_height":107}"#.to_owned()),
+            ("/filter/new-utxos/107".to_owned(), 200, filter_json(HASH_A, 107)),
+            ("/filter/spent/107".to_owned(), 200, filter_json(HASH_A, 107)),
+            ("/tweak-index/101".to_owned(), 200, "[]".to_owned()),
+            ("/filter/new-utxos/101".to_owned(), 500, "{}".to_owned()),
+        ]);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            test_scan_secret().0,
+            test_scan_secret().1,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+
+        let observations: Vec<Observation> = block_on(async {
+            producer
+                .catch_up(height(100))
+                .await
+                .expect("catch-up stream")
+                .collect::<Vec<_>>()
+                .await
+        });
+
+        assert_eq!(observations.len(), 2, "the stream ends at the fact: {observations:?}");
+        assert_eq!(
+            observations[0],
+            Observation::Tip {
+                height: 107,
+                hash: hash_a
+            }
+        );
+        assert!(
+            matches!(
+                &observations[1],
+                Observation::Failed {
+                    fact: ChainError::FetchFailed { .. }
+                }
+            ),
+            "the pull failure is a reported fact, got {observations:?}"
+        );
+        assert!(
+            !observations
+                .iter()
+                .any(|obs| matches!(obs, Observation::CatchUpComplete)),
+            "readiness never follows a failure"
+        );
+    }
+
+    /// CM-N3 (AMENDED D2, scenario-matrix §5 W2): blindbit's spent index
+    /// attests THAT an outpoint was consumed, not who spent it — the
+    /// producer passes the all-zeros `spender_unattested()` marker through
+    /// VERBATIM on the spend fact. The fact is DELIVERED with an unattested
+    /// spender (degraded UX, acceptable), never silently dropped; the
+    /// server-side fix is deferred (N1 erasure cells).
+    #[test]
+    fn producer_passes_the_zero_marker_spent_by_through_verbatim() {
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let owned = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 3);
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let owned_input_hash = *input_hashes_map(&HashSet::from([owned]), hash_a)
+            .expect("hashes")
+            .keys()
+            .next()
+            .expect("one hash");
+        let mut routes = filter_gated_routes(output_key, &tweak.to_string(), &owned_input_hash);
+        routes.push(("/block-height".to_owned(), 200, r#"{"block_height":101}"#.to_owned()));
+        let server = spawn_mock(routes);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::from([owned]),
+        ))
+        .expect("connect producer");
+
+        let observations: Vec<Observation> = block_on(async {
+            producer
+                .catch_up(height(100))
+                .await
+                .expect("catch-up stream")
+                .collect::<Vec<_>>()
+                .await
+        });
+
+        assert_eq!(observations.len(), 3, "Tip + the one sweep block + CatchUpComplete: {observations:?}");
+        let Observation::ConfirmedBlock { leg, block, spends } = &observations[1] else {
+            panic!("expected the block-101 ConfirmedBlock, got {observations:?}");
+        };
+        assert_eq!(*leg, DeliveryLeg::Pull);
+        assert_eq!(block.height, height(101));
+        assert_eq!(block.matched_inputs.len(), 1, "{block:?}");
+        assert_eq!(spends.len(), 1, "the spend fact rides the ConfirmedBlock: {spends:?}");
+        assert_eq!(spends[0].spent_outpoint, owned);
+        assert_eq!(
+            spends[0].spent_by,
+            spender_unattested(),
+            "the zero marker passes through verbatim (AMENDED D2)"
+        );
+        assert_eq!(spends[0].block_hash, Some(hash_a));
+    }
+
+    /// CM-N3 acceptance (live leg): consumer-driven ticks (D-H) — the first
+    /// tick reports the connect-time tip with no bundles, an advance serves
+    /// the cut-through deltas as LIVE-leg `ConfirmedBlock`s (same TYPE,
+    /// different leg — grok M3), and a quiet tick yields no facts.
+    #[test]
+    fn producer_live_ticks_report_tip_advance_and_quiet() {
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let mut routes = vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            (
+                "/filter/new-utxos/0".to_owned(),
+                200,
+                filter_json(MAINNET_GENESIS, 0),
+            ),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ];
+        routes.extend(live_delta_routes(906, &output_key, &tweak.to_string()));
+        let server = spawn_mock(routes);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let mut producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+        let hash_b: BlockHash = HASH_B.parse().expect("hash");
+
+        // Tick 1: the connect-time tip report, no bundles.
+        let tick = block_on(producer.live_tick());
+        assert_eq!(
+            tick,
+            vec![Observation::Tip {
+                height: 900,
+                hash: hash_a
+            }],
+            "first observation is the connect-time tip, got {tick:?}"
+        );
+
+        // Chain advance 900 -> 906: block 901 carries the matching
+        // cut-through tweak.
+        server.update_routes(vec![
+            ("/block-height".to_owned(), 200, r#"{"block_height":906}"#.to_owned()),
+            ("/filter/new-utxos/906".to_owned(), 200, filter_json(HASH_B, 906)),
+            ("/filter/spent/906".to_owned(), 200, filter_json(HASH_B, 906)),
+        ]);
+        let tick = block_on(producer.live_tick());
+        assert_eq!(
+            tick.len(),
+            7,
+            "Tip + one LIVE ConfirmedBlock per new block 901..=906: {tick:?}"
+        );
+        assert_eq!(
+            tick[0],
+            Observation::Tip {
+                height: 906,
+                hash: hash_b
+            }
+        );
+        for (i, block_height) in (901u32..=906).enumerate() {
+            let Observation::ConfirmedBlock { leg, block, .. } = &tick[1 + i] else {
+                panic!("expected a ConfirmedBlock, got {tick:?}");
+            };
+            assert_eq!(*leg, DeliveryLeg::Live, "the delta leg is Live (grok M3)");
+            assert_eq!(block.height, height(block_height));
+        }
+        let Observation::ConfirmedBlock { block, .. } = &tick[1] else {
+            panic!("expected a ConfirmedBlock, got {tick:?}");
+        };
+        assert_eq!(
+            block.matched_outputs.len(),
+            1,
+            "block 901 carries the cut-through match: {block:?}"
+        );
+        assert!(
+            block.matched_outputs[0].spend.is_some(),
+            "real spend material rides the live leg"
+        );
+
+        // Quiet tick: no facts.
+        let tick = block_on(producer.live_tick());
+        assert!(tick.is_empty(), "a quiet tick yields no facts: {tick:?}");
+
+        // The live leg served cut-through `/tweaks/` per new block and
+        // never the full index — the legs' scan split is unchanged.
+        let requests = server.requests.lock().expect("lock");
+        assert!(
+            requests.contains(&"/tweaks/901".to_owned()),
+            "cut-through serves the live delta, got {requests:?}"
+        );
+        assert!(
+            !requests.contains(&"/tweak-index/901".to_owned()),
+            "the live leg never touches the full index, got {requests:?}"
+        );
+    }
+
+    /// Rule 11 on the producer's live leg: a same-height re-observation
+    /// with a different hash is a reorg of the observed view — a terminal
+    /// [`Observation::Failed`] fact, never silently resolved (D6).
+    #[test]
+    fn producer_live_reorg_of_view_is_a_terminal_failed_fact() {
+        let server = spawn_mock(vec![
+            (
+                "/info".to_owned(),
+                200,
+                info_json("main", 900, true, true, true),
+            ),
+            (
+                "/filter/new-utxos/0".to_owned(),
+                200,
+                filter_json(MAINNET_GENESIS, 0),
+            ),
+            ("/block-height".to_owned(), 200, r#"{"block_height":900}"#.to_owned()),
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_A, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_A, 900)),
+        ]);
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let (scan_sk, receiver, _output_key, _tweak) = live_fixture();
+        let mut producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+
+        let tick = block_on(producer.live_tick());
+        assert_eq!(
+            tick,
+            vec![Observation::Tip {
+                height: 900,
+                hash: hash_a
+            }]
+        );
+
+        // Reorg: same height 900, different hash on BOTH attesting
+        // endpoints (the verified tip itself moved).
+        server.update_routes(vec![
+            ("/filter/new-utxos/900".to_owned(), 200, filter_json(HASH_B, 900)),
+            ("/filter/spent/900".to_owned(), 200, filter_json(HASH_B, 900)),
+        ]);
+        let tick = block_on(producer.live_tick());
+        assert_eq!(tick.len(), 1, "the fact ends the stream: {tick:?}");
+        match &tick[0] {
+            Observation::Failed {
+                fact: ChainError::Consistency { detail },
+            } => assert!(
+                detail.contains("reorg of the observed view"),
+                "the reorg fact names the observed-view conflict: {detail}"
+            ),
+            other => panic!("expected the terminal reorg fact, got {other:?}"),
+        }
+    }
+
+    /// An already-caught-up wallet (checkpoint AT the verified tip): the
+    /// sweep range is empty — the catch-up is the tip fact and the
+    /// readiness fact, nothing else.
+    #[test]
+    fn producer_catch_up_from_the_tip_emits_only_tip_and_catch_up() {
+        let _sweep_lock = LONG_SWEEP.lock().expect("sweep lock");
+        let (scan_sk, receiver, output_key, tweak) = live_fixture();
+        let server = spawn_mock(birth_sweep_routes(
+            101,
+            None,
+            &output_key,
+            &tweak.to_string(),
+        ));
+        let client = BlindbitClient::new(&url(server.port)).expect("client");
+        let producer = block_on(BlindbitObservationProducer::connect(
+            client,
+            Amount::from_sat(1_000),
+            Network::Bitcoin,
+            scan_sk,
+            receiver,
+            HashSet::new(),
+        ))
+        .expect("connect producer");
+        let hash_a: BlockHash = HASH_A.parse().expect("hash");
+
+        let observations: Vec<Observation> = block_on(async {
+            producer
+                .catch_up(height(101))
+                .await
+                .expect("catch-up stream")
+                .collect::<Vec<_>>()
+                .await
+        });
+
+        assert_eq!(
+            observations,
+            vec![
+                Observation::Tip {
+                    height: 101,
+                    hash: hash_a
+                },
+                Observation::CatchUpComplete,
+            ],
+            "an empty sweep is still a readiness fact, got {observations:?}"
+        );
+    }
+
 }

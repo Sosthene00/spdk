@@ -3,6 +3,7 @@ mod backend;
 pub mod client;
 pub mod live;
 pub mod monitor;
+pub mod producer;
 pub mod structs;
 pub mod utils;
 
