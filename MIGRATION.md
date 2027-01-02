@@ -27,8 +27,8 @@ plan is wallet-side signing built on the kept
 signing material a wallet derives per selected UTXO) plus the
 `finalize_transaction` skeleton; a later CM-N build card restores a
 signing entry point on top of these. Dana itself is unaffected for now:
-it pins the separate `cygnet3/spdk@master` lineage, where the removed
-surface still exists.
+it pins a frozen rev of the separate `cygnet3/spdk` master lineage, where
+the removed surface still exists.
 
 ## The facade surface
 

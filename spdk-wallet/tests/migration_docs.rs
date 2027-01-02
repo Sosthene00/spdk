@@ -20,6 +20,11 @@ fn migration_md_documents_the_signing_surface_removal() {
         "sign_transaction",
         "cannot produce a signed transaction",
         "partial_secret_for_selected_utxos",
+        // CM-NR8 F1 (applied by CM-NC8): Dana pins a FROZEN REV of the
+        // separate cygnet3/spdk master lineage (cygnet3/dana
+        // rust/Cargo.toml), not a tracking `@master` reference — the doc
+        // must not read as tracking master.
+        "pins a frozen rev",
     ] {
         assert!(
             doc.contains(needle),

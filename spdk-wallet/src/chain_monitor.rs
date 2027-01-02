@@ -155,12 +155,6 @@ impl BlindbitConfig {
         self
     }
 
-    /// Whether the bind is a first run (birth) bind (default `false`).
-    #[must_use]
-    pub const fn first_run(&self) -> bool {
-        self.first_run
-    }
-
     /// Override the live poll interval. Zero is refused at construction: a
     /// zero interval busy-loops the server.
     ///

@@ -221,12 +221,6 @@ impl ZeroMatchGate {
         self.suspended = true;
     }
 
-    /// Whether the graded signal is suspended.
-    #[must_use]
-    pub const fn is_suspended(&self) -> bool {
-        self.suspended
-    }
-
     /// CM-FIX (grok fix-series review 2026-12-27, minors): re-arm the graded
     /// signal — a birth sweep's suspension ends when the sweep reaches the
     /// tip (the session re-arms the gate when a pull sweep reports
@@ -259,12 +253,6 @@ impl ZeroMatchGate {
     /// Record a range with at least one match (resets the graded signal).
     pub const fn record_match(&mut self) {
         self.tracker.record_match();
-    }
-
-    /// Current grade without recording anything.
-    #[must_use]
-    pub const fn grade(&self) -> ZeroMatchGrade {
-        self.tracker.grade()
     }
 }
 
@@ -325,10 +313,13 @@ mod tests {
     #[test]
     fn zero_match_gate_grades_then_hard_fails() {
         let mut gate = ZeroMatchGate::new();
+        let mut last_grade = ZeroMatchGrade::Warn;
         for _ in 0..10 {
-            gate.record_empty(10, 5).expect("warn range");
+            // CM-NC8 lean: the grade arrives on `record_empty`'s own return —
+            // the separate `grade()` getter was unused and is deleted.
+            last_grade = gate.record_empty(10, 5).expect("warn range");
         }
-        assert!(matches!(gate.grade(), ZeroMatchGrade::Warn));
+        assert!(matches!(last_grade, ZeroMatchGrade::Warn));
         let mut gate = ZeroMatchGate::new();
         let err = gate.record_empty(200, 0).unwrap_err();
         assert!(matches!(
